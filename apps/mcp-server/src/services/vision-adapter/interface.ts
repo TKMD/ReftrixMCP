@@ -164,6 +164,15 @@ export interface SectionBoundariesData {
     startY: number;
     endY: number;
     confidence: number;
+    /**
+     * y が実測（スクリーンショットの画素などから求めた文書座標）なら true。未設定は推定値
+     * （現行の adapter は `index × 300` などの推定を返す）。推定の境界はセクションの統合に
+     * 使わない（追加・ブースト・型の置き換えのどれもしない、ADR-0056）。
+     * true when the y values are measured document coordinates; unset means estimated (current
+     * adapters return estimates such as `index × 300`). Estimated boundaries are not used by the
+     * section merge at all (no add, boost or type replacement; ADR-0056).
+     */
+    measured?: boolean;
   }>;
 }
 

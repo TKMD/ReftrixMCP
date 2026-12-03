@@ -23,12 +23,32 @@ import {
   type BatchMetadata,
 } from "./batch-analyze.schemas";
 import { logger } from "../../utils/logger";
-import { sanitizeErrorMessage } from "../../utils/sanitize-error";
+import { sanitizeErrorMessage, clientFailureFromStatus } from "../../utils/sanitize-error";
 import {
   generateRequestId,
   createSuccessResponseWithRequestId,
   createErrorResponseWithRequestId,
 } from "../../utils/mcp-response";
+import { truncateAuditTargetId } from "../../services/audit-log.service";
+import type { JobFailureCode } from "../../utils/job-failure";
+
+/** 失敗ジョブの項目: 文言は型付き code から引いたもの（ADR-0060）/ a failed job item; text looked up from the typed code */
+function failedJobItem(
+  url: string,
+  jobId: string,
+  webPageId: string,
+  status: { error?: string | undefined; errorCode?: JobFailureCode | undefined }
+): BatchJobItem {
+  const failure = clientFailureFromStatus(status);
+  return {
+    url,
+    jobId,
+    state: "failed",
+    webPageId,
+    error: failure?.text ?? "Unknown error",
+    ...(failure ? { errorCode: failure.code } : {}),
+  };
+}
 
 // ============================================================================
 // Handler
@@ -83,7 +103,7 @@ export async function pageGetBatchStatusHandler(
   if (!raw) {
     return createErrorResponseWithRequestId(
       GET_BATCH_STATUS_ERROR_CODES.BATCH_NOT_FOUND,
-      `Batch ${validated.batch_id.slice(0, 8)}... not found. It may have expired (48h TTL).`,
+      `Batch ${truncateAuditTargetId(validated.batch_id)} not found. It may have expired (48h TTL).`,
       requestId
     ) as GetBatchStatusCombinedOutput;
   }
@@ -144,13 +164,7 @@ export async function pageGetBatchStatusHandler(
           summary.completed++;
           break;
         case "failed":
-          jobs.push({
-            url,
-            jobId,
-            state: "failed",
-            webPageId,
-            error: status.error ?? "Unknown error",
-          });
+          jobs.push(failedJobItem(url, jobId, webPageId, status));
           summary.failed++;
           break;
         case "active":

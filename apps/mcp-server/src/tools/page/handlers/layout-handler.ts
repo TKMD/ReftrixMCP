@@ -23,7 +23,10 @@ import { SectionScreenshotService } from "../../../services/section-screenshot.s
 import { PAGE_ANALYZE_ERROR_CODES, type PageAnalyzeInput, type VisualFeatures } from "../schemas";
 import type { VisionAnalysisResult, SectionBoundariesData } from "../../../services/vision-adapter";
 import type { ComputedStyleInfo } from "../../../services/page-ingest-adapter";
-import { postProcessSections } from "../../../services/page/section-postprocessor.service";
+import {
+  postProcessSections,
+  type ContinuationFold,
+} from "../../../services/page/section-postprocessor.service";
 import {
   type LayoutServiceResult,
   type CssFrameworkType,
@@ -56,189 +59,65 @@ import type { VisionOptions } from "../schemas";
 // Vision CPU完走保証 Phase 4: MCP進捗報告統合
 import type { ProgressContext } from "../../../router";
 import { createMCPProgressCallback, ProgressReporter } from "../../../services/vision/index";
-
-// =====================================================
-// 内部型定義
-// =====================================================
+import { mergeVisionDetectedSections, type MutableSection } from "./vision-section-merge";
+import {
+  bandLayoutGeometry,
+  sectionLayoutGeometryFor,
+  type SectionGeometry,
+  type SectionLayoutGeometry,
+} from "../../../services/section/section-geometry";
+import { PART_PID_ATTR } from "../../../utils/part-pid";
+import type { SectionMeasuredGeometry } from "@reftrixmcp/webdesign-core";
 
 /**
- * セクション型定義（mutable版 - perSectionVisionで後から更新されるため）
+ * Phase 0 の実測を SectionDetector の入力形にする（矩形は検証済み）。無ければ空のオプション。
+ * Analyzer option carrying Phase 0 geometry in detector form (validated); empty when absent.
  */
-type MutableSection = {
-  id: string;
-  type: string;
-  positionIndex: number;
-  heading?: string;
-  confidence: number;
-  htmlSnippet?: string;
-  /**
-   * 安定 DOM selector (W6 Issue A PR-2 / F-M-04)。bbox-resolve / section fallback が
-   * live container を再 query して DOM-ancestry containment を判定するために persist。
-   * additive — Vision 検出専用セクション (DOM element 無し) では undefined。
-   */
-  sectionSelector?: string;
-  position?: { startY: number; endY: number; height: number };
-  visionFeatures?: {
-    success: boolean;
-    features: Array<{
-      type: string;
-      confidence: number;
-      description?: string;
-    }>;
-    textRepresentation?: string;
-    error?: string;
-    processingTimeMs: number;
-    modelName: string;
-    sectionBounds?: {
-      startY: number;
-      endY: number;
-      height: number;
-    };
+function measuredGeometryOption(geometry: SectionGeometry | null | undefined): {
+  measuredGeometry?: SectionMeasuredGeometry;
+} {
+  if (!geometry) return {};
+  return {
+    measuredGeometry: {
+      pidAttribute: PART_PID_ATTR,
+      rects: geometry.elements,
+      documentHeight: geometry.documentHeight,
+      viewport: { ...geometry.viewport },
+      ...(geometry.hiddenPids && { hiddenPids: geometry.hiddenPids }),
+    },
   };
-};
-
-// =====================================================
-// セクション統合処理（Phase 1: Vision統合）
-// =====================================================
+}
 
 /**
- * Vision検出セクション境界をHTML検出結果と統合
- *
- * HTML解析で検出できなかったビジュアルセクションをVision分析結果から追加する。
- * - 既存セクションとの重複を除去（Y座標の50%以上重複で同一とみなす）
- * - Vision専用セクションは新規IDで追加
- * - 信頼度スコアを統合計算
- *
- * @param htmlSections - HTML解析で検出されたセクション
- * @param visionBoundaries - Vision分析で検出されたセクション境界
- * @returns 統合されたセクション配列
+ * セクションの実測のレイアウト（ADR-0056）。実測できたセクションだけに付く。帯（Amendment 6）は
+ * 根の x・幅と帯の位置だけを持ち、根の grid / spacing などは外す。
+ * Measured layout of a section (ADR-0056); only measured sections have one. A band (Amendment 6)
+ * carries the root's x and width plus its own position, with the root's grid / spacing dropped.
  */
-function mergeVisionDetectedSections(
-  htmlSections: MutableSection[],
-  visionBoundaries: SectionBoundariesData | undefined
-): MutableSection[] {
-  if (!visionBoundaries || !visionBoundaries.sections || visionBoundaries.sections.length === 0) {
-    if (isDevelopment()) {
-      logger.debug("[layout-handler] mergeVisionDetectedSections: No vision boundaries to merge");
-    }
-    return htmlSections;
-  }
+function layoutGeometryOfSection(
+  section: LayoutAnalysisResult["sections"][number],
+  geometry: SectionGeometry | null | undefined
+): SectionLayoutGeometry | undefined {
+  const root = sectionLayoutGeometryFor(
+    geometry,
+    section.position?.measured === true ? section.element?.pid : undefined
+  );
+  return section.element?.band
+    ? bandLayoutGeometry(root, section.element.band, section.position)
+    : root;
+}
 
-  const mergedSections: MutableSection[] = [...htmlSections];
-  let addedVisionSections = 0;
-  let boostedSections = 0;
-
-  for (const visionSection of visionBoundaries.sections) {
-    const visionStartY = visionSection.startY;
-    const visionEndY = visionSection.endY;
-    const visionHeight = visionEndY - visionStartY;
-
-    if (visionHeight <= 0) {
-      continue;
-    }
-
-    // 既存セクションとの重複チェック
-    let hasOverlap = false;
-    let bestOverlapIndex = -1;
-    let bestOverlapRatio = 0;
-
-    for (let i = 0; i < mergedSections.length; i++) {
-      const htmlSection = mergedSections[i];
-      if (!htmlSection?.position) {
-        continue;
-      }
-
-      const htmlStartY = htmlSection.position.startY;
-      const htmlEndY = htmlSection.position.endY;
-
-      // 重複領域を計算
-      const overlapStartY = Math.max(visionStartY, htmlStartY);
-      const overlapEndY = Math.min(visionEndY, htmlEndY);
-      const overlapHeight = Math.max(0, overlapEndY - overlapStartY);
-
-      // 重複率を計算（両方向で確認）
-      const overlapRatioVision = overlapHeight / visionHeight;
-      const overlapRatioHtml = overlapHeight / (htmlEndY - htmlStartY);
-      const maxOverlapRatio = Math.max(overlapRatioVision, overlapRatioHtml);
-
-      if (maxOverlapRatio > 0.5) {
-        hasOverlap = true;
-        if (maxOverlapRatio > bestOverlapRatio) {
-          bestOverlapRatio = maxOverlapRatio;
-          bestOverlapIndex = i;
-        }
-      }
-    }
-
-    if (hasOverlap && bestOverlapIndex >= 0) {
-      // 既存セクションと重複: 信頼度をブースト
-      const existingSection = mergedSections[bestOverlapIndex];
-      if (existingSection) {
-        // Vision検出で確認されたので信頼度を上げる（最大15%ブースト）
-        const boostAmount = Math.min(0.15, visionSection.confidence * 0.2);
-        existingSection.confidence = Math.min(1, existingSection.confidence + boostAmount);
-
-        // セクションタイプがunknownの場合はVisionの結果で更新
-        if (existingSection.type === "unknown" && visionSection.type !== "unknown") {
-          existingSection.type = visionSection.type;
-        }
-
-        boostedSections++;
-      }
-    } else {
-      // 新規Vision専用セクションとして追加
-      const newSection: MutableSection = {
-        id: uuidv7(),
-        type: visionSection.type || "unknown",
-        positionIndex: mergedSections.length,
-        confidence: visionSection.confidence * 0.85, // Vision検出は若干低めに設定
-        position: {
-          startY: visionStartY,
-          endY: visionEndY,
-          height: visionHeight,
-        },
-        // Vision検出セクションはHTMLスニペットなし（後で取得可能）
-        visionFeatures: {
-          success: true,
-          features: [
-            {
-              type: "section_boundaries",
-              confidence: visionSection.confidence,
-              description: `Vision-detected ${visionSection.type} section`,
-            },
-          ],
-          processingTimeMs: 0,
-          modelName: "llama3.2-vision",
-        },
-      };
-
-      mergedSections.push(newSection);
-      addedVisionSections++;
-    }
-  }
-
-  // 位置インデックスを再計算（Y座標順にソート）
-  mergedSections.sort((a, b) => {
-    const aStartY = a.position?.startY ?? 0;
-    const bStartY = b.position?.startY ?? 0;
-    return aStartY - bStartY;
-  });
-
-  mergedSections.forEach((section, index) => {
-    section.positionIndex = index;
-  });
-
-  if (isDevelopment()) {
-    logger.info("[layout-handler] mergeVisionDetectedSections: completed", {
-      originalHtmlSections: htmlSections.length,
-      visionSections: visionBoundaries.sections.length,
-      addedVisionSections,
-      boostedSections,
-      totalMergedSections: mergedSections.length,
-    });
-  }
-
-  return mergedSections;
+/**
+ * 後処理が畳んだ続きの記録を結果に付ける（畳みが無ければ何もしない。ベンチが目で確かめる用、
+ * tracked-issues §51 L-5）。
+ * Attaches the folded-continuation record to the result (nothing when none; for the bench's check
+ * by eye, tracked-issues §51 L-5).
+ */
+function attachContinuationFolds(
+  result: LayoutServiceResult,
+  folds: ContinuationFold[] | undefined
+): void {
+  if (folds && folds.length > 0) result.continuationFolds = folds;
 }
 
 // =====================================================
@@ -422,6 +301,19 @@ interface VisionAnalysisWithBoundaries {
 }
 
 /**
+ * Records progress for the page.analyze watchdog when the caller passed a marker (the worker's
+ * Phase 1 does). Called right before the page Vision call and right before section-boundary
+ * detection, so each is its own stretch, bounded by `PHASE1_PAGE_VISION_CAP_MS` and
+ * `PHASE1_BOUNDARY_DETECTION_MAX_MS` (workers/phases/phase-time-caps.ts).
+ * page.analyze の進捗 watchdog に進捗を記録する（呼び出し側が渡したときだけ。worker の Phase 1 は
+ * 渡す）。ページの Vision 呼び出しの直前とセクション境界検出の直前に呼ぶので、2 つはそれぞれ別の
+ * 区間になり、`PHASE1_PAGE_VISION_CAP_MS` と `PHASE1_BOUNDARY_DETECTION_MAX_MS` が上限になる。
+ */
+function markVisionProgress(onProgressMark: (() => void) | undefined): void {
+  onProgressMark?.();
+}
+
+/**
  * ページ全体のVision分析を実行（セクション境界検出を含む）
  *
  * Vision CPU完走保証 Phase 3:
@@ -435,6 +327,7 @@ interface VisionAnalysisWithBoundaries {
  * @param visionStartTime - Vision分析開始時刻
  * @param visionOptions - Vision CPU完走保証オプション（Phase 3）
  * @param progressContext - MCP進捗報告コンテキスト（Phase 4）
+ * @param onProgressMark - 進捗 watchdog への記録（{@link markVisionProgress}）/ watchdog progress marker
  * @returns セクション境界データ（HTMLセクションとのマージに使用）
  */
 async function executePageVisionAnalysis(
@@ -442,7 +335,8 @@ async function executePageVisionAnalysis(
   result: LayoutServiceResult,
   visionStartTime: number,
   visionOptions?: VisionOptions,
-  progressContext?: ProgressContext
+  progressContext?: ProgressContext,
+  onProgressMark?: () => void
 ): Promise<VisionAnalysisWithBoundaries> {
   const analysisResult: VisionAnalysisWithBoundaries = {};
 
@@ -609,6 +503,7 @@ async function executePageVisionAnalysis(
       }
 
       try {
+        markVisionProgress(onProgressMark);
         const visionResult = await analyzeWithTimeout();
         const visionProcessingTimeMs = Date.now() - visionStartTime;
 
@@ -655,6 +550,7 @@ async function executePageVisionAnalysis(
 
         // Reftrix専用: セクション境界検出
         try {
+          markVisionProgress(onProgressMark);
           const boundaryStartTime = Date.now();
           const boundaryResult = await visionAdapter.detectSectionBoundaries({
             imageBuffer,
@@ -1025,6 +921,14 @@ async function executePerSectionVisionAnalysis(
  * @param visionOptions - Vision CPU完走保証オプション
  * @param progressContext - MCP進捗報告コンテキスト（Vision CPU完走保証 Phase 4）
  * @param webPageId - 外部から渡されたwebPageId（asyncモードで一貫性を保証するため）
+ * @param sectionGeometry - Phase 0 で実測した要素の位置（ADR-0056）。渡すとセクションの位置に実測を
+ *   使い、`layoutGeometry`（bbox / viewport / grid / spacing）を付ける。無ければ従来の推定。
+ *   Element geometry measured in Phase 0 (ADR-0056); when given, sections use measured positions
+ *   and carry `layoutGeometry`; otherwise the legacy estimate.
+ * @param onProgressMark - page.analyze の進捗 watchdog への記録。ページの Vision 呼び出しの直前と
+ *   セクション境界検出の直前に呼ぶ（worker の Phase 1 が渡す）/ progress marker for the
+ *   page.analyze watchdog, called right before the page Vision call and right before
+ *   section-boundary detection (passed by the worker's Phase 1)
  */
 export async function defaultAnalyzeLayout(
   html: string,
@@ -1035,7 +939,9 @@ export async function defaultAnalyzeLayout(
   preExtractedCssUrls?: string[],
   visionOptions?: VisionOptions,
   progressContext?: ProgressContext,
-  webPageId?: string
+  webPageId?: string,
+  sectionGeometry?: SectionGeometry | null,
+  onProgressMark?: () => void
 ): Promise<LayoutServiceResult> {
   const startTime = Date.now();
 
@@ -1075,6 +981,8 @@ export async function defaultAnalyzeLayout(
         }),
       // Computed StylesをhtmlSnippetにインラインスタイルとして適用
       ...(computedStyles && computedStyles.length > 0 && { computedStyles }),
+      // ADR-0056: 実測位置（Phase 0）/ measured geometry from Phase 0
+      ...measuredGeometryOption(sectionGeometry),
     });
 
     // セクションを LayoutServiceResult 形式に変換
@@ -1103,6 +1011,12 @@ export async function defaultAnalyzeLayout(
           endY: section.position.endY,
           height: section.position.height,
         };
+      }
+      // ADR-0056: 実測できたセクションだけ bbox / viewport / grid / spacing を付ける
+      // ADR-0056: only measured sections carry bbox / viewport / grid / spacing
+      const layoutGeometry = layoutGeometryOfSection(section, sectionGeometry);
+      if (layoutGeometry) {
+        result.layoutGeometry = layoutGeometry;
       }
       return result;
     });
@@ -1243,7 +1157,8 @@ export async function defaultAnalyzeLayout(
         result,
         visionStartTime,
         visionOptions,
-        progressContext
+        progressContext,
+        onProgressMark
       );
     } else if (useVision && !screenshot) {
       if (isDevelopment()) {
@@ -1272,6 +1187,9 @@ export async function defaultAnalyzeLayout(
     // Post-processor merges consecutive same-type sections and absorbs empty content.
     const postProcessResult = postProcessSections(visionMergedSections);
     const mergedSections = postProcessResult.sections;
+    // 畳んだ続きの記録（ベンチが出力して目で確かめる、tracked-issues §51 L-5）
+    // Record of folded continuations (printed by the bench for a check by eye, §51 L-5)
+    attachContinuationFolds(result, postProcessResult.stats.continuationFolds);
 
     if (
       postProcessResult.stats.mergedGroups > 0 ||

@@ -21,6 +21,7 @@
  * @module services/quality/playwright-axe.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import { logger, isDevelopment } from "../../utils/logger";
 import type { AxeResults } from "axe-core";
@@ -37,6 +38,7 @@ import {
   createEmptyResult,
   convertAxeViolation,
 } from "./axe-core-shared";
+import { NO_WEBGL_SANDBOXED_ARGS } from "../../utils/gpu-browser-args";
 import { launchChromium } from "../../utils/launch-chromium";
 
 // Playwright types (for runtime dynamic import)
@@ -140,8 +142,10 @@ export class PlaywrightAxeService {
 
     this.browser = await launchChromium({
       headless: this.options.headless,
+      // DOM だけを検査する（WebGL 不要）ので GPU process も sandbox する（SEC M-2）
+      args: [...NO_WEBGL_SANDBOXED_ARGS],
     });
-    this.browserContext = await this.browser.newContext({
+    this.browserContext = await newLeasedContext(this.browser, {
       userAgent: browserUserAgent(this.browser),
     });
 

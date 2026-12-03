@@ -276,7 +276,8 @@ export async function saveFrameAnalysisToDb(
     // Build FrameImageAnalysisOutput
     const frameAnalysisOutput = {
       metadata: {
-        framesDir: frameCapture?.output_dir ?? "/tmp/reftrix-frames/",
+        // 共有の旧既定 path は記録しない（キャプチャが無ければ空）
+        framesDir: frameCapture?.output_dir ?? "",
         totalFrames: frameCapture?.total_frames ?? 0,
         analyzedPairs: frameAnalysis.timeline.length,
         sampleInterval: 1,

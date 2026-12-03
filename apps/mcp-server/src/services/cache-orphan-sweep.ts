@@ -34,8 +34,13 @@ const logger = new Logger("CacheOrphanSweep");
 /** sweep の grace window (デフォルト 1h)。mtime がこの window 内の temp は非削除。 */
 export const DEFAULT_SWEEP_GRACE_MS = 60 * 60 * 1000;
 
-/** per-worker dbPath dir basename パターン (`<workerType>-<pid>`)。 */
-const PER_WORKER_DIR_REGEX = /^(page|embedding-backfill)-(\d+)$/;
+/**
+ * per-worker dbPath dir basename パターン (`<label>-<pid>`)。`worker` は supervisor を
+ * 通さずに起動した worker とその Phase 5 child の dir。
+ * Per-worker dir basename (`<label>-<pid>`); `worker` is the dir of a worker launched
+ * without the supervisor and of its Phase 5 children.
+ */
+const PER_WORKER_DIR_REGEX = /^(page|embedding-backfill|worker)-(\d+)$/;
 
 /**
  * DI seam: 注入可能な clock。
@@ -244,7 +249,7 @@ function safeUnlinkFile(target: string): boolean {
 }
 
 /**
- * temp 名 `cache.json.tmp.<pid>.<ts>` から owning pid を抽出する。
+ * temp 名 `cache.json.tmp.<pid>.<ts>[.<seq>]` から owning pid を抽出する。
  *
  * **SSOT derive (TDA-IMPL-01)**: prefix を inline regex literal で再表現せず、
  * `CACHE_TEMP_PREFIX` (`cache-temp-const.ts` SSOT) から derive する。これにより
@@ -259,7 +264,7 @@ function safeUnlinkFile(target: string): boolean {
  * @returns pid (整数)。抽出不能なら null
  */
 function parseTempPid(basename: string): number | null {
-  // basename = <CACHE_TEMP_PREFIX><pid>.<ts>
+  // basename = <CACHE_TEMP_PREFIX><pid>.<ts>[.<seq>]
   if (!basename.startsWith(CACHE_TEMP_PREFIX)) return null;
   // prefix の後ろから最初の "." までを pid セグメントとして取り出す。
   // 元 regex `/^<prefix>(\d+)\./` と等価にするため、pid セグメントの後ろに

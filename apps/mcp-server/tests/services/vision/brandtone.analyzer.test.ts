@@ -21,6 +21,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // =============================================================================
 // BrandToneAnalyzer インポート（動的インポートで TDD RED Phase を実現）
@@ -169,9 +170,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             secondaryTone: "trustworthy",
@@ -184,8 +184,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["formal typography", "professional imagery"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -203,9 +203,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response with secondary tone
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "luxury",
             secondaryTone: "innovative",
@@ -218,8 +217,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["elegant design", "premium feel"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -238,9 +237,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "tech-forward",
             confidence: 0.78,
@@ -252,8 +250,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["modern UI patterns"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -270,9 +268,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             confidence: 0.82,
@@ -284,8 +281,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["structured layout"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -302,9 +299,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "friendly",
             confidence: 0.8,
@@ -316,8 +312,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["warm colors", "friendly tone"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -334,9 +330,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "innovative",
             confidence: 0.85,
@@ -348,8 +343,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["cutting-edge design"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -366,9 +361,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "creative",
             confidence: 0.83,
@@ -380,8 +374,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["bold colors", "dynamic layout"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -398,9 +392,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "tech-forward",
             confidence: 0.87,
@@ -412,8 +405,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["tech aesthetics", "startup vibe"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -430,9 +423,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response with indicators
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "trustworthy",
             confidence: 0.9,
@@ -444,8 +436,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["blue color scheme", "clean layout", "professional imagery"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -462,9 +454,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid response conforming to schema
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             secondaryTone: "trustworthy",
@@ -477,8 +468,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["formal typography", "structured layout", "professional colors"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -499,9 +490,8 @@ describe("BrandToneAnalyzer", () => {
       // Arrange
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             secondaryTone: "trustworthy",
@@ -514,8 +504,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["test"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -530,9 +520,8 @@ describe("BrandToneAnalyzer", () => {
       // Arrange
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "luxury",
             secondaryTone: "innovative",
@@ -545,8 +534,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["premium materials", "high contrast"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -650,12 +639,11 @@ describe("BrandToneAnalyzer", () => {
       // Arrange
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: "not a valid json object",
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -677,9 +665,8 @@ describe("BrandToneAnalyzer", () => {
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
       const screenshot = createTestBase64Image();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "tech-forward",
             secondaryTone: "innovative",
@@ -692,8 +679,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["modern UI", "gradient backgrounds"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       await analyzer.analyze(screenshot);
@@ -713,9 +700,8 @@ describe("BrandToneAnalyzer", () => {
           new Promise((resolve) =>
             setTimeout(
               () =>
-                resolve({
-                  ok: true,
-                  json: async () => ({
+                resolve(
+                  ollamaGenerateResponse({
                     response: JSON.stringify({
                       primaryTone: "creative",
                       confidence: 0.8,
@@ -727,8 +713,8 @@ describe("BrandToneAnalyzer", () => {
                       indicators: [],
                       colorContextUsed: false,
                     }),
-                  }),
-                }),
+                  })
+                ),
               100
             )
           )
@@ -754,9 +740,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot1 = createTestBase64Image(1000);
       const screenshot2 = createTestBase64Image(2000);
       mockFetch
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
+        .mockResolvedValueOnce(
+          ollamaGenerateResponse({
             response: JSON.stringify({
               primaryTone: "friendly",
               confidence: 0.9,
@@ -768,11 +753,10 @@ describe("BrandToneAnalyzer", () => {
               indicators: [],
               colorContextUsed: false,
             }),
-          }),
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
+          })
+        )
+        .mockResolvedValueOnce(
+          ollamaGenerateResponse({
             response: JSON.stringify({
               primaryTone: "friendly",
               confidence: 0.9,
@@ -784,8 +768,8 @@ describe("BrandToneAnalyzer", () => {
               indicators: [],
               colorContextUsed: false,
             }),
-          }),
-        });
+          })
+        );
 
       // Act
       await analyzer.analyze(screenshot1);
@@ -820,9 +804,8 @@ describe("BrandToneAnalyzer", () => {
       const analyzer = new BrandToneAnalyzer();
       const loggerSpy = vi.spyOn(logger, "info");
       const screenshot = createTestBase64Image();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             confidence: 0.8,
@@ -834,8 +817,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       await analyzer.analyze(screenshot);
@@ -851,9 +834,8 @@ describe("BrandToneAnalyzer", () => {
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
       const maliciousResponse = '"; DROP TABLE sections; --';
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: maliciousResponse,
             confidence: 0.8,
@@ -865,8 +847,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -881,9 +863,8 @@ describe("BrandToneAnalyzer", () => {
       // Arrange
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             confidence: 0.8,
@@ -895,8 +876,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ['<script>alert("xss")</script>'],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -928,9 +909,8 @@ describe("BrandToneAnalyzer", () => {
         contentDensity: 0.3,
       };
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "luxury",
             secondaryTone: "innovative",
@@ -943,8 +923,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["dark theme", "minimal content"],
             colorContextUsed: true,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyzeWithContext(screenshot, colorContext);
@@ -959,9 +939,8 @@ describe("BrandToneAnalyzer", () => {
       const analyzer = new BrandToneAnalyzer();
       const screenshot = createTestBase64Image();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "friendly",
             confidence: 0.75,
@@ -973,8 +952,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result = await analyzer.analyze(screenshot);
@@ -994,9 +973,8 @@ describe("BrandToneAnalyzer", () => {
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "corporate",
             secondaryTone: "trustworthy",
@@ -1009,8 +987,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["formal typography", "blue color scheme", "structured layout"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -1027,9 +1005,8 @@ describe("BrandToneAnalyzer", () => {
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "creative",
             secondaryTone: "innovative",
@@ -1042,8 +1019,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["bold typography", "vibrant colors", "unconventional layout"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -1060,9 +1037,8 @@ describe("BrandToneAnalyzer", () => {
       const { BrandToneAnalyzer } = await import("@/services/vision/brandtone.analyzer");
       const analyzer = new BrandToneAnalyzer();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "luxury",
             secondaryTone: "traditional",
@@ -1075,8 +1051,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["elegant serif fonts", "gold accents", "generous whitespace"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
 
@@ -1116,9 +1092,8 @@ describe("BrandToneAnalyzer", () => {
 
       // 5回分のモックを設定
       for (let i = 0; i < 5; i++) {
-        mockFetch.mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
+        mockFetch.mockResolvedValueOnce(
+          ollamaGenerateResponse({
             response: JSON.stringify({
               primaryTone: "tech-forward",
               confidence: 0.8,
@@ -1130,8 +1105,8 @@ describe("BrandToneAnalyzer", () => {
               indicators: [],
               colorContextUsed: false,
             }),
-          }),
-        });
+          })
+        );
       }
 
       // Act
@@ -1150,9 +1125,8 @@ describe("BrandToneAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // 最初の呼び出しのみモック（キャッシュにより2回目は呼ばれない）
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryTone: "innovative",
             secondaryTone: "tech-forward",
@@ -1165,8 +1139,8 @@ describe("BrandToneAnalyzer", () => {
             indicators: ["modern design patterns"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       // Act
       const result1 = await analyzer.analyze(screenshot);
@@ -1190,9 +1164,8 @@ describe("BrandToneAnalyzer Integration", () => {
     const screenshot = createTestBase64Image();
 
     // 最初の呼び出しのみモック（キャッシュにより2回目は呼ばれない）
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    mockFetch.mockResolvedValueOnce(
+      ollamaGenerateResponse({
         response: JSON.stringify({
           primaryTone: "trustworthy",
           secondaryTone: "corporate",
@@ -1205,8 +1178,8 @@ describe("BrandToneAnalyzer Integration", () => {
           indicators: ["blue color scheme", "clean layout", "professional imagery"],
           colorContextUsed: false,
         }),
-      }),
-    });
+      })
+    );
 
     // Act
     const result1 = await analyzer.analyze(screenshot);

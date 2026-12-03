@@ -64,7 +64,7 @@ describe("SharedBrowserManager", () => {
       expect(chromium.launch).toHaveBeenCalledWith(
         expect.objectContaining({
           headless: true,
-          args: expect.arrayContaining(["--no-sandbox", "--disable-setuid-sandbox"]),
+          chromiumSandbox: true,
           proxy: expect.objectContaining({ bypass: "<-loopback>" }),
         })
       );

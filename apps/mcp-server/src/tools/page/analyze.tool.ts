@@ -8,10 +8,12 @@
  * @module tools/page/analyze.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { v7 as uuidv7 } from "uuid";
 import { createDIFactory } from "../../utils/di-factory";
 import { logger, isDevelopment } from "../../utils/logger";
-import { sanitizeErrorMessage } from "../../utils/sanitize-error";
+import { sanitizeErrorMessage, renderJobFailureForClient } from "../../utils/sanitize-error";
+import { robotsBlockedFailure } from "../../utils/job-failure";
 import { validateExternalUrl, normalizeUrlForValidation } from "../../utils/url-validator";
 import { isUrlAllowedByRobotsTxt } from "@reftrixmcp/core";
 import { assertNonProductionFactory } from "../../services/production-guard";
@@ -60,6 +62,7 @@ import { ProgressNotificationService } from "../../services/progress-notificatio
 
 // 同期処理ロジック（handlers/sync-processing.tsに分離）
 import { executeSyncProcessing } from "./handlers/sync-processing";
+import { truncateAuditTargetId } from "../../services/audit-log.service";
 
 // =====================================================
 // Embedding用テキスト表現生成関数（再エクスポート）
@@ -242,10 +245,14 @@ export async function pageAnalyzeHandler(
       success: false,
       error: {
         code: PAGE_ANALYZE_ERROR_CODES.ROBOTS_TXT_BLOCKED,
-        message:
-          `Blocked by robots.txt: ${validated.url} (domain: ${robotsResult.domain}, reason: ${robotsResult.reason}). ` +
-          `Use respect_robots_txt: false to override. ` +
-          `Note: Overriding robots.txt may have legal implications depending on jurisdiction (e.g., EU DSM Directive Article 4).`,
+        message: renderJobFailureForClient(
+          robotsBlockedFailure(
+            validated.url,
+            robotsResult.domain,
+            robotsResult.reason,
+            robotsResult.detail
+          )
+        ),
       },
     };
   }
@@ -492,7 +499,7 @@ export async function pageAnalyzeHandler(
         outcome: enqueueResult.outcome,
         jobId: enqueueResult.jobId,
         collision: enqueueResult.collision,
-        webPageId: webPageId.slice(0, 8) + "...",
+        webPageId: truncateAuditTargetId(webPageId),
       });
 
       if (isDevelopment()) {
@@ -593,7 +600,9 @@ export async function pageAnalyzeHandler(
 export const pageAnalyzeToolDefinition = {
   name: "page.analyze",
   description:
-    "Analyze a web page URL with layout detection, motion pattern extraction, and quality evaluation. Executes layout.ingest, motion.detect, and quality.evaluate in parallel and returns unified results. Supports MCP streaming progress via _meta.progressToken for real-time phase notifications.",
+    "Analyze a web page URL with layout detection, motion pattern extraction, and quality evaluation. Executes layout.ingest, motion.detect, and quality.evaluate in parallel and returns unified results. Supports MCP streaming progress via _meta.progressToken for real-time phase notifications." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Page Analyze",
     readOnlyHint: true,
@@ -811,13 +820,15 @@ export const pageAnalyzeToolDefinition = {
               output_dir: {
                 type: "string",
                 default: "/tmp/reftrix-frames/",
-                description: "Output directory for frames (default: /tmp/reftrix-frames/)",
+                description:
+                  "Output directory for frames. The default value is replaced by a private temporary directory per capture (mode 0700, bounded retention); the real path is returned as result output_dir. A given path must be inside the system temporary directory or REFTRIX_FRAME_ROOT (the working directory is not allowed).",
               },
               filename_pattern: {
                 type: "string",
                 default: "frame-{0000}.png",
+                pattern: "^[A-Za-z0-9_-]*\\{0+\\}[A-Za-z0-9_-]*\\.(png|jpe?g)$",
                 description:
-                  "Filename pattern with frame number placeholder (default: frame-{0000}.png)",
+                  "Filename pattern with a frame number placeholder such as {0000}; letters, digits, _ and - plus a png / jpg / jpeg extension only (default: frame-{0000}.png)",
               },
               page_height_px: {
                 type: "number",
@@ -845,7 +856,7 @@ export const pageAnalyzeToolDefinition = {
               frame_dir: {
                 type: "string",
                 description:
-                  "Frame image directory (optional, uses frame_capture_options.output_dir if omitted)",
+                  "Frame image directory (optional, uses the captured output directory if omitted). Must be inside the system temporary directory or REFTRIX_FRAME_ROOT.",
               },
               sample_interval: {
                 type: "number",

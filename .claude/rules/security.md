@@ -168,9 +168,9 @@ License verification is mandatory when adding new dependencies.
 
 ### sanitizeErrorMessage パターン / sanitizeErrorMessage Pattern
 
-v0.2.0で `utils/sanitize-error.ts` に統一ユーティリティとして抽出。<!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count -->ファイル・<!-- gen:tool-count -->28<!-- /gen:tool-count -->ツールに適用（<!-- gen:sanitize-import-count -->100<!-- /gen:sanitize-import-count -->ファイルでインポート）。
+v0.2.0で `utils/sanitize-error.ts` に統一ユーティリティとして抽出。<!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count -->ファイル・<!-- gen:tool-count -->28<!-- /gen:tool-count -->ツールに適用（<!-- gen:sanitize-import-count -->101<!-- /gen:sanitize-import-count -->ファイルでインポート）。
 
-Extracted as a unified utility in `utils/sanitize-error.ts` in v0.2.0. Applied to <!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count --> files and <!-- gen:tool-count -->28<!-- /gen:tool-count --> tools (<!-- gen:sanitize-import-count -->100<!-- /gen:sanitize-import-count --> files importing it).
+Extracted as a unified utility in `utils/sanitize-error.ts` in v0.2.0. Applied to <!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count --> files and <!-- gen:tool-count -->28<!-- /gen:tool-count --> tools (<!-- gen:sanitize-import-count -->101<!-- /gen:sanitize-import-count --> files importing it).
 
 エラーコードから汎用メッセージへ変換するヘルパー関数を使用し、内部構造の漏洩を防止する。
 
@@ -589,6 +589,7 @@ if (embedding.some((v) => !Number.isFinite(v))) {
 
 - SSRF対策: プライベートIP、メタデータサービスをブロック / SSRF prevention: block private IPs and metadata services
 - ブラウザは必ず `launchChromium()`（`utils/launch-chromium.ts`）で起動する。全リクエスト（リダイレクトの各 hop・iframe・サブリソースを含む）が送信先検査プロキシ（`utils/egress-guard-proxy.ts`）を通り、解決後の IP が公開アドレスの場合だけ接続する。呼び出し元は proxy を指定しない（`INV-SEC-SSRF-EGRESS-GUARD-001`）/ Always start browsers with `launchChromium()`; every request, including each redirect hop, iframes and subresources, goes through the egress guard proxy, which connects only when the resolved IP is public. Callers never set a proxy (`INV-SEC-SSRF-EGRESS-GUARD-001`)
+- `launchChromium()` は全ブラウザを Chromium の sandbox を有効にして起動する（`chromiumSandbox: true`）。呼び出し元は切れず（`chromiumSandbox: false` と `--no-sandbox` などは 1 つのダッシュの形も含めて拒否）、sandbox を起動できない host は固定文言のエラーで失敗する。切れるのは operator の環境変数 `REFTRIX_CHROMIUM_SANDBOX=false`（`false`（大文字小文字・前後の空白は無視） のときだけ、起動のたびに warn）だけ（ADR-0058、`INV-SEC-CHROMIUM-SANDBOX-003`） / `launchChromium()` starts every browser with the Chromium sandbox on (`chromiumSandbox: true`); callers cannot turn it off (`chromiumSandbox: false` and `--no-sandbox` etc., single-dash forms included, are refused) and a host that cannot start it fails with a fixed-message error; only the operator's `REFTRIX_CHROMIUM_SANDBOX=false` (`false` (case and surrounding spaces ignored), warns on every launch) turns it off (ADR-0058, `INV-SEC-CHROMIUM-SANDBOX-003`)
 - ページ由来の URL を Node から取得するときは `@reftrixmcp/core` の `safeFetch`（リダイレクトを手動で追従し、各 hop の名前解決後の全アドレスを検査）か、hop ごとの `checkEgressHost` を使う。素の `fetch(url, { redirect: "follow" })` は使わない（ADR-0054）/ Node fetches of page-derived URLs use `safeFetch` from `@reftrixmcp/core` (manual redirects; every resolved address of every hop checked) or `checkEgressHost` per hop; never a bare `fetch(url, { redirect: "follow" })` (ADR-0054)
 - HTMLサニタイズ必須 / HTML sanitization required
 - タイムアウト設定必須（デフォルト30秒） / Timeout required (default 30s)

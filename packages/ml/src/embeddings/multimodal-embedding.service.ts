@@ -268,6 +268,69 @@ export interface IEmbeddingService {
 // MultimodalEmbeddingService
 // =============================================================================
 
+/** 最適化バッチのオプションに既定値を入れる / Fill defaults into the optimized-batch options */
+function resolveOptimizedBatchOptions(options: OptimizedBatchOptions): {
+  concurrency: number;
+  itemTimeoutMs: number;
+  totalTimeoutMs: number;
+  onProgress: OptimizedBatchOptions["onProgress"];
+  embeddingConfig: OptimizedBatchOptions["embeddingConfig"];
+} {
+  return {
+    concurrency: options.concurrency ?? 5,
+    itemTimeoutMs: options.itemTimeoutMs ?? 30000,
+    totalTimeoutMs: options.totalTimeoutMs ?? 300000, // 5分
+    onProgress: options.onProgress,
+    embeddingConfig: options.embeddingConfig,
+  };
+}
+
+/**
+ * 結果もエラーも無いインデックスを全体タイムアウトのエラーとして追加する
+ * Add a batch-timeout error for every index that has neither a result nor an error
+ */
+function markUnprocessedAsTimedOut(
+  total: number,
+  results: ReadonlyArray<{ index: number }>,
+  errors: Array<{ index: number; error: string }>
+): void {
+  for (let i = 0; i < total; i++) {
+    const hasResult = results.some((r) => r.index === i);
+    const hasError = errors.some((e) => e.index === i);
+    if (!hasResult && !hasError) {
+      errors.push({ index: i, error: "Batch timeout exceeded" });
+    }
+  }
+}
+
+/** 最適化バッチのメトリクスを計算する / Compute the optimized-batch metrics */
+function buildBatchMetrics(input: {
+  totalItems: number;
+  successCount: number;
+  failedCount: number;
+  cacheHitCount: number;
+  processingTimes: readonly number[];
+  totalProcessingTimeMs: number;
+}): MultimodalBatchMetrics {
+  const { totalItems, successCount, cacheHitCount, processingTimes, totalProcessingTimeMs } = input;
+  const avgProcessingTimeMs =
+    processingTimes.length > 0
+      ? processingTimes.reduce((sum, t) => sum + t, 0) / processingTimes.length
+      : 0;
+  const throughputPerMinute =
+    totalProcessingTimeMs > 0 ? (successCount / totalProcessingTimeMs) * 60000 : 0;
+  return {
+    totalItems,
+    successCount,
+    failedCount: input.failedCount,
+    cacheHitCount,
+    cacheHitRate: totalItems > 0 ? cacheHitCount / totalItems : 0,
+    avgProcessingTimeMs,
+    totalProcessingTimeMs,
+    throughputPerMinute,
+  };
+}
+
 /**
  * マルチモーダルEmbeddingサービス
  *
@@ -483,17 +546,10 @@ export class MultimodalEmbeddingService {
     const mergedConfig = this.mergeConfig(config);
 
     // 検索モードを決定（Graceful Degradation対応）
-    let effectiveSearchMode = mergedConfig.searchMode;
-
-    // Graceful Degradation: visionFeaturesがない場合、combinedはtext_onlyにフォールバック
-    if (effectiveSearchMode === "combined" && !visionFeatures) {
-      effectiveSearchMode = "text_only";
-    }
-
-    // vision_onlyモードでvisionFeaturesがない場合はエラー
-    if (effectiveSearchMode === "vision_only" && !visionFeatures) {
-      throw new Error("visionFeatures is required for vision_only mode");
-    }
+    const effectiveSearchMode = this.resolveEffectiveSearchMode(
+      mergedConfig.searchMode,
+      visionFeatures
+    );
 
     if (process.env.NODE_ENV === "development") {
       // eslint-disable-next-line no-console
@@ -506,45 +562,20 @@ export class MultimodalEmbeddingService {
     }
 
     // Embedding生成
-    let textEmbedding: number[] | null = null;
-    let visionEmbedding: number[] | null = null;
-    let combinedEmbedding: number[] | null = null;
-
-    // text_only または combined: テキストEmbeddingを生成
-    if (effectiveSearchMode === "text_only" || effectiveSearchMode === "combined") {
-      textEmbedding = await this.embeddingService.generateEmbedding(content, "passage");
-      if (mergedConfig.normalizeOutput) {
-        textEmbedding = this.normalizeVector(textEmbedding);
-      }
-    }
-
-    // vision_only または combined: VisionEmbeddingを生成
-    if (
-      (effectiveSearchMode === "vision_only" || effectiveSearchMode === "combined") &&
-      visionFeatures
-    ) {
-      const visionText = visionFeaturesToText(visionFeatures);
-      visionEmbedding = await this.embeddingService.generateEmbedding(visionText, "passage");
-      if (mergedConfig.normalizeOutput) {
-        visionEmbedding = this.normalizeVector(visionEmbedding);
-      }
-    }
+    const { textEmbedding, visionEmbedding } = await this.generateModalityEmbeddings(
+      content,
+      visionFeatures,
+      effectiveSearchMode,
+      mergedConfig
+    );
 
     // combinedEmbeddingを計算
-    if (effectiveSearchMode === "text_only" && textEmbedding) {
-      // text_only: combinedはtextEmbeddingと同等
-      combinedEmbedding = [...textEmbedding];
-    } else if (effectiveSearchMode === "vision_only" && visionEmbedding) {
-      // vision_only: combinedはvisionEmbeddingと同等
-      combinedEmbedding = [...visionEmbedding];
-    } else if (effectiveSearchMode === "combined" && textEmbedding && visionEmbedding) {
-      // combined: 重み付き結合
-      combinedEmbedding = this.combineEmbeddingsWithConfig(
-        textEmbedding,
-        visionEmbedding,
-        mergedConfig
-      );
-    }
+    const combinedEmbedding = this.selectCombinedEmbedding(
+      effectiveSearchMode,
+      textEmbedding,
+      visionEmbedding,
+      mergedConfig
+    );
 
     const processingTimeMs = Date.now() - startTime;
 
@@ -646,6 +677,85 @@ export class MultimodalEmbeddingService {
         totalProcessingTimeMs,
       },
     };
+  }
+
+  /**
+   * 実効の検索モードを決める。combined は visionFeatures が無ければ text_only に縮退し、
+   * vision_only は visionFeatures が無ければ例外。
+   * Resolve the effective search mode: combined degrades to text_only without visionFeatures,
+   * vision_only throws without them.
+   */
+  private resolveEffectiveSearchMode(
+    requested: SearchMode,
+    visionFeatures: VisionFeatures | undefined
+  ): SearchMode {
+    // Graceful Degradation: visionFeaturesがない場合、combinedはtext_onlyにフォールバック
+    if (requested === "combined" && !visionFeatures) {
+      return "text_only";
+    }
+
+    // vision_onlyモードでvisionFeaturesがない場合はエラー
+    if (requested === "vision_only" && !visionFeatures) {
+      throw new Error("visionFeatures is required for vision_only mode");
+    }
+    return requested;
+  }
+
+  /**
+   * モードに応じてテキスト / Vision の Embedding を生成する
+   * Generate the text and/or vision embeddings the mode asks for
+   */
+  private async generateModalityEmbeddings(
+    content: string,
+    visionFeatures: VisionFeatures | undefined,
+    mode: SearchMode,
+    config: Required<MultimodalEmbeddingConfig>
+  ): Promise<{ textEmbedding: number[] | null; visionEmbedding: number[] | null }> {
+    let textEmbedding: number[] | null = null;
+    let visionEmbedding: number[] | null = null;
+
+    // text_only または combined: テキストEmbeddingを生成
+    if (mode === "text_only" || mode === "combined") {
+      textEmbedding = await this.embeddingService.generateEmbedding(content, "passage");
+      if (config.normalizeOutput) {
+        textEmbedding = this.normalizeVector(textEmbedding);
+      }
+    }
+
+    // vision_only または combined: VisionEmbeddingを生成
+    if ((mode === "vision_only" || mode === "combined") && visionFeatures) {
+      const visionText = visionFeaturesToText(visionFeatures);
+      visionEmbedding = await this.embeddingService.generateEmbedding(visionText, "passage");
+      if (config.normalizeOutput) {
+        visionEmbedding = this.normalizeVector(visionEmbedding);
+      }
+    }
+    return { textEmbedding, visionEmbedding };
+  }
+
+  /**
+   * モードに応じた combinedEmbedding を選ぶ (該当する入力が無ければ null)
+   * Pick the combined embedding for the mode (null when its inputs are missing)
+   */
+  private selectCombinedEmbedding(
+    mode: SearchMode,
+    textEmbedding: number[] | null,
+    visionEmbedding: number[] | null,
+    config: Required<MultimodalEmbeddingConfig>
+  ): number[] | null {
+    if (mode === "text_only" && textEmbedding) {
+      // text_only: combinedはtextEmbeddingと同等
+      return [...textEmbedding];
+    }
+    if (mode === "vision_only" && visionEmbedding) {
+      // vision_only: combinedはvisionEmbeddingと同等
+      return [...visionEmbedding];
+    }
+    if (mode === "combined" && textEmbedding && visionEmbedding) {
+      // combined: 重み付き結合
+      return this.combineEmbeddingsWithConfig(textEmbedding, visionEmbedding, config);
+    }
+    return null;
   }
 
   /**
@@ -784,11 +894,8 @@ export class MultimodalEmbeddingService {
     const startTime = Date.now();
 
     // デフォルトオプション
-    const concurrency = options.concurrency ?? 5;
-    const itemTimeoutMs = options.itemTimeoutMs ?? 30000;
-    const totalTimeoutMs = options.totalTimeoutMs ?? 300000; // 5分
-    const onProgress = options.onProgress;
-    const embeddingConfig = options.embeddingConfig;
+    const { concurrency, itemTimeoutMs, totalTimeoutMs, onProgress, embeddingConfig } =
+      resolveOptimizedBatchOptions(options);
 
     // 空の入力の場合
     if (items.length === 0) {
@@ -918,13 +1025,7 @@ export class MultimodalEmbeddingService {
 
     // 残りの未処理アイテムをエラーとして追加
     if (isTimedOut) {
-      for (let i = 0; i < items.length; i++) {
-        const hasResult = results.some((r) => r.index === i);
-        const hasError = errors.some((e) => e.index === i);
-        if (!hasResult && !hasError) {
-          errors.push({ index: i, error: "Batch timeout exceeded" });
-        }
-      }
+      markUnprocessedAsTimedOut(items.length, results, errors);
     }
 
     // 結果をインデックス順にソート
@@ -934,25 +1035,14 @@ export class MultimodalEmbeddingService {
     const totalProcessingTimeMs = Date.now() - startTime;
 
     // メトリクス計算
-    const successCount = results.length;
-    const failedCount = errors.length;
-    const avgProcessingTimeMs =
-      processingTimes.length > 0
-        ? processingTimes.reduce((sum, t) => sum + t, 0) / processingTimes.length
-        : 0;
-    const throughputPerMinute =
-      totalProcessingTimeMs > 0 ? (successCount / totalProcessingTimeMs) * 60000 : 0;
-
-    const metrics: MultimodalBatchMetrics = {
+    const metrics = buildBatchMetrics({
       totalItems: items.length,
-      successCount,
-      failedCount,
+      successCount: results.length,
+      failedCount: errors.length,
       cacheHitCount,
-      cacheHitRate: items.length > 0 ? cacheHitCount / items.length : 0,
-      avgProcessingTimeMs,
+      processingTimes,
       totalProcessingTimeMs,
-      throughputPerMinute,
-    };
+    });
 
     if (process.env.NODE_ENV === "development") {
       // eslint-disable-next-line no-console

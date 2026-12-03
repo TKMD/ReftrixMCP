@@ -27,6 +27,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { UserConfig } from "vitest/config";
+import { TEST_EMBEDDING_CACHE_ROOT } from "./vitest.test-env.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -37,11 +38,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  * - `NODE_ENV=test` … 必須 (`test-env-guard.ts` の opt-out 判定に使用)
  * - `MCP_SKIP_RATE_LIMIT=true` … 既存 config と同値、CI flaky 防止
  * - `REFTRIX_RESPECT_ROBOTS_TXT=false` … 既存 config と同値、外部 ネット禁止
+ * - `REFTRIX_EMBEDDING_CACHE_ROOT` … テスト専用の cache root（`os.tmpdir()` 配下）。
+ *   未設定だとテストのプロセスが稼働中の既定 root（`/tmp/reftrix-embedding-cache`）に
+ *   `worker-<pid>/` を作る / A test-only embedding cache root under `os.tmpdir()`; without it
+ *   test processes create `worker-<pid>/` dirs under the live default root.
  */
 export const SHARED_TEST_ENV = {
   NODE_ENV: "test",
   MCP_SKIP_RATE_LIMIT: "true",
   REFTRIX_RESPECT_ROBOTS_TXT: "false",
+  REFTRIX_EMBEDDING_CACHE_ROOT: TEST_EMBEDDING_CACHE_ROOT,
 } as const;
 
 /**

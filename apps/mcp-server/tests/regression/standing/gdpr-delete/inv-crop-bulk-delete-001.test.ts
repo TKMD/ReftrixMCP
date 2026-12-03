@@ -3,345 +3,277 @@
 
 /**
  * Standing Regression Suite — gdpr-delete / INV-CROP-BULK-DELETE-001
- * (legacy crop bulk deletion leaves no crop file, no stored path and one audit row)
+ * (the legacy crop path columns are gone, and nothing reads or writes them)
  *
- * INV-CROP-BULK-DELETE-001: after `purge-legacy-crops.ts --confirm`
- *   (a) no UUID directory remains under `<root>/crops/`,
- *   (b) 0 rows with a non-NULL `crop_storage_path` remain in `section_embeddings`
- *       and `component_part_embeddings`,
- *   (c) `hasCrop` (the `section.inspect` part summary) is false for the page,
- *   (d) exactly 1 `crop_legacy_bulk_deleted` audit row exists for the run,
- *   (e) when the stored paths point outside the resolved crops directory the
- *       database is NOT touched and the run is reported as failed.
+ * History: this invariant first pinned the result of the legacy crop bulk-deletion
+ * script (`purge-legacy-crops.ts --confirm`: no crop directory, no stored path, one
+ * audit row). After the script ran on real data, the `crop_storage_path` columns were
+ * dropped and the script was deleted (ADR-0044 Amendment 3). The invariant now pins
+ * the end state:
  *
- * Positive controls: the dry-run test proves the fixture really has crops, paths
- * and a `hasCrop = true` page before the confirm run, so a zero afterwards is not
- * vacuous; the mismatch test proves the assertions detect a residue.
+ *   (a) the migrated database has no `crop_storage_path` column in any table,
+ *   (b) `schema.prisma` declares no `cropStoragePath` / `crop_storage_path` field on
+ *       `SectionEmbedding` or `ComponentPartEmbedding`,
+ *   (c) no code line under `apps/mcp-server/src` or `apps/mcp-server/scripts` names
+ *       the column (comments excluded),
+ *   (d) the bulk-deletion script is not present,
+ *   (e) the drop migration's guard: with a value present it raises and both columns
+ *       remain; with all values NULL it drops both; a re-run is a no-op. It runs on
+ *       scratch tables in a scratch schema inside one transaction (search_path set
+ *       locally), so the real tables are never touched.
  *
- * Real database (testcontainer) + sandbox file system under `os.tmpdir()`.
+ * 履歴: 当初は legacy crop 一括削除 script の結果を固定していた。script を実データで
+ * 実行した後に列を drop し script を削除したので、今は「列が無い・誰も読み書きしない」
+ * 終状態を固定する。
+ *
+ * Positive controls: (a) the same catalog query finds `vision_skip_reason` /
+ * `visual_skip_reason`, so a zero is not a broken query; (b) the same model block
+ * holds those fields; (c) the scanner flags a synthetic code line.
+ *
+ * Real database (testcontainer, migrated by globalSetup) + source reads.
  * `.skip()` / `.todo()` are prohibited.
  *
- * @see apps/mcp-server/scripts/purge-legacy-crops.ts
+ * @see packages/database/prisma/migrations/20261120120000_drop_crop_storage_path/migration.sql
  */
 
-import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { assertInvName } from "../_setup/inv-assert";
-import {
-  createTestPrismaClient,
-  seedGdprFixture,
-  truncateGdprDomainTables,
-  type GdprFixtureIds,
-} from "../_setup/gdpr-test-fixtures";
-import {
-  isFailedRun,
-  parseArgs,
-  runPurge,
-  type PurgePrismaClient,
-} from "../../../../scripts/purge-legacy-crops";
-import { AUDIT_ACTION_CROP_LEGACY_BULK_DELETED } from "../../../../src/audit/audit-actions";
-import {
-  bootstrapAuditLogServiceForScript,
-  resetAuditLogPrismaClientFactory,
-  resetAuditLogService,
-} from "../../../../src/services/audit-log.service";
-import { resolveCropRoot } from "../../../../src/services/part/crop-persistence.helper";
-import { getSectionParts } from "../../../../src/services/section-detail.service";
-import { clearResolvedRootCache } from "../../../../src/services/screenshot-persistence.service";
+import { createTestPrismaClient } from "../_setup/gdpr-test-fixtures";
+
+const MCP_ROOT = path.resolve(__dirname, "../../../..");
+const SCHEMA_PATH = path.resolve(MCP_ROOT, "../../packages/database/prisma/schema.prisma");
+const MIGRATION_PATH = path.resolve(
+  MCP_ROOT,
+  "../../packages/database/prisma/migrations/20261120120000_drop_crop_storage_path/migration.sql"
+);
+const COLUMN_PATTERN = /\b(crop_storage_path|cropStoragePath)\b/;
 
 let prisma: PrismaClient;
 
-async function placeCrops(ids: GdprFixtureIds): Promise<string> {
-  const cropRoot = await resolveCropRoot();
-  if (!cropRoot.includes("/reftrix-test-")) {
-    throw new Error(
-      `[inv-crop-bulk-delete-001] refusing to write outside the test root: ${cropRoot}`
-    );
-  }
-  const dir = path.join(cropRoot, ids.webPageId);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(dir, "section.png"), "png", { mode: 0o600 });
-  fs.writeFileSync(path.join(dir, "part.png"), "png", { mode: 0o600 });
-  await prisma.$executeRawUnsafe(
-    `UPDATE section_embeddings SET crop_storage_path = $1 WHERE section_pattern_id = $2::uuid`,
-    path.join(dir, "section.png"),
-    ids.sectionPatternId
-  );
-  await prisma.$executeRawUnsafe(
-    `UPDATE component_part_embeddings SET crop_storage_path = $1 WHERE component_part_id = $2::uuid`,
-    path.join(dir, "part.png"),
-    ids.componentPartId
-  );
-  return dir;
-}
-
-async function nonNullPathRows(): Promise<number> {
-  const rows = await prisma.$queryRawUnsafe<Array<{ n: bigint }>>(
-    `SELECT (SELECT COUNT(*) FROM section_embeddings WHERE crop_storage_path IS NOT NULL)
-          + (SELECT COUNT(*) FROM component_part_embeddings WHERE crop_storage_path IS NOT NULL) AS n`
-  );
+async function columnCount(columnName: string, tableName?: string): Promise<number> {
+  const rows = tableName
+    ? await prisma.$queryRawUnsafe<Array<{ n: bigint }>>(
+        `SELECT COUNT(*) AS n FROM information_schema.columns
+          WHERE table_schema = current_schema() AND column_name = $1 AND table_name = $2`,
+        columnName,
+        tableName
+      )
+    : await prisma.$queryRawUnsafe<Array<{ n: bigint }>>(
+        `SELECT COUNT(*) AS n FROM information_schema.columns
+          WHERE table_schema = current_schema() AND column_name = $1`,
+        columnName
+      );
   return Number(rows[0]!.n);
 }
 
-async function auditRowCount(): Promise<number> {
-  return prisma.auditLog.count({ where: { action: AUDIT_ACTION_CROP_LEGACY_BULK_DELETED } });
+/** Return the body of `model <name> { ... }` from schema.prisma, or throw when absent. */
+function modelBlock(schema: string, name: string): string {
+  const m = new RegExp(`\\nmodel\\s+${name}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(schema);
+  if (!m) throw new Error(`[inv-crop-bulk-delete-001] model ${name} not found in schema.prisma`);
+  return m[1]!;
 }
 
-async function hasCrop(ids: GdprFixtureIds): Promise<boolean> {
-  const parts = await getSectionParts(ids.sectionPatternId, 50);
-  return parts.some((p) => p.hasCrop);
-}
-
-/** sha256 over every relative path and file content under dir (absent dir hashes the empty tree). */
-function treeHash(dir: string): string {
-  const h = createHash("sha256");
-  const walk = (d: string): void => {
-    if (!fs.existsSync(d)) return;
-    for (const e of fs
-      .readdirSync(d, { withFileTypes: true })
-      .sort((a, b) => a.name.localeCompare(b.name))) {
-      const full = path.join(d, e.name);
-      h.update(`${path.relative(dir, full)}\0`);
-      if (e.isDirectory()) walk(full);
-      else if (e.isFile()) h.update(fs.readFileSync(full));
+/**
+ * Lines that name the column in code. Block comments (also when they open or close
+ * in the middle of a line, with code before or after them), `//` comments and `*`
+ * JSDoc continuation lines are ignored.
+ */
+function findColumnReferences(src: string): string[] {
+  const hits: string[] = [];
+  let inBlock = false;
+  for (const raw of src.split("\n")) {
+    let code = "";
+    let i = 0;
+    while (i < raw.length) {
+      if (inBlock) {
+        const end = raw.indexOf("*/", i);
+        if (end < 0) break;
+        inBlock = false;
+        i = end + 2;
+        continue;
+      }
+      const block = raw.indexOf("/*", i);
+      const lineComment = raw.indexOf("//", i);
+      if (lineComment >= 0 && (block < 0 || lineComment < block)) {
+        code += raw.slice(i, lineComment);
+        break;
+      }
+      if (block >= 0) {
+        code += raw.slice(i, block);
+        inBlock = true;
+        i = block + 2;
+        continue;
+      }
+      code += raw.slice(i);
+      break;
     }
-  };
-  walk(dir);
-  return h.digest("hex");
+    if (code.trim().startsWith("*")) continue;
+    if (COLUMN_PATTERN.test(code)) hits.push(raw.trim());
+  }
+  return hits;
 }
 
-function cropDirsIn(cropRoot: string): string[] {
-  return fs.existsSync(cropRoot) ? fs.readdirSync(cropRoot) : [];
+/**
+ * Split the drop migration into executable statements: the DO block (ends at `$$;`)
+ * and the statements after it. Comment lines are removed first.
+ */
+function migrationStatements(): string[] {
+  const sql = fs
+    .readFileSync(MIGRATION_PATH, "utf8")
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("--"))
+    .join("\n");
+  const end = sql.indexOf("$$;");
+  if (end < 0) throw new Error("[inv-crop-bulk-delete-001] DO block not found in the migration");
+  const doBlock = sql.slice(0, end + 2).trim();
+  const rest = sql
+    .slice(end + 3)
+    .split(";")
+    .map((x) => x.trim())
+    .filter((x) => x.length > 0);
+  return [doBlock, ...rest];
 }
 
-describe("INV-CROP-BULK-DELETE-001: legacy crop bulk deletion leaves no file, no path and one audit row", () => {
+function listCodeFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...listCodeFiles(full));
+    else if (/\.(ts|mts|cts|js|mjs|cjs|sh)$/.test(e.name)) out.push(full);
+  }
+  return out;
+}
+
+describe("INV-CROP-BULK-DELETE-001: the legacy crop path columns are gone and nothing reads or writes them", () => {
   beforeAll(async () => {
     prisma = createTestPrismaClient();
     await prisma.$connect();
-    bootstrapAuditLogServiceForScript(prisma);
-    clearResolvedRootCache();
   });
 
   afterAll(async () => {
-    resetAuditLogService();
-    resetAuditLogPrismaClientFactory();
     await prisma?.$disconnect();
   });
 
-  beforeEach(async () => {
-    await truncateGdprDomainTables(prisma);
-    const cropRoot = await resolveCropRoot();
-    if (cropRoot.includes("/reftrix-test-")) fs.rmSync(cropRoot, { recursive: true, force: true });
+  it("INV-CROP-BULK-DELETE-001: (a) the migrated database has no crop_storage_path column (positive control: the skip-reason columns are found)", async () => {
+    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
+    expect(await columnCount("vision_skip_reason", "section_embeddings")).toBe(1);
+    expect(await columnCount("visual_skip_reason", "component_part_embeddings")).toBe(1);
+
+    expect(await columnCount("crop_storage_path")).toBe(0);
+  }, 60_000);
+
+  it("INV-CROP-BULK-DELETE-001: (b) schema.prisma declares no crop path field on the embedding models", () => {
+    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
+    const schema = fs.readFileSync(SCHEMA_PATH, "utf8");
+    const section = modelBlock(schema, "SectionEmbedding");
+    const part = modelBlock(schema, "ComponentPartEmbedding");
+    expect(section).toMatch(/\bvisionSkipReason\b/);
+    expect(part).toMatch(/\bvisualSkipReason\b/);
+
+    expect(findColumnReferences(section)).toEqual([]);
+    expect(findColumnReferences(part)).toEqual([]);
+    expect(findColumnReferences(schema)).toEqual([]);
   });
 
-  it("INV-CROP-BULK-DELETE-001: dry-run changes nothing (positive control: the fixture has crops, paths and hasCrop = true)", async () => {
+  it("INV-CROP-BULK-DELETE-001: (c) no code line in src or scripts names the column (positive control: the scanner flags a code line)", () => {
     assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const ids = await seedGdprFixture(prisma);
-    await placeCrops(ids);
-    const cropRoot = await resolveCropRoot();
-    const treeBefore = treeHash(cropRoot);
+    expect(findColumnReferences("const x = row.cropStoragePath;")).toHaveLength(1);
+    expect(findColumnReferences("SELECT crop_storage_path FROM t")).toHaveLength(1);
+    expect(findColumnReferences("// crop_storage_path\n * cropStoragePath")).toEqual([]);
+    expect(findColumnReferences("/* c */ const a = row.cropStoragePath;")).toHaveLength(1);
+    expect(findColumnReferences("/* a\n b */ const a = row.cropStoragePath;")).toHaveLength(1);
+    expect(findColumnReferences("const a = 1; /* crop_storage_path */")).toEqual([]);
 
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: true,
-      confirm: false,
-    });
-
-    expect(r.dirsDeleted).toBe(1);
-    expect(treeHash(cropRoot)).toBe(treeBefore);
-    expect(cropDirsIn(cropRoot)).toEqual([ids.webPageId]);
-    expect(await nonNullPathRows()).toBe(2);
-    expect(await hasCrop(ids)).toBe(true);
-    expect(await auditRowCount()).toBe(0);
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: confirm leaves 0 crop directories, 0 stored paths, hasCrop = false and exactly 1 audit row", async () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const idsA = await seedGdprFixture(prisma);
-    const idsB = await seedGdprFixture(prisma);
-    await placeCrops(idsA);
-    await placeCrops(idsB);
-    const cropRoot = await resolveCropRoot();
-    expect(await nonNullPathRows()).toBe(4);
-    expect(await hasCrop(idsA)).toBe(true);
-
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-    });
-
-    expect(isFailedRun(r)).toBe(false);
-    expect(cropDirsIn(cropRoot)).toEqual([]);
-    expect(await nonNullPathRows()).toBe(0);
-    expect(await hasCrop(idsA)).toBe(false);
-    expect(await hasCrop(idsB)).toBe(false);
-    expect(await auditRowCount()).toBe(1);
-
-    // idempotent: the second run finds nothing and adds no audit row
-    const again = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-    });
-    expect(again.dirsDeleted + again.sectionRowsCleared + again.partRowsCleared).toBe(0);
-    expect(isFailedRun(again)).toBe(false);
-    expect(await auditRowCount()).toBe(1);
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: stored paths outside the resolved crops directory delete nothing (files, database, audit) and fail the run", async () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const ids = await seedGdprFixture(prisma);
-    await placeCrops(ids);
-    await prisma.$executeRawUnsafe(
-      `UPDATE section_embeddings SET crop_storage_path = '/elsewhere/crops/x/section.png'
-        WHERE section_pattern_id = $1::uuid`,
-      ids.sectionPatternId
+    const files = [
+      ...listCodeFiles(path.join(MCP_ROOT, "src")),
+      ...listCodeFiles(path.join(MCP_ROOT, "scripts")),
+    ];
+    expect(files.length).toBeGreaterThan(100);
+    const offenders = files.flatMap((f) =>
+      findColumnReferences(fs.readFileSync(f, "utf8")).map(
+        (l) => `${path.relative(MCP_ROOT, f)}: ${l}`
+      )
     );
-    const cropRoot = await resolveCropRoot();
-    const treeBefore = treeHash(cropRoot);
-    expect(treeBefore).not.toBe(treeHash(path.join(cropRoot, "absent")));
+    expect(offenders).toEqual([]);
+  });
 
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-    });
-
-    expect(r.rootMismatchRows).toBeGreaterThan(0);
-    expect(isFailedRun(r)).toBe(true);
-    expect(r.dirsDeleted).toBe(0);
-    expect(treeHash(cropRoot)).toBe(treeBefore);
-    expect(await nonNullPathRows()).toBe(2);
-    expect(await hasCrop(ids)).toBe(true);
-    expect(await auditRowCount()).toBe(0);
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: a UUID-named symlink and a non-UUID entry are left in place, their page keeps its stored path, and the run fails", async () => {
+  it("INV-CROP-BULK-DELETE-001: (d) the bulk-deletion script is not present", () => {
     assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const kept = await seedGdprFixture(prisma);
-    const removed = await seedGdprFixture(prisma);
-    const keptDir = await placeCrops(kept);
-    await placeCrops(removed);
-    const cropRoot = await resolveCropRoot();
-    // replace the kept page's directory with a symlink to a target outside the crops root
-    const target = fs.mkdtempSync(path.join(path.dirname(cropRoot), "symlink-target-"));
-    fs.writeFileSync(path.join(target, "keep.png"), "png");
-    fs.rmSync(keptDir, { recursive: true, force: true });
-    fs.symlinkSync(target, keptDir);
-    fs.writeFileSync(path.join(cropRoot, "not-a-uuid.txt"), "x");
-    const targetBefore = treeHash(target);
+    expect(fs.existsSync(path.join(MCP_ROOT, "scripts", "purge-legacy-crops.ts"))).toBe(false);
+  });
 
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-    });
-
-    expect(r.skippedUnsafe).toBe(2);
-    expect(isFailedRun(r)).toBe(true);
-    expect(r.dirsDeleted).toBe(1);
-    expect(fs.lstatSync(keptDir).isSymbolicLink()).toBe(true);
-    expect(treeHash(target)).toBe(targetBefore);
-    expect(fs.existsSync(path.join(cropRoot, "not-a-uuid.txt"))).toBe(true);
-    // the kept page keeps both stored paths; the removed page loses its own
-    expect(await nonNullPathRows()).toBe(2);
-    expect(await hasCrop(kept)).toBe(true);
-    expect(await hasCrop(removed)).toBe(false);
-    // the audit row records the partial run as a failure
-    const audit = await prisma.auditLog.findMany({
-      where: { action: AUDIT_ACTION_CROP_LEGACY_BULK_DELETED },
-    });
-    expect(audit).toHaveLength(1);
-    expect(audit[0]!.result).toBe("failure");
-    fs.rmSync(target, { recursive: true, force: true });
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: a crops directory that is a symlink aborts the run before anything is deleted", async () => {
+  it("INV-CROP-BULK-DELETE-001: (e) the migration guard raises while a value remains, drops all-NULL columns, and a re-run is a no-op", async () => {
     assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const ids = await seedGdprFixture(prisma);
-    const cropRoot = await resolveCropRoot();
-    const real = fs.mkdtempSync(path.join(path.dirname(cropRoot), "crops-real-"));
-    fs.rmSync(cropRoot, { recursive: true, force: true });
-    fs.symlinkSync(real, cropRoot);
-    fs.mkdirSync(path.join(real, ids.webPageId));
-    fs.writeFileSync(path.join(real, ids.webPageId, "section.png"), "png");
-    const before = treeHash(real);
-
-    await expect(
-      runPurge(prisma as unknown as PurgePrismaClient, { dryRun: false, confirm: true })
-    ).rejects.toThrow(/symlink/);
-
-    expect(treeHash(real)).toBe(before);
-    expect(await auditRowCount()).toBe(0);
-    fs.rmSync(cropRoot, { force: true });
-    fs.rmSync(real, { recursive: true, force: true });
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: an orphan directory (no web_pages row) is deleted and counted", async () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const cropRoot = await resolveCropRoot();
-    const orphan = path.join(cropRoot, randomUUID());
-    fs.mkdirSync(orphan, { recursive: true });
-    fs.writeFileSync(path.join(orphan, "section.png"), "png");
-
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-    });
-
-    expect(r.orphanDirs).toBe(1);
-    expect(r.dirsDeleted).toBe(1);
-    expect(fs.existsSync(orphan)).toBe(false);
-    expect(await auditRowCount()).toBe(1);
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: --web-page-id limits the run to that page", async () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const target = await seedGdprFixture(prisma);
-    const other = await seedGdprFixture(prisma);
-    await placeCrops(target);
-    const otherDir = await placeCrops(other);
-
-    const r = await runPurge(prisma as unknown as PurgePrismaClient, {
-      dryRun: false,
-      confirm: true,
-      webPageId: target.webPageId,
-    });
-
-    expect(r.dirsDeleted).toBe(1);
-    expect(await hasCrop(target)).toBe(false);
-    expect(await hasCrop(other)).toBe(true);
-    expect(fs.existsSync(otherDir)).toBe(true);
-  }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: when the database update fails after files were deleted, the run throws and still writes a failure audit row", async () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    const ids = await seedGdprFixture(prisma);
-    const dir = await placeCrops(ids);
-    const failing: PurgePrismaClient = {
-      $queryRaw: (q, ...v) => (prisma as unknown as PurgePrismaClient).$queryRaw(q, ...v),
-      $executeRaw: () => Promise.reject(new Error("simulated connection loss")),
+    const statements = migrationStatements();
+    expect(statements[0]).toMatch(/^DO \$\$/);
+    expect(statements).toHaveLength(3);
+    const schema = `inv_crop_guard_${Date.now().toString(36)}`;
+    const colsLeft = async (tx: PrismaClient): Promise<number> => {
+      const r = await tx.$queryRawUnsafe<Array<{ n: bigint }>>(
+        `SELECT COUNT(*) AS n FROM information_schema.columns
+          WHERE table_schema = $1 AND column_name = 'crop_storage_path'`,
+        schema
+      );
+      return Number(r[0]!.n);
     };
 
-    await expect(runPurge(failing, { dryRun: false, confirm: true })).rejects.toThrow(
-      /simulated connection loss/
+    let guardError = "";
+    let afterGuard = -1;
+    let afterDrop = -1;
+    let afterRerun = -1;
+    await prisma.$transaction(
+      async (t) => {
+        const tx = t as unknown as PrismaClient;
+        await tx.$executeRawUnsafe(`CREATE SCHEMA ${schema}`);
+        await tx.$executeRawUnsafe(`SET LOCAL search_path TO ${schema}`);
+        await tx.$executeRawUnsafe(
+          `CREATE TABLE section_embeddings (id int, crop_storage_path text)`
+        );
+        await tx.$executeRawUnsafe(
+          `CREATE TABLE component_part_embeddings (id int, crop_storage_path text)`
+        );
+        await tx.$executeRawUnsafe(
+          `INSERT INTO section_embeddings VALUES (1, NULL), (2, '/x/crops/a/s.png')`
+        );
+        await tx.$executeRawUnsafe(
+          `INSERT INTO component_part_embeddings VALUES (1, '/x/crops/a/p.png')`
+        );
+
+        // value present: the DO block raises; roll back to the savepoint, both columns remain
+        await tx.$executeRawUnsafe(`SAVEPOINT guard`);
+        try {
+          for (const st of statements) await tx.$executeRawUnsafe(st);
+        } catch (e) {
+          guardError = String((e as Error).message);
+        }
+        await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT guard`);
+        afterGuard = await colsLeft(tx);
+
+        // all NULL: both columns are dropped
+        await tx.$executeRawUnsafe(`UPDATE section_embeddings SET crop_storage_path = NULL`);
+        await tx.$executeRawUnsafe(`UPDATE component_part_embeddings SET crop_storage_path = NULL`);
+        for (const st of statements) await tx.$executeRawUnsafe(st);
+        afterDrop = await colsLeft(tx);
+
+        // re-run where the columns are gone: no error
+        for (const st of statements) await tx.$executeRawUnsafe(st);
+        afterRerun = await colsLeft(tx);
+
+        await tx.$executeRawUnsafe(`DROP SCHEMA ${schema} CASCADE`);
+      },
+      { timeout: 30_000 }
     );
 
-    expect(fs.existsSync(dir)).toBe(false);
-    const audit = await prisma.auditLog.findMany({
-      where: { action: AUDIT_ACTION_CROP_LEGACY_BULK_DELETED },
-    });
-    expect(audit).toHaveLength(1);
-    expect(audit[0]!.result).toBe("failure");
-    expect((audit[0]!.details as { dirsDeleted?: number; aborted?: boolean }).dirsDeleted).toBe(1);
-    expect((audit[0]!.details as { aborted?: boolean }).aborted).toBe(true);
+    expect(guardError).toMatch(/2 row\(s\) still hold a crop_storage_path value/);
+    expect(guardError).toContain(
+      "prisma migrate resolve --rolled-back 20261120120000_drop_crop_storage_path"
+    );
+    expect(afterGuard).toBe(2);
+    expect(afterDrop).toBe(0);
+    expect(afterRerun).toBe(0);
   }, 60_000);
-
-  it("INV-CROP-BULK-DELETE-001: parseArgs is dry-run unless --confirm and rejects a malformed --web-page-id", () => {
-    assertInvName(expect.getState().currentTestName ?? "", "INV-CROP-BULK-DELETE-001");
-    expect(parseArgs(["node", "s"]).dryRun).toBe(true);
-    expect(parseArgs(["node", "s", "--confrim"]).dryRun).toBe(true);
-    expect(parseArgs(["node", "s", "--confirm"]).dryRun).toBe(false);
-    expect(() => parseArgs(["node", "s", "--web-page-id=../x"])).toThrow(/valid UUID/);
-  });
 });

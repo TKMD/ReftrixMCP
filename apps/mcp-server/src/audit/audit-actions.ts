@@ -184,6 +184,24 @@ export const AUDIT_ACTOR_BACKFILL_RECONCILIATION_CRON =
   "system:backfill-reconciliation-cron" as const;
 
 /**
+ * `backfill-reconciliation-cron` — the LEGACY bare (no `system:` prefix) `audit_logs.actor` that
+ * `expireSkippedRowOverTTL` / `pinSkippedRowOverRetryCap` have always emitted. The value is
+ * pinned (rows already written carry it, `audit.query` consumers filter on it), so it is NOT
+ * migrated to {@link AUDIT_ACTOR_BACKFILL_RECONCILIATION_CRON}; the constant only removes the
+ * hardcoded literal from the callsites. 既存の行がこの値を持つため値は変えない（literal の定数化のみ）。
+ */
+export const AUDIT_ACTOR_BACKFILL_RECONCILIATION_CRON_LEGACY =
+  "backfill-reconciliation-cron" as const;
+
+/**
+ * `backfill_retry_exhausted` — emitted by the reconciliation cron when a skipped_* page is pinned
+ * to `failed` at the skip-recovery retry cap (the plain pin, and the pin after the truncated rows
+ * expired but transient re-capture rows remain, ADR-0018 Amendment 13 §8.12). Value unchanged
+ * from the earlier literal. 値は従来の literal と同じ。
+ */
+export const AUDIT_ACTION_BACKFILL_RETRY_EXHAUSTED = "backfill_retry_exhausted" as const;
+
+/**
  * `embedding_backfill_autospawn_failed` — `ensureAllWorkersRunningStaggered()`
  * rejection path (`page.analyze` / `page.batch_analyze` 起動時の auto-spawn 失敗) で
  * emit する固定 action 名。
@@ -1032,21 +1050,22 @@ export const AUDIT_ACTOR_SCREENSHOT_STORAGE_MIGRATION =
   "system:screenshot-storage-migration" as const;
 
 /**
- * `crop_legacy_bulk_deleted` — legacy crop 一括削除 script
- * (`purge-legacy-crops.ts`) の audit action。
+ * `crop_legacy_bulk_deleted` — legacy crop 一括削除 script（削除済み）の audit action。
+ * 今は emit されない。過去の run の行（§11 の既定で 365 日保持）を識別するために定数を残す。
  *
- * Emitted by the operator script once per `--confirm` run that deleted at least one
- * crop directory or cleared at least one `crop_storage_path` value, recording the
- * bulk deletion as a GDPR Art.30 processing-activity record. `targetId` is
- * truncated through `truncateAuditTargetId`; `details` carries numeric values only
- * (CWE-209). Never emitted by a dry-run.
+ * Audit action of the legacy crop bulk-deletion operator script, which wrote one row per
+ * `--confirm` run that deleted something (GDPR Art.30 record). The script was deleted
+ * together with the crop path columns (ADR-0044 Amendment 3), so nothing emits this
+ * action any more; the constant stays so rows from past runs (kept 365 days, §11) remain
+ * identifiable.
  */
 export const AUDIT_ACTION_CROP_LEGACY_BULK_DELETED = "crop_legacy_bulk_deleted" as const;
 
 /**
- * `system:crop-legacy-purge` — canonical `audit_logs.actor` literal for the legacy
- * crop bulk-deletion script. SSOT-bound `system:` prefixed actor; template-literal
- * construction is forbidden (see the Worker actor naming SSOT convention).
+ * `system:crop-legacy-purge` — canonical `audit_logs.actor` literal of the legacy
+ * crop bulk-deletion script (deleted; no longer emitted, kept for past rows). SSOT-bound
+ * `system:` prefixed actor; template-literal construction is forbidden (see the Worker
+ * actor naming SSOT convention).
  */
 export const AUDIT_ACTOR_CROP_LEGACY_PURGE = "system:crop-legacy-purge" as const;
 
@@ -1096,3 +1115,32 @@ export const AUDIT_ACTOR_SCREENSHOT_RETENTION_CRON = "system:screenshot-retentio
  */
 export const AUDIT_ACTOR_SCREENSHOT_RETENTION_OPERATOR =
   "system:screenshot-retention-operator" as const;
+
+/**
+ * `backfill_stale_rows_repaired` — #332 / #346 より前の不具合が `web_pages` に残した backfill 行を
+ * operator CLI (`src/scripts/repair-stale-backfill-rows.ts`) が直した run 単位の記録。
+ *
+ * Emitted once per `--confirm` run of the stale-backfill-row repair CLI that changed at least one
+ * row: `completed` rows whose failure reason / failure time were cleared, and capped
+ * `failed` + `supervisor_restart_orphan` rows moved to `completed` (nothing remains) or to
+ * `failed_with_known_reason` with the retry count reset (the recovery cron re-enqueues them).
+ * GDPR Art.30 processing record. One row per run, never per page: `targetId` is the literal
+ * `"all"`; `details` carries only counts, enums and `truncateAuditTargetId`-truncated ids
+ * (`webPageIdsTruncated`, capped, with `webPageIdsOmitted`). Dry-runs and runs that changed
+ * nothing never emit.
+ *
+ * `audit_logs` 行: actor = {@link AUDIT_ACTOR_BACKFILL_STALE_ROW_REPAIR}。dry-run と何も変えなかった
+ * run は書かない。Template-literal 構築禁止 (INV-AUDIT-EMIT-SSOT-IMPORT-001)。
+ *
+ * @see apps/mcp-server/DATA_RETENTION.md §11.15
+ * @see CONTRIBUTING.md §"Worker actor naming SSOT"
+ */
+export const AUDIT_ACTION_BACKFILL_STALE_ROWS_REPAIRED = "backfill_stale_rows_repaired" as const;
+
+/**
+ * `system:backfill-stale-row-repair` — `audit_logs.actor` of the stale-backfill-row repair CLI.
+ * SSOT-bound `system:` prefixed actor; template-literal construction is forbidden.
+ *
+ * @see CONTRIBUTING.md §"Worker actor naming SSOT"
+ */
+export const AUDIT_ACTOR_BACKFILL_STALE_ROW_REPAIR = "system:backfill-stale-row-repair" as const;

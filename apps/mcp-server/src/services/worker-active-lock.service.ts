@@ -321,9 +321,17 @@ export interface OrphanLockEntry {
  *
  * Redis ベースの worker-active lock マネージャ。
  */
+/**
+ * Upper bound for waiting until the service's own Redis connection is ready.
+ * 自前の Redis 接続が ready になるまで待つ上限。
+ */
+const OWNED_CLIENT_READY_TIMEOUT_MS = 3_000;
+
 export class WorkerActiveLockService {
   private readonly redis: Redis;
   private readonly ownedRedis: boolean;
+  private readyPromise: Promise<void> | null = null;
+  private closed = false;
 
   constructor(options: WorkerActiveLockServiceOptions = {}) {
     if (options.redis) {
@@ -333,6 +341,58 @@ export class WorkerActiveLockService {
       this.redis = createRedisClient({ purpose: "client" });
       this.ownedRedis = true;
     }
+  }
+
+  /**
+   * Returns the Redis client after its connection is ready.
+   *
+   * The service's own client is `purpose: "client"` (`lazyConnect: true`,
+   * `enableOfflineQueue: false`), so a command sent before the connection is
+   * ready is rejected at once. That made the first lock call of every fresh
+   * process report "redis unavailable" and fail open (2026-11-09). Wait for
+   * `ready` (one shared promise, bounded by OWNED_CLIENT_READY_TIMEOUT_MS);
+   * on timeout or `end` the command is still sent and fails as before, so
+   * the fail-open / fail-closed contract is unchanged. An injected client is
+   * the caller's responsibility and is returned as is.
+   *
+   * After `end` (the `purpose: "client"` retry strategy gives up after 3
+   * attempts, so a short Redis restart is enough) ioredis never reconnects on
+   * its own; a long-lived heartbeat would then fail until the process exits.
+   * Unless `close()` was called, reconnect from `end` the same way.
+   *
+   * 自前の接続は lazyConnect かつ offline queue なしのため、接続前の最初の
+   * コマンドが即座に失敗し、新しい process の最初の lock が毎回 fail-open
+   * していた。ready を待つ（共有 Promise、上限あり）。待てなくても従来どおり
+   * コマンドを送って失敗させるので、fail-open / fail-closed の契約は変えない。
+   * `end`（retry 3 回で諦めた状態）からは ioredis は自動で再接続しないため、
+   * `close()` 済みでなければ同じ手順で再接続する。
+   */
+  private async client(): Promise<Redis> {
+    const r = this.redis;
+    if (!this.ownedRedis || r.status === "ready") return r;
+    if (r.status === "close" || (r.status === "end" && this.closed)) return r;
+    if (!this.readyPromise) {
+      this.readyPromise = new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer);
+          r.off("ready", done);
+          r.off("end", done);
+          resolve();
+        };
+        const timer = setTimeout(done, OWNED_CLIENT_READY_TIMEOUT_MS);
+        r.once("ready", done);
+        r.once("end", done);
+        if (r.status === "wait" || r.status === "end") {
+          r.connect().catch(() => {
+            // Surfaced by the command that follows (or by end / timeout).
+          });
+        }
+      }).finally(() => {
+        this.readyPromise = null;
+      });
+    }
+    await this.readyPromise;
+    return r;
   }
 
   // ==========================================================================
@@ -408,7 +468,7 @@ export class WorkerActiveLockService {
 
     const key = WorkerActiveLockService.keyFor(workerType);
     try {
-      const result = await this.redis.set(key, nonce, "EX", LOCK_TTL_SECONDS, "NX");
+      const result = await (await this.client()).set(key, nonce, "EX", LOCK_TTL_SECONDS, "NX");
       if (result === "OK") {
         return { ok: true };
       }
@@ -444,7 +504,9 @@ export class WorkerActiveLockService {
           return 0
         end
       `;
-      const result = await this.redis.eval(script, 1, key, nonce, String(LOCK_TTL_SECONDS * 1000));
+      const result = await (
+        await this.client()
+      ).eval(script, 1, key, nonce, String(LOCK_TTL_SECONDS * 1000));
       return result === 1;
     } catch (error) {
       logger.warn("[WorkerActiveLock] extendLock failed (non-fatal)", {
@@ -467,7 +529,7 @@ export class WorkerActiveLockService {
   async releaseLock(workerType: WorkerType, nonce: string): Promise<boolean> {
     const key = WorkerActiveLockService.keyFor(workerType);
     try {
-      const result = await this.redis.eval(RELEASE_LUA, 1, key, nonce);
+      const result = await (await this.client()).eval(RELEASE_LUA, 1, key, nonce);
       return result === 1;
     } catch (error) {
       logger.warn("[WorkerActiveLock] releaseLock failed (non-fatal)", {
@@ -511,7 +573,7 @@ export class WorkerActiveLockService {
   async probeExistingLock(workerType: WorkerType): Promise<CheckExistingLockResult> {
     const key = WorkerActiveLockService.keyFor(workerType);
     try {
-      const value = await this.redis.get(key);
+      const value = await (await this.client()).get(key);
       if (value === null) {
         return { unavailable: false, exists: false };
       }
@@ -542,13 +604,11 @@ export class WorkerActiveLockService {
    * @throws Error when boot-time SCRIPT LOAD invariant is violated
    */
   async pinLuaScripts(): Promise<void> {
-    await this.redis.script("LOAD", PER_JOB_RELEASE_LUA);
-    await this.redis.script("LOAD", PER_JOB_LOCK_LUA);
-    const loaded = (await this.redis.script(
-      "EXISTS",
-      PER_JOB_RELEASE_SHA,
-      PER_JOB_LOCK_SHA
-    )) as number[];
+    await (await this.client()).script("LOAD", PER_JOB_RELEASE_LUA);
+    await (await this.client()).script("LOAD", PER_JOB_LOCK_LUA);
+    const loaded = (await (
+      await this.client()
+    ).script("EXISTS", PER_JOB_RELEASE_SHA, PER_JOB_LOCK_SHA)) as number[];
     if (!Array.isArray(loaded) || !loaded.every((x) => x === 1)) {
       throw new Error("Lua script pinning failed (boot-time SCRIPT LOAD invariant violated)");
     }
@@ -626,15 +686,15 @@ export class WorkerActiveLockService {
       String(minIntervalMs),
     ];
     try {
-      return await this.redis.evalsha(PER_JOB_LOCK_SHA, 2, ...args);
+      return await (await this.client()).evalsha(PER_JOB_LOCK_SHA, 2, ...args);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes("NOSCRIPT")) {
         // Transparent re-pin (observability via worker_lua_script_reload at the
         // caller layer). Re-pin once, then retry; a second NOSCRIPT throws.
         logger.warn("[WorkerActiveLock] Lua SHA cache evicted, re-pinning (NOSCRIPT recovery)");
-        await this.redis.script("LOAD", PER_JOB_LOCK_LUA);
-        return await this.redis.evalsha(PER_JOB_LOCK_SHA, 2, ...args);
+        await (await this.client()).script("LOAD", PER_JOB_LOCK_LUA);
+        return await (await this.client()).evalsha(PER_JOB_LOCK_SHA, 2, ...args);
       }
       throw error;
     }
@@ -714,12 +774,16 @@ export class WorkerActiveLockService {
     bootEpoch: string
   ): Promise<unknown> {
     try {
-      return await this.redis.evalsha(PER_JOB_RELEASE_SHA, 1, jobLockKey, nonce, bootEpoch);
+      return await (
+        await this.client()
+      ).evalsha(PER_JOB_RELEASE_SHA, 1, jobLockKey, nonce, bootEpoch);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes("NOSCRIPT")) {
-        await this.redis.script("LOAD", PER_JOB_RELEASE_LUA);
-        return await this.redis.evalsha(PER_JOB_RELEASE_SHA, 1, jobLockKey, nonce, bootEpoch);
+        await (await this.client()).script("LOAD", PER_JOB_RELEASE_LUA);
+        return await (
+          await this.client()
+        ).evalsha(PER_JOB_RELEASE_SHA, 1, jobLockKey, nonce, bootEpoch);
       }
       throw error;
     }
@@ -742,16 +806,12 @@ export class WorkerActiveLockService {
     try {
       let cursor = "0";
       do {
-        const [nextCursor, keys] = (await this.redis.scan(
-          cursor,
-          "MATCH",
-          matchPattern,
-          "COUNT",
-          100
-        )) as [string, string[]];
+        const [nextCursor, keys] = (await (
+          await this.client()
+        ).scan(cursor, "MATCH", matchPattern, "COUNT", 100)) as [string, string[]];
         cursor = nextCursor;
         for (const key of keys) {
-          const value = await this.redis.get(key);
+          const value = await (await this.client()).get(key);
           entries.push(this.decodeOrphanEntry(key, value));
         }
       } while (cursor !== "0");
@@ -797,6 +857,7 @@ export class WorkerActiveLockService {
    */
   async close(): Promise<void> {
     if (this.ownedRedis) {
+      this.closed = true;
       try {
         await this.redis.quit();
       } catch {

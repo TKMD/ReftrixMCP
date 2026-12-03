@@ -1,0 +1,106 @@
+<!doctype html>
+<!-- 合成 fixture: 画像 50 枚のスライダーを持つ hero（描画の高さは 800px、件数による推定では非常に高くなる）。
+     Synthetic fixture: a hero with a 50-image slider (rendered 800px tall; the count-based estimate is huge). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Slider hero</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        position: relative;
+        height: 800px;
+        overflow: hidden;
+      }
+      .hero .slides {
+        display: flex;
+        height: 800px;
+      }
+      .hero .slides img {
+        width: 1920px;
+        height: 800px;
+        flex: 0 0 auto;
+        background: #345;
+      }
+      .hero h1 {
+        position: absolute;
+        top: 300px;
+        left: 80px;
+        color: #fff;
+        margin: 0;
+      }
+      .about {
+        height: 600px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 240px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">A</a><a href="/b">B</a><a href="/c">C</a></nav>
+    </header>
+    <section class="hero main-visual" data-eval-label="hero">
+      <div class="slides">
+        <img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /> <img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /> <img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," />
+        <img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /> <img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /> <img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," />
+        <img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /> <img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /> <img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," />
+        <img alt="" src="data:," /><img alt="" src="data:," /><img alt="" src="data:," /><img
+          alt=""
+          src="data:,"
+        /><img alt="" src="data:," />
+      </div>
+      <h1>Seasonal collection</h1>
+    </section>
+    <section class="about" data-eval-label="about">
+      <h2>About us</h2>
+      <p>We make things since 1999.</p>
+    </section>
+    <footer data-eval-label="footer"><p>&copy; 2026 Example</p></footer>
+  </body>
+</html>

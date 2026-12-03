@@ -17,7 +17,7 @@
  * 設計原則 / Design principles:
  *
  *   - **Strategy pattern (cyclomatic ≤5 per case, FIND-PLAN-TDA-T3B-04 M)**:
- *     `dispatchByReason()` は 12 reasons の per-reason handler を Record で
+ *     `dispatchByReason()` は 13 reasons の per-reason handler を Record で
  *     mapping。各 case body は cyclomatic ≤5 を保つ (early return × N + final
  *     return)。新 reason 追加時は `EMBEDDING_BACKFILL_FAILURE_REASONS` SSOT
  *     を更新 → TS exhaustiveness check が compile 時に未対応 case を flag する。
@@ -30,7 +30,7 @@
  *     `AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH` SSOT を使う)。
  *     hardcoded `slice(0, 8)` literal は禁止 (Wave 5 LCC drift detection)。
  *
- *   - **PII-safe**: `details` payload は `failureReason` (12-element enum
+ *   - **PII-safe**: `details` payload は `failureReason` (13-element enum
  *     SSOT) / `retryCount` (numeric) / `outcome` (string literal) のみ。
  *     URL / boot token / stack trace は出力禁止 (CWE-209)。
  *
@@ -277,13 +277,37 @@ export type FailureReasonPolicy =
   | "legacy_existing_path";
 
 /**
- * Classify a failure reason into auto-recovery policy bucket. Strategy
- * pattern dispatcher — exhaustive switch over all 12 SSOT enum values.
- *
- * Cyclomatic complexity: ≤5 per case (single switch, no branches per case).
- * Total CC for the function: 12 (one per case + 1 default) — accepted because
- * it is purely a classification table and passes the
- * "no nested decisions per case" contract.
+ * Policy bucket per failure reason. A `Record` over the SSOT union, so the
+ * compiler rejects a missing or unknown reason (the former exhaustive switch
+ * grew in complexity with every reason; 2026-11-10, `job_exception`).
+ * 失敗理由ごとの方針。SSOT の union を key にした Record なので、理由の漏れや
+ * 余分はコンパイルで弾かれる。
+ */
+export const FAILURE_REASON_POLICY: Readonly<
+  Record<EmbeddingBackfillFailureReason, FailureReasonPolicy>
+> = {
+  // Auto-recoverable: BackfillRecoveryReconciliationService handles
+  vision_residual: "auto_recoverable",
+  vision_unload_timeout: "auto_recoverable",
+  memory_pressure: "auto_recoverable",
+  stall_timeout: "auto_recoverable",
+  lock_lost: "auto_recoverable",
+  supervisor_restart_orphan: "auto_recoverable",
+  dual_run_race: "auto_recoverable",
+  job_exception: "auto_recoverable",
+  // Terminal unrecoverable: SEC contract — never retry
+  ssrf_blocked: "terminal_unrecoverable",
+  // Legacy existing path: already covered by skipped_* retry bucket
+  parity_check_failed: "legacy_existing_path",
+  bbox_unresolvable: "legacy_existing_path",
+  screenshot_missing: "legacy_existing_path",
+  fork_error: "legacy_existing_path",
+};
+
+/**
+ * Classify a failure reason into its auto-recovery policy bucket
+ * (`FAILURE_REASON_POLICY`). An unknown runtime value is treated as
+ * terminal (never retried), as the former switch default did.
  *
  * @param reason - Failure reason from `EMBEDDING_BACKFILL_FAILURE_REASONS` SSOT
  * @returns Policy bucket
@@ -291,34 +315,7 @@ export type FailureReasonPolicy =
 export function classifyFailureReasonPolicy(
   reason: EmbeddingBackfillFailureReason
 ): FailureReasonPolicy {
-  switch (reason) {
-    // Auto-recoverable: BackfillRecoveryReconciliationService handles
-    case "vision_residual":
-    case "vision_unload_timeout":
-    case "memory_pressure":
-    case "stall_timeout":
-    case "lock_lost":
-    case "supervisor_restart_orphan":
-    case "dual_run_race":
-      return "auto_recoverable";
-
-    // Terminal unrecoverable: SEC contract — never retry
-    case "ssrf_blocked":
-      return "terminal_unrecoverable";
-
-    // Legacy existing path: already covered by skipped_* retry bucket
-    case "parity_check_failed":
-    case "bbox_unresolvable":
-    case "screenshot_missing":
-    case "fork_error":
-      return "legacy_existing_path";
-
-    default: {
-      // Exhaustiveness check — adding a new EmbeddingBackfillFailureReason
-      // requires updating this switch. TS compiler enforces.
-      const _exhaustive: never = reason;
-      void _exhaustive;
-      return "terminal_unrecoverable";
-    }
-  }
+  return Object.prototype.hasOwnProperty.call(FAILURE_REASON_POLICY, reason)
+    ? FAILURE_REASON_POLICY[reason]
+    : "terminal_unrecoverable";
 }

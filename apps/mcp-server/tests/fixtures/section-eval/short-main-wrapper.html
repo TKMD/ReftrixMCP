@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- 合成 fixture: 短いページ。header と footer に挟まれた唯一の本文の包み（幅 980px、高さはビューポートの
+     2 倍未満）の中に、カルーセル・お知らせ・紹介・サービスの帯が積まれる。本文の包みは高さによらず
+     wrapper として帯に分ける（ADR-0056 Amendment 11）。
+     Synthetic fixture: a short page. The only main area framed by header and footer (980px wide,
+     under two viewports tall) stacks a carousel, news, about and services band; the main area is
+     split as a wrapper whatever its height (ADR-0056 Amendment 11). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Short main wrapper</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 150px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        box-sizing: border-box;
+      }
+      .wrapper {
+        width: 980px;
+        margin: 0 auto;
+        padding-top: 20px;
+      }
+      .slider {
+        height: 650px;
+        overflow: hidden;
+        background: #246;
+        color: #fff;
+      }
+      .slider .slide {
+        height: 650px;
+        padding: 200px 40px 0;
+        box-sizing: border-box;
+      }
+      .news {
+        height: 300px;
+        margin-top: 50px;
+      }
+      .info {
+        height: 360px;
+        margin-top: 30px;
+      }
+      .other {
+        height: 390px;
+      }
+      footer {
+        height: 600px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #09f;
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="page">
+      <header data-eval-label="navigation">
+        <a href="/">Logo</a><a href="/work">Our work</a><a href="/news">News</a
+        ><a href="/give">Donate</a>
+      </header>
+      <div class="wrapper">
+        <div class="slider" aria-roledescription="carousel" data-eval-label="hero">
+          <div class="slide" aria-roledescription="slide">
+            <p>Every child deserves a safe place to learn.</p>
+          </div>
+        </div>
+        <div class="news" data-eval-label="stories">
+          <h2>News</h2>
+          <ul>
+            <li><a href="/n1">2026.11.17 Emergency relief reaches three regions</a></li>
+            <li><a href="/n2">2026.11.10 Annual report published</a></li>
+            <li><a href="/n3">2026.11.02 Vaccines delivered to remote schools</a></li>
+          </ul>
+        </div>
+        <div class="info" data-eval-label="about">
+          <h3>About us</h3>
+          <p>A charity working for children's health and education in 190 countries.</p>
+        </div>
+        <div class="other" data-eval-label="feature">
+          <h3>Our services</h3>
+          <p>Monthly giving, legacy gifts and corporate partnerships.</p>
+        </div>
+      </div>
+      <footer data-eval-label="footer">
+        <p>Example Foundation, 1-2-3 Example Street</p>
+        <small>&copy; 2026 Example Foundation</small>
+      </footer>
+    </div>
+  </body>
+</html>

@@ -19,8 +19,18 @@ import type { IngestAdapterOptions, IngestResult } from "../../services/page-ing
 import { sanitizeHtml } from "../../utils/html-sanitizer";
 import { stripPartPids } from "../../utils/part-pid";
 import { isPartLiveGeometryEnabled } from "../../services/part/part-live-geometry";
+import { sanitizedPageMeta } from "../../utils/page-meta-text";
+import {
+  isLiveMotionGpuModeEnabled,
+  observeLiveMotionWithGpu,
+  shouldObserveWithGpu,
+  type GpuObservationOptions,
+  type LiveMotionGpuObservation,
+} from "../../services/motion/live-motion-gpu-probe";
 import { logger, isDevelopment } from "../../utils/logger";
+import { JobFailureError } from "../../utils/job-failure";
 import { normalizeUrlForStorage } from "../../utils/url-normalizer";
+import { buildPhase05UpsertArgs } from "./web-page-ingest-writes";
 import type { IScreenshotPersistenceService } from "../../services/screenshot-persistence.service";
 
 import {
@@ -31,6 +41,108 @@ import {
   HTML_HUGE_THRESHOLD,
   tryGarbageCollect,
 } from "./types";
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+/**
+ * 番号付き HTML と実測（パーツ・セクション、ADR-0056）を state に移し、他のフェーズと保存に使う
+ * 番号なしの HTML を返す。番号付き HTML はレイアウト解析とパーツ抽出だけが使う。
+ * Moves the numbered HTML and the part / section geometry (ADR-0056) into the state and returns
+ * the unnumbered HTML every other phase and every persisted string uses. Only layout analysis and
+ * part extraction see the numbered HTML.
+ */
+export function takeIngestGeometry(state: PipelineState, ingestResult: IngestResult): string {
+  const partGeometry = ingestResult.partGeometry ?? null;
+  const sectionGeometry = ingestResult.sectionGeometry ?? null;
+  const partStyles = ingestResult.partStyles ?? null;
+  if (partGeometry === null && sectionGeometry === null && partStyles === null) {
+    return ingestResult.html;
+  }
+  state.layoutHtml = ingestResult.html;
+  state.partGeometry = partGeometry;
+  state.partStyles = partStyles;
+  state.sectionGeometry = sectionGeometry;
+  return stripPartPids(ingestResult.html);
+}
+
+/** Motion が有効か（無効にされていなければ有効）/ Whether motion is enabled (unless disabled) */
+function isMotionEnabled(options: PhaseContext["options"]): boolean {
+  return options.features?.motion !== false;
+}
+
+/**
+ * 実ブラウザでの動きの記録（ADR-0057）を state に移す。Phase 2 が要約して結果に載せる。
+ * Moves the live motion record (ADR-0057) into the state; Phase 2 summarizes it into the result.
+ */
+function takeLiveMotion(state: PipelineState, ingestResult: IngestResult): void {
+  state.liveMotion = ingestResult.liveMotion ?? null;
+  // 取り込み時の WebGL 判定は捨てず、Phase 2 が専用ブラウザでのアクセスを省くかの判断に使う
+  // The ingest-time WebGL check is kept for Phase 2's decision on skipping the dedicated visit
+  state.ingestWebglDetection = ingestResult.webglDetection ?? null;
+  // ADR-0057 Amendment 3: 時間をおいた画面の差分。Phase 2 が結果に載せる
+  // ADR-0057 Amendment 3: the timed frame-diff; Phase 2 puts it in the results
+  state.liveMotionFrameDiff = ingestResult.frameDiff ?? null;
+}
+
+/**
+ * GPU mode（opt-in、ADR-0057 Amendment 3）の観測の条件。環境変数 `LIVE_MOTION_GPU_MODE=true`、Motion が
+ * 有効、記録が WebGL の関与を示し hardware が見えていない、のすべてを満たすときだけ観測のオプション
+ * （取り込みと同じ viewport）を返す。それ以外は null で、既定では常に null。
+ * Conditions for the opt-in GPU-mode observation (ADR-0057 Amendment 3): returns the observation options
+ * (the ingest's viewport) only when `LIVE_MOTION_GPU_MODE=true`, Motion is on, and the record shows
+ * WebGL involvement without a hardware renderer; otherwise null (always null by default).
+ */
+function gpuObservationOptions(
+  state: PipelineState,
+  ingestResult: IngestResult,
+  options: PhaseContext["options"],
+  deadlineAt: number
+): GpuObservationOptions | null {
+  if (!isMotionEnabled(options) || !isLiveMotionGpuModeEnabled()) return null;
+  const decision = shouldObserveWithGpu(state.liveMotion ?? null);
+  logger.info("[PageAnalyzeWorker] Live motion GPU mode decision", {
+    observe: decision.observe,
+    reason: decision.reason,
+  });
+  if (!decision.observe) return null;
+  return { ...gpuViewportOptions(ingestResult), deadlineAt };
+}
+
+/** 取り込みと同じ viewport を観測に渡す（取れなければ既定）/ The ingest's viewport for the observation (default when unknown) */
+function gpuViewportOptions(ingestResult: IngestResult): GpuObservationOptions {
+  const width = ingestResult.viewportInfo?.viewportWidth ?? 0;
+  const height = ingestResult.viewportInfo?.viewportHeight ?? 0;
+  return width > 0 && height > 0 ? { viewport: { width, height } } : {};
+}
+
+/**
+ * GPU mode の観測を state に移す。既定では何もしない。どの失敗も Phase 0 を止めない（fail-open）。
+ * Moves the GPU-mode observation into the state. Does nothing by default; no failure stops Phase 0
+ * (fail-open).
+ */
+async function takeLiveMotionGpu(
+  state: PipelineState,
+  url: string,
+  ingestResult: IngestResult,
+  options: PhaseContext["options"],
+  deps: Pick<IngestPhaseDeps, "observeLiveMotionGpu">,
+  deadlineAt: number
+): Promise<void> {
+  state.liveMotionGpu = null;
+  const observation = gpuObservationOptions(state, ingestResult, options, deadlineAt);
+  if (observation === null) return;
+  try {
+    const observe = deps.observeLiveMotionGpu ?? observeLiveMotionWithGpu;
+    state.liveMotionGpu = await observe(url, observation);
+  } catch (error) {
+    logger.warn("[PageAnalyzeWorker] Live motion GPU observation failed (non-fatal)", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    state.liveMotionGpu = null;
+  }
+}
 
 // ============================================================================
 // Types
@@ -53,6 +165,14 @@ export interface IngestPhaseDeps {
       upsert: (args: any) => Promise<{ id: string }>;
     };
   };
+  /**
+   * GPU mode の観測（テスト用の差し替え。既定は `observeLiveMotionWithGpu`、ADR-0057 Amendment 3）。
+   * GPU-mode observation (a test seam; defaults to `observeLiveMotionWithGpu`, ADR-0057 Amendment 3).
+   */
+  observeLiveMotionGpu?: (
+    url: string,
+    options?: GpuObservationOptions
+  ) => Promise<LiveMotionGpuObservation | null>;
   /**
    * Screenshot 永続化サービス（v0.4.0）
    * Screenshot persistence service (v0.4.0)
@@ -131,6 +251,18 @@ export async function processIngestPhase(
     simulateUserInteraction: true,
     skipScreenshot: false,
     capturePartGeometry: isPartLiveGeometryEnabled(),
+    // パーツ実測が無効でも、パーツの computed style だけは測る（無効だと computed_styles が空になる）
+    // Even with part live geometry off, read the parts' computed styles (off left computed_styles empty)
+    capturePartStyles: true,
+    // ADR-0056: セクションの実測は常に取る（パーツ実測の設定とは独立）
+    // ADR-0056: section geometry is always captured (independent of part live geometry)
+    captureSectionGeometry: true,
+    // ADR-0057: 実ブラウザでの動きを集める（Motion を無効にしたときは集めない）
+    // ADR-0057: collect live motion (not when motion is disabled)
+    captureLiveMotion: isMotionEnabled(options),
+    // ADR-0057 Amendment 3: 時間をおいた画面の差分（最後に撮る、1.5 秒以内）
+    // ADR-0057 Amendment 3: timed frame-diff (taken last, within 1.5 s)
+    captureFrameDiff: isMotionEnabled(options),
     ...(options.layoutOptions?.viewport
       ? {
           viewport: {
@@ -140,22 +272,21 @@ export async function processIngestPhase(
         }
       : {}),
   };
+  // 取り込みの締め切り（ジョブの timeout）。GPU の観測はこの残りの中に収める
+  // The ingest deadline (the job's timeout); the GPU observation must fit in what remains of it
+  const ingestDeadlineAt = Date.now() + fetchTimeout;
   const ingestResult = await deps.pageIngestAdapter.ingest(ingestOptions);
 
   if (!ingestResult.success || !ingestResult.html) {
-    throw new Error(ingestResult.error ?? "Failed to fetch HTML content");
+    throw new JobFailureError(ingestResult.failure ?? { code: "FETCH_HTML_FAILED" });
   }
 
   // 番号付き HTML はレイアウト解析とパーツ抽出だけに渡す。他の全フェーズと保存は従来と同じ HTML を使う。
   // Numbered HTML goes only to layout analysis and part extraction; every other phase and every
   // persisted string keeps the usual (unnumbered) HTML.
-  const html: string = ingestResult.partGeometry
-    ? stripPartPids(ingestResult.html)
-    : ingestResult.html;
-  if (ingestResult.partGeometry) {
-    state.layoutHtml = ingestResult.html;
-    state.partGeometry = ingestResult.partGeometry;
-  }
+  const html = takeIngestGeometry(state, ingestResult);
+  takeLiveMotion(state, ingestResult);
+  await takeLiveMotionGpu(state, url, ingestResult, options, deps, ingestDeadlineAt);
   // Extract screenshot reference early; ingestResult will be released after Phase 0.5
   const screenshotBase64: string | undefined = ingestResult.screenshots?.[0]?.data;
   statusTracker.completePhase("initializing");
@@ -251,35 +382,20 @@ export async function processIngestPhase(
       // upsert must NOT overwrite `analysisStatus` (W1 now only writes
       // `htmlContent` / `htmlHash` / `crawledAt`). This prevents W1 from
       // racing with the failure-path `markAnalysisFailed` write.
-      const createData: Record<string, unknown> = {
-        id: webPageId,
-        url: normalizedUrl,
-        title: null,
-        description: null,
-        sourceType: "user_provided",
-        usageScope: "inspiration_only",
-        htmlContent: sanitizedHtml,
-        htmlHash,
-        crawledAt: new Date(),
-      };
-      const updateData: Record<string, unknown> = {
-        htmlContent: sanitizedHtml,
-        htmlHash,
-        crawledAt: new Date(),
-      };
-      if (!phase0EarlyInsertEnabled) {
-        // legacy 挙動: 自身で `analysisStatus='pending'` を書き込む
-        // legacy behavior: write `analysisStatus='pending'` here (W1 path)
-        createData.analysisStatus = "pending";
-        updateData.analysisStatus = "pending";
-      }
-
-      const upsertResult = await deps.prisma.webPage.upsert({
-        where: { url: normalizedUrl },
-        create: createData,
-        update: updateData,
-        select: { id: true },
-      });
+      // 引数は web-page-ingest-writes.ts で組み立てる（常設テストも同じ関数を使う、§58 L-3）
+      // Arguments are built in web-page-ingest-writes.ts (the standing test uses the same function)
+      const upsertResult = await deps.prisma.webPage.upsert(
+        buildPhase05UpsertArgs({
+          webPageId,
+          normalizedUrl,
+          sanitizedHtml,
+          htmlHash,
+          // ページが返した title / description は信用せず Node 側で整形して保存する
+          // The page's own title / description are untrusted; sanitized in Node before saving
+          ...sanitizedPageMeta(ingestResult.metadata),
+          phase0EarlyInsertEnabled,
+        })
+      );
 
       // v0.1.0: actualWebPageIdを更新（layout.inspect等で正しいIDを使用するため）
       state.actualWebPageId = upsertResult.id;

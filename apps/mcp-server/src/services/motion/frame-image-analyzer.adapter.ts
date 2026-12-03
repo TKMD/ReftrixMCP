@@ -18,9 +18,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import sharp from "../../utils/sharp-safe";
 import pixelmatch from "pixelmatch";
+import { FRAME_DIR_OUTSIDE_MESSAGE, resolveAllowedFrameDir } from "../../utils/frame-dir-guard";
 import {
   FRAME_CAPTURE_SNAPSHOT_MAX_BYTES,
   FRAME_RASTER_ALLOW,
+  FRAME_SHARP_INPUT_OPTIONS,
   describeSnapshotFailure,
   readRasterFileSnapshot,
 } from "../../utils/image-format-gate";
@@ -228,10 +230,15 @@ export class FrameImageAnalyzerAdapter {
    * @returns Frame Image Analysis結果
    */
   async analyze(
-    framesDir: string,
+    framesDirInput: string,
     options: AnalyzeOptions = {}
   ): Promise<FrameImageAnalysisOutput> {
     const startTime = Date.now();
+    // frame sink: 許可範囲（tmpdir / REFTRIX_FRAME_ROOT）の外は読まない
+    const framesDir = resolveAllowedFrameDir(
+      framesDirInput,
+      () => new Error(FRAME_DIR_OUTSIDE_MESSAGE)
+    );
 
     // オプションのデフォルト値
     const sampleInterval = options.sampleInterval ?? DEFAULT_SAMPLE_INTERVAL;
@@ -450,7 +457,7 @@ export class FrameImageAnalyzerAdapter {
       FRAME_RASTER_ALLOW,
       FRAME_CAPTURE_SNAPSHOT_MAX_BYTES
     );
-    const { data, info } = await sharp(snapshot)
+    const { data, info } = await sharp(snapshot, FRAME_SHARP_INPUT_OPTIONS)
       .raw()
       .ensureAlpha()
       .toBuffer({ resolveWithObject: true });

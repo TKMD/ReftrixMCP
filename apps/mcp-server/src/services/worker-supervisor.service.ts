@@ -295,6 +295,23 @@ const DEFAULT_PAGE_RESTART_DELAY_MS = 3000;
 // symmetry and INV-PAGE-RESTART-DELAY-MIN-BOUND-CWE770-001 verifies the
 // boundary semantic.
 const PAGE_RESTART_DELAY_MS_MIN = 500;
+/**
+ * Upper bound of the page restart delay, the same as the backfill one (24 h). Above it the value falls
+ * back to the default: a delay above 2^31 - 1 ms overflows `setTimeout` (`scheduleRespawn`), which then
+ * fires after 1 ms. page の再起動の待ちの上限（backfill と同じ 24 時間）。超えると既定値に戻す
+ * （2^31 - 1 ms を超える待ちは `setTimeout` が溢れて 1 ms で発火する）。
+ */
+const PAGE_RESTART_DELAY_MS_MAX = BACKFILL_RESTART_DELAY_MS_MAX;
+
+/**
+ * Range of `WORKER_SHUTDOWN_TIMEOUT_MS` (1 s..1 h); outside it the default (10 s) is used. The
+ * timeout is a `setTimeout` delay too, and the worker's restart safety exit adds it to the restart
+ * delay, so both stay far below 2^31 - 1 ms. `WORKER_SHUTDOWN_TIMEOUT_MS` の範囲（1 秒..1 時間）。外れたら
+ * 既定値（10 秒）。これも `setTimeout` の待ちで、worker の再起動の安全策は再起動の待ちと足すので、
+ * どちらも 2^31 - 1 ms を大きく下回るようにする。
+ */
+const SHUTDOWN_TIMEOUT_MS_MIN = 1000;
+const SHUTDOWN_TIMEOUT_MS_MAX = 3_600_000;
 
 /**
  * ADR-0035 §Decision 3 canonical per-type restart cooldown helper.
@@ -306,7 +323,7 @@ const PAGE_RESTART_DELAY_MS_MIN = 500;
  * - `embedding-backfill` → `EMBEDDING_BACKFILL_RESTART_DELAY_MS`
  *   (default 8000ms, range 500..86400000ms)
  * - `page` (and legacy CLI flag `"page-analyze"`) → `WORKER_RESTART_DELAY_MS`
- *   (default 3000ms, Plan v4.1 CWE-770 boundary preserved)
+ *   (default 3000ms, range 500..86400000ms, Plan v4.1 CWE-770 boundary preserved)
  *
  * Plan v4.3 PR-M Phase 2 Step 6 Quality Gate refinement (PR-M-A scope
  * contract divergence closure). See module-level comment block above for
@@ -331,7 +348,8 @@ export function getRestartDelayMsForType(workerType: WorkerType | "page-analyze"
   return safeParseInt(
     process.env.WORKER_RESTART_DELAY_MS,
     DEFAULT_PAGE_RESTART_DELAY_MS,
-    PAGE_RESTART_DELAY_MS_MIN
+    PAGE_RESTART_DELAY_MS_MIN,
+    PAGE_RESTART_DELAY_MS_MAX
   );
 }
 
@@ -1012,7 +1030,12 @@ export function getWorkerSupervisor(): WorkerSupervisor {
       // OOM防止: 1ジョブごとにプロセス再起動 (env varでオーバーライド可)
       maxJobsBeforeRestart: safeParseInt(process.env.WORKER_MAX_JOBS_BEFORE_RESTART, 1),
       maxRestartAttempts: safeParseInt(process.env.WORKER_MAX_RESTART_ATTEMPTS, 10),
-      shutdownTimeoutMs: safeParseInt(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 10000, 1000),
+      shutdownTimeoutMs: safeParseInt(
+        process.env.WORKER_SHUTDOWN_TIMEOUT_MS,
+        10000,
+        SHUTDOWN_TIMEOUT_MS_MIN,
+        SHUTDOWN_TIMEOUT_MS_MAX
+      ),
       // Plan v4.4 PR-N-A / ADR-0035 Amendment 1 §Decision 5:
       // `restartDelayMs` factory env reading removed. Per-type cooldown is
       // resolved exclusively via `getRestartDelayMsForType(workerType)`

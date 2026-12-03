@@ -15,6 +15,7 @@
  * @module tools/layout/search.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { ZodError } from "zod";
 import { createDIFactory } from "../../utils/di-factory";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -604,7 +605,9 @@ export const layoutSearchToolDefinition = {
     "セクションパターンを自然言語クエリでセマンティック検索します。" +
     "日本語・英語の両方に対応しています。" +
     "hero、feature、cta、testimonial、pricing、footer等のセクションタイプでフィルタリングできます。" +
-    "use_vision_search=trueでvision_embeddingを使用したハイブリッド検索（RRF: 60% vision + 40% text）が可能です。",
+    "use_vision_search=trueでvision_embeddingを使用したハイブリッド検索（RRF: 60% vision + 40% text）が可能です。" +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Layout Search",
     readOnlyHint: true,

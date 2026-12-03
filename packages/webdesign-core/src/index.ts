@@ -13,8 +13,16 @@ export * from "./types";
 
 // Section Detector
 export { SectionDetector } from "./section-detector";
+// セクションの根の大きさの下限（Phase 0 の測定と揃える、ADR-0056 Amendment 2）
+// Section-root size floors (kept equal to the Phase 0 measurement, ADR-0056 Amendment 2)
+export {
+  BAND_OVERLAP_RATIO,
+  SECTION_MIN_HEIGHT_PX,
+  SECTION_MIN_WIDTH_RATIO,
+} from "./section-detector/candidates";
 
-// Section Classifier
+// Section Classifier（@deprecated: 本番は SectionDetector 内部の分類だけ、ADR-0056 Amendment 2）
+// Section Classifier (@deprecated: production uses only the classifier inside SectionDetector)
 export {
   SectionClassifier,
   type ClassificationRule,

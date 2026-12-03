@@ -57,6 +57,7 @@ import {
   partVisualPendingExclusionPredicate,
   sectionVisualPendingExclusionPredicate,
 } from "../workers/phases/types";
+import { truncateAuditTargetId } from "./audit-log.service";
 
 // =====================================================
 // Constants
@@ -842,7 +843,7 @@ async function backfillSections(
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01): row.id 8-char truncation
         // (project PII 規約) + sanitizeErrorMessage (CWE-209 defense).
-        errors.push(`section[${row.id.slice(0, 8) + "..."}]: ${sanitizeErrorMessage(error)}`);
+        errors.push(`section[${truncateAuditTargetId(row.id)}]: ${sanitizeErrorMessage(error)}`);
       }
     }
 
@@ -888,7 +889,7 @@ async function backfillMotions(
         backfilled++;
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01)
-        errors.push(`motion[${row.id.slice(0, 8) + "..."}]: ${sanitizeErrorMessage(error)}`);
+        errors.push(`motion[${truncateAuditTargetId(row.id)}]: ${sanitizeErrorMessage(error)}`);
       }
     }
 
@@ -949,7 +950,7 @@ async function backfillBackgrounds(
         backfilled++;
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01)
-        errors.push(`background[${row.id.slice(0, 8) + "..."}]: ${sanitizeErrorMessage(error)}`);
+        errors.push(`background[${truncateAuditTargetId(row.id)}]: ${sanitizeErrorMessage(error)}`);
       }
     }
 
@@ -1003,7 +1004,9 @@ async function backfillJsAnimations(
         });
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01)
-        errors.push(`jsAnimation[${row.id.slice(0, 8) + "..."}]: ${sanitizeErrorMessage(error)}`);
+        errors.push(
+          `jsAnimation[${truncateAuditTargetId(row.id)}]: ${sanitizeErrorMessage(error)}`
+        );
       }
     }
 
@@ -1178,7 +1181,7 @@ async function backfillResponsive(
         embeddingItems.push({ dbId: row.id, textRepresentation, embedding });
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01)
-        errors.push(`responsive-${row.id.slice(0, 8) + "..."}: ${sanitizeErrorMessage(error)}`);
+        errors.push(`responsive-${truncateAuditTargetId(row.id)}: ${sanitizeErrorMessage(error)}`);
       }
     }
 
@@ -1502,7 +1505,7 @@ async function backfillParts(
         });
       } catch (error) {
         // v0.4.0 PR-D-5 (SEC-S-01 + FIND-SEC-01)
-        errors.push(`part[${row.id.slice(0, 8) + "..."}]: ${sanitizeErrorMessage(error)}`);
+        errors.push(`part[${truncateAuditTargetId(row.id)}]: ${sanitizeErrorMessage(error)}`);
       }
     }
 

@@ -191,6 +191,10 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-latest
     needs: [lint, test-smoke]
+    # CO-R2-67: bound the job. Without it a synchronous regex hang runs to the 360-minute
+    # default. The measured local run of all unit tests is a few minutes; 45 leaves headroom
+    # for the Playwright install and the first model download.
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -225,8 +229,44 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
+      # ADR-0058 / INV-SEC-CHROMIUM-SANDBOX-003: every browser starts with the Chromium sandbox on.
+      # ubuntu-latest (24.04) restricts unprivileged user namespaces for non-AppArmor-profiled binaries,
+      # so the Playwright Chromium cannot start its sandbox until this is lifted (a CI runner is throwaway).
+      - name: Allow unprivileged user namespaces for the Chromium sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # CO-R2-93: every package that has a `test:unit` script runs here (mcp-server, core,
+      # webdesign-core, database, cli). The database tests that need a DB (tests/rls,
+      # tests/schema) skip here without DATABASE_URL and are NOT run by any CI job yet; they
+      # run in the local gate (`pnpm test`). Tracked: .claude/specs/tracked-issues/testing.md
+      # §40. example/reftrix4 is not run here either: its `test` is a static stale-token
+      # check (no test:unit script), it is a separate LP repo pushed by subtree and excluded
+      # from OSS, and the local gate runs it through `pnpm test` (§41).
+      # @reftrixmcp/ml is excluded from this step and runs in its own step below, because its
+      # tests load the e5 model.
       - name: Run unit tests
-        run: pnpm test:unit
+        run: pnpm test:unit --filter='!@reftrixmcp/ml'
+
+      # @reftrixmcp/ml loads multilingual-e5-base through @huggingface/transformers. Cache its
+      # directory so only the first run downloads the model. On a cold cache the vitest
+      # globalSetup of packages/ml downloads it once before the forks start (CO-R2-98), so
+      # no serial run is needed.
+      - name: Resolve transformers model cache dir
+        id: hf-cache
+        run: echo "dir=$(node -p "require('path').join(require('fs').realpathSync('packages/ml/node_modules/@huggingface/transformers'), '.cache')")" >> "$GITHUB_OUTPUT"
+
+      # Key: model id + revision + the lockfile (which fixes the transformers version). No
+      # restore-keys: a partial hit must not hand an older or foreign model dir to the tests.
+      # Not verified by hash (tracked: testing.md §26). The dir lives under the versioned
+      # transformers path, so a transformers bump misses the cache and downloads again (§42).
+      - name: Cache ML models / ML モデルキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.hf-cache.outputs.dir }}
+          key: ${{ runner.os }}-hf-Xenova-multilingual-e5-base-rev-main-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Run ml unit tests
+        run: pnpm --filter @reftrixmcp/ml test:unit
 
       - name: Upload coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -303,6 +343,12 @@ jobs:
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
+
+      # ADR-0058 / INV-SEC-CHROMIUM-SANDBOX-003: every browser starts with the Chromium sandbox on.
+      # ubuntu-latest (24.04) restricts unprivileged user namespaces for non-AppArmor-profiled binaries,
+      # so the Playwright Chromium cannot start its sandbox until this is lifted (a CI runner is throwaway).
+      - name: Allow unprivileged user namespaces for the Chromium sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Verify pgvector extension
         run: |
@@ -472,6 +518,12 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
+      # ADR-0058 / INV-SEC-CHROMIUM-SANDBOX-003: every browser starts with the Chromium sandbox on.
+      # ubuntu-latest (24.04) restricts unprivileged user namespaces for non-AppArmor-profiled binaries,
+      # so the Playwright Chromium cannot start its sandbox until this is lifted (a CI runner is throwaway).
+      - name: Allow unprivileged user namespaces for the Chromium sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Generate Prisma Client
         run: pnpm --filter @reftrixmcp/database db:generate
 
@@ -612,6 +664,43 @@ jobs:
             echo "emoji=:white_check_mark:" >> "$GITHUB_OUTPUT"
           fi
 
+      # CO-R2-63: ADR-0016 § CI Notification Sanitization, duplicated for this job.
+      # Scope (ADR-0016): only the free-text value that reaches Slack, that is the commit
+      # message / PR title. Branch, actor, run URL and job results are GitHub-controlled
+      # and are not redacted. Raw logs, dumps and audit rows are never sent to Slack.
+      # Order: (1) redact the 10 leakage patterns, (2) neutralize backticks so the text
+      # cannot close the code span in the payload, (3) escape the three characters Slack
+      # mrkdwn treats as control (& < >), so `<!channel>` / `<url|label>` stay plain text.
+      # The multi-line output uses a random delimiter: a fixed delimiter would let a commit
+      # message that contains that exact line end the value early and inject further outputs.
+      - name: Sanitize commit message
+        id: sanitize
+        env:
+          RAW_MSG: ${{ github.event.head_commit.message || github.event.pull_request.title || 'N/A' }}
+        run: |
+          # truncate to 500 characters first (UTF-8 aware) so a long body cannot flood Slack
+          RAW_SHORT=$(LC_ALL=C.UTF-8; printf '%s' "${RAW_MSG:0:500}")
+          SANITIZED=$(printf '%s\n' "$RAW_SHORT" \
+            | sed -E 's#postgres://[^[:space:]]+#postgres://<REDACTED>#g' \
+            | sed -E 's#redis://[^[:space:]]+#redis://<REDACTED>#g' \
+            | sed -E 's#password=[^[:space:]]+#password=<REDACTED>#gI' \
+            | sed -E 's#/home/[a-zA-Z0-9_.-]+#<HOME_REDACTED>#g' \
+            | sed -E 's#/tmp/reftrix-[A-Za-z0-9_-]+#<TMP_REDACTED>#g' \
+            | sed -E 's#[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}#<EMAIL_REDACTED>#g' \
+            | sed -E 's#Bearer +[A-Za-z0-9._-]+#Bearer <REDACTED>#g' \
+            | sed -E 's#(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]+#\1sk-<REDACTED>#g' \
+            | sed -E 's#sk_live_[A-Za-z0-9_-]+#sk_live_<REDACTED>#g' \
+            | sed -E 's#https?://[A-Za-z0-9.-]+\.(ngrok\.io|vercel\.app)[^[:space:]]*#<DEV_URL_REDACTED>#g' \
+            | sed -E 's#file://[^[:space:]]+#file://<REDACTED>#g' \
+            | tr '`' "'" \
+            | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+          delimiter="SANITIZED_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            echo "sanitized<<${delimiter}"
+            printf '%s\n' "$SANITIZED"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
       # CO-R2-53: build the Slack payload as a JSON file with jq instead of an
       # inline `payload:` template. Interpolating free text (commit message / PR
       # title) into the inline template broke the action's JSON/YAML parse whenever
@@ -628,7 +717,7 @@ jobs:
           SLACK_COLOR: ${{ steps.result.outputs.color }}
           SLACK_EMOJI: ${{ steps.result.outputs.emoji }}
           SLACK_BRANCH: ${{ github.ref_name }}
-          SLACK_COMMIT: ${{ github.event.head_commit.message || github.event.pull_request.title || 'N/A' }}
+          SLACK_COMMIT: ${{ steps.sanitize.outputs.sanitized }}
           SLACK_COMMIT_FENCE: "`"
           SLACK_ACTOR: ${{ github.actor }}
           SLACK_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

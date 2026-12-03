@@ -111,7 +111,13 @@ describe("INV-CRAWLER-UA-IDENTITY-001 browserUserAgent", () => {
       const text = fs.readFileSync(f, "utf8");
       if (text.includes("Reftrix/0.3.0")) offenders.push(`${rel}: Reftrix/0.3.0`);
       if (OFFLINE.has(rel)) continue;
-      const re = /\.newContext\(/g;
+      // 貸し出しの実装は呼び出し元の options をそのまま渡すだけ（呼び出し元の呼び出しを検査する）
+      // The lease implementation only passes the caller's options through (the callers' calls are checked)
+      if (rel === "services/shared-browser-manager.ts") continue;
+      // import の別名（`newLeasedContext as x`）も呼び出しとして検査する / also check import aliases (`newLeasedContext as x`)
+      const names = ["newLeasedContext"];
+      for (const a of text.matchAll(/\bnewLeasedContext\s+as\s+(\w+)/g)) names.push(a[1]!);
+      const re = new RegExp(`(?:\\.newContext|\\b(?:${names.join("|")}))\\(`, "g");
       let m: RegExpExecArray | null;
       while ((m = re.exec(text)) !== null) {
         // 呼び出しの括弧の中だけを見る / look only inside this call's parentheses

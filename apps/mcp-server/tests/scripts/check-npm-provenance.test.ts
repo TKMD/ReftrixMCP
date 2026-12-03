@@ -98,6 +98,31 @@ describe("INV-REGSYNC-WAIT-005: provenance rows", () => {
       { sha512Hex: "cd".repeat(64) },
       "attestation subject digest differs",
     ],
+    [
+      "workflow ref of a branch",
+      { ref: "refs/heads/v0.6.1" },
+      "workflow ref differs from refs/tags/v<version>",
+    ],
+    [
+      "workflow ref of another tag",
+      { ref: "refs/tags/v0.6.2" },
+      "workflow ref differs from refs/tags/v<version>",
+    ],
+    [
+      "workflow ref with a suffix",
+      { ref: "refs/tags/v0.6.1-evil" },
+      "workflow ref differs from refs/tags/v<version>",
+    ],
+    [
+      "a self-hosted builder id",
+      { builderId: "https://example.com/self-hosted" },
+      "builder id differs",
+    ],
+    [
+      "another build type",
+      { buildType: "https://example.com/buildtypes/other/v1" },
+      "build type differs",
+    ],
     ["no SLSA provenance entry", { slsa: false }, "no SLSA v1 provenance entry"],
     ["two SLSA provenance entries", { slsa: 2 }, "more than one SLSA v1 provenance entry"],
     [

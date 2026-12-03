@@ -35,7 +35,7 @@ Reftrix MCP Server provides web design layout analysis, motion detection, and qu
 | Zod               | 4.6.x                          | 入力バリデーション                                                         |
 | BullMQ            | 5.66.x                         | 非同期ジョブキュー（page.analyze）                                         |
 | Redis             | -                              | BullMQジョブキューのバックエンド（ポート: 27379）                          |
-| ONNX Runtime      | 1.21.x                         | ML推論（Embedding生成、Worker Thread化）                                   |
+| ONNX Runtime      | 1.30.x                         | ML推論（Embedding生成、Worker Thread化）                                   |
 
 ## インストール / Installation
 
@@ -68,6 +68,7 @@ Reftrix は Web ページの取得に Playwright のブラウザを使います�
 - (c) 本プロジェクトの AGPL-3.0-only はこれらのブラウザには及びません。本プロジェクトはブラウザを再配布しません。各ブラウザの利用条件は、取得した利用者に適用されます。
 - (d) 版は本パッケージが使う Playwright の版に固定しています。版を指定しない `npx playwright install` は別の revision のブラウザを入れることがあります。
 - ブラウザは本パッケージの SBOM に含まれません。
+- (e) **full 版（Google Chrome for Testing。Google の正式ビルドで Chrome 追加利用規約が適用されます。[docs/LICENSE-THIRD-PARTY.md](../../docs/LICENSE-THIRD-PARTY.md) を参照）が必要です。** 共有の取り込みブラウザはこのビルド（Playwright の `channel: "chromium"`）で起動し、ネットワーク処理（NetworkService）にも sandbox をかけます。`npx playwright install chromium` は full 版と headless shell の両方を入れます。**`--only-shell` は付けないでください**（full 版が無いと、ブラウザ未導入の固定文言で失敗し、headless shell に黙って切り替えません）。運用者が明示的に headless shell を選ぶ場合だけ、環境変数 `REFTRIX_SHARED_BROWSER_BUILD=headless-shell`（worker の環境と MCP クライアントの `env` の両方）を設定します（ネットワーク処理の sandbox は無効になり、起動のたびに警告が出ます）。
 
 Reftrix uses a Playwright browser to fetch web pages. **The browser is not included in this package.** Download it yourself from Playwright's distribution server (Microsoft) with the command above.
 
@@ -76,6 +77,7 @@ Reftrix uses a Playwright browser to fetch web pages. **The browser is not inclu
 - (c) This project's AGPL-3.0-only license does not extend to these browsers, and this project does not redistribute them. Each browser's terms apply to you as the person who downloads it.
 - (d) The version is pinned to the Playwright version this package uses. Running `npx playwright install` without a version may install a browser from a different revision.
 - The browser is not part of this package's SBOM.
+- (e) **The full build (Google Chrome for Testing, an official Google build under the Google Chrome Additional Terms of Service; see [docs/LICENSE-THIRD-PARTY.md](../../docs/LICENSE-THIRD-PARTY.md)) is required.** The shared ingest browser runs this build (Playwright's `channel: "chromium"`) so that its network service (NetworkService) is sandboxed too. `npx playwright install chromium` installs both the full build and the headless shell. **Do not pass `--only-shell`**: without the full build the call fails with the fixed browser-not-installed message and never silently falls back to the headless shell. Only an operator who explicitly wants the headless shell sets `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` (in both the worker environment and the MCP client `env`; the network-stack sandbox is then off and every launch warns).
 
 #### `--ignore-scripts` で install した場合 / If You Installed with `--ignore-scripts`
 
@@ -128,6 +130,10 @@ pnpm start
   }
 }
 ```
+
+ブラウザは Chromium の sandbox を有効にして起動します。sandbox を起動できない環境（user namespace の制限、root での実行、Docker の既定の seccomp、`kernel.apparmor_restrict_unprivileged_userns=1` の Ubuntu 24.04 以降）では固定文言のエラーで失敗します。直せない場合の最後の手段として、運用者が承知のうえで `"REFTRIX_CHROMIUM_SANDBOX": "false"` を上の `env`（MCP サーバー。`.env.local` は読みません）と worker の環境の**両方**に置けます（起動のたびに警告が出ます）。手順は [トラブルシューティング 2.13](../../docs/users-guide/04-troubleshooting.md) を参照。
+
+The browser starts with the Chromium sandbox on. Where the sandbox cannot start (user-namespace limits, running as root, Docker's default seccomp, Ubuntu 24.04+ with `kernel.apparmor_restrict_unprivileged_userns=1`) it fails with a fixed message. As a last resort an operator who accepts the risk can set `"REFTRIX_CHROMIUM_SANDBOX": "false"` in **both** the `env` above (the MCP server; it does not read `.env.local`) and the worker's environment (every launch then logs a warning). See [Troubleshooting 2.13](../../docs/users-guide/04-troubleshooting.md).
 
 ## MCPツール一覧（<!-- gen:tool-count -->28<!-- /gen:tool-count -->ツール） / MCP Tool List (<!-- gen:tool-count -->28<!-- /gen:tool-count --> Tools)
 
@@ -234,7 +240,7 @@ Webページからモーション/アニメーションパターンを検出・�
 {
   pageId?: string;          // WebページID（htmlと排他、detection_mode='css'時に使用）
   html?: string;            // HTMLコンテンツ（最大10MB、detection_mode='css'時に使用）
-                            // ※ stdio では 1 message（JSON escape 後の byte 数）が 10 MiB を超えると transport が読取を停止し、実行中の request も中断される。error 応答は返らない
+                            // ※ stdio では 1 message（JSON escape 後の byte 数）が 10 MiB を超えると transport が読取を停止し、実行中の request も中断される。error 応答は返らず、server は `stdio transport closed unexpectedly` を stderr に記録して終了コード 1 で終了する（client が再起動する）
   css?: string;             // 追加CSSコンテンツ
   url?: string;             // 対象URL（detection_mode='video'/'runtime'/'hybrid'時に必須）
   detection_mode?: 'css' | 'runtime' | 'hybrid' | 'video' | 'library_only';
@@ -317,7 +323,7 @@ Webデザインの品質を3軸（独自性・技巧・文脈適合性）で評�
                             // - 'suggest_improvements': 評価結果に基づく改善提案生成
   pageId?: string;          // WebページID（htmlと排他）
   html?: string;            // HTMLコンテンツ（最大10MB）
-                            // ※ stdio では 1 message（JSON escape 後の byte 数）が 10 MiB を超えると transport が読取を停止し、実行中の request も中断される。error 応答は返らない
+                            // ※ stdio では 1 message（JSON escape 後の byte 数）が 10 MiB を超えると transport が読取を停止し、実行中の request も中断される。error 応答は返らず、server は `stdio transport closed unexpectedly` を stderr に記録して終了コード 1 で終了する（client が再起動する）
   weights?: {
     originality?: number;   // 独自性の重み（0-1、デフォルト0.35）
     craftsmanship?: number; // 技巧の重み（0-1、デフォルト0.4）
@@ -712,8 +718,8 @@ npm で `@reftrixmcp/mcp-server` を利用する場合、リポジトリ root �
 
 ### エラーメッセージサニタイズ / Error Message Sanitization (CWE-209)
 
-`sanitizeErrorMessage()` ユーティリティ（`utils/sanitize-error.ts`）で内部構造の漏洩を防止。<!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count -->ファイル・<!-- gen:tool-count -->28<!-- /gen:tool-count -->ツールに適用（<!-- gen:sanitize-import-count -->100<!-- /gen:sanitize-import-count -->ファイルでインポート）。
-`sanitizeErrorMessage()` utility (`utils/sanitize-error.ts`) prevents internal structure leakage. Applied to <!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count --> files and <!-- gen:tool-count -->28<!-- /gen:tool-count --> tools (<!-- gen:sanitize-import-count -->100<!-- /gen:sanitize-import-count --> import files).
+`sanitizeErrorMessage()` ユーティリティ（`utils/sanitize-error.ts`）で内部構造の漏洩を防止。<!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count -->ファイル・<!-- gen:tool-count -->28<!-- /gen:tool-count -->ツールに適用（<!-- gen:sanitize-import-count -->101<!-- /gen:sanitize-import-count -->ファイルでインポート）。
+`sanitizeErrorMessage()` utility (`utils/sanitize-error.ts`) prevents internal structure leakage. Applied to <!-- gen:sanitize-usage-count -->109<!-- /gen:sanitize-usage-count --> files and <!-- gen:tool-count -->28<!-- /gen:tool-count --> tools (<!-- gen:sanitize-import-count -->101<!-- /gen:sanitize-import-count --> import files).
 
 ---
 

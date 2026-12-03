@@ -10,28 +10,115 @@
  * @module services/page-ingest-adapter
  */
 
+import { newLeasedContext } from "./shared-browser-manager";
 import { browserUserAgent } from "../utils/browser-user-agent";
 import { type Browser, type Page, type BrowserContext } from "playwright";
 import { logger, isDevelopment } from "../utils/logger";
-import { GPU_BROWSER_BASE_ARGS } from "../utils/gpu-browser-args";
+import { GPU_BROWSER_BASE_ARGS, NO_WEBGL_SANDBOXED_ARGS } from "../utils/gpu-browser-args";
 import { BrowserProcessManager } from "./browser-process-manager";
-import { isUrlAllowedByRobotsTxt } from "@reftrixmcp/core";
+import { isUrlAllowedByRobotsTxt, type RobotsTxtCheckResult } from "@reftrixmcp/core";
 import { McpError, ErrorCode } from "../utils/errors";
-import { BROWSER_MISSING_MESSAGE, isBrowserMissingError } from "../utils/browser-missing";
+import {
+  attachJobFailure,
+  robotsBlockedFailure,
+  knownRobotsFetchErrorDetail,
+  classifyBrowserError,
+  classifyError,
+  classifyNavigationMessage,
+  getAttachedJobFailure,
+  type JobFailure,
+} from "../utils/job-failure";
 import {
   waitForFiniteAnimations,
   FINITE_ANIMATION_WAIT_MAX_MS,
 } from "../utils/wait-for-finite-animations";
 import { launchChromium } from "../utils/launch-chromium";
+import { SharedBrowserManager } from "./shared-browser-manager";
 import { isBlockedHost } from "../utils/url-validator";
 import { isNonPublicAddress } from "@reftrixmcp/core";
-import { sanitizeErrorMessage } from "../utils/sanitize-error";
+import { renderJobFailureForClient } from "../utils/sanitize-error";
 import net from "node:net";
 import {
   PartGeometryCapture,
   stripPartPids,
   type PartGeometryMap,
 } from "./part/part-live-geometry";
+import { SectionGeometryCapture } from "./section/section-geometry-capture";
+import {
+  LAZY_SCROLL_MAX_ITERATIONS,
+  scrollThroughPageForLazyContent,
+  shouldScrollForLazyContent,
+} from "./page-lazy-scroll";
+import { capturePartStyles, type PartStylesMap } from "./part/part-style-capture";
+import {
+  LIVE_MOTION_RECORD_KEY,
+  collectLiveMotion,
+  installLiveMotionHook,
+  type LiveMotionInventory,
+} from "./motion/live-motion-capture";
+import { captureFrameDiff, type LiveMotionFrameDiff } from "./motion/live-motion-frame-diff";
+import type { SectionGeometry } from "./section/section-geometry";
+
+/**
+ * 番号付きの HTML を返すか（パーツかセクションの実測があるとき）/ Whether to keep numbered HTML
+ */
+function keepNumberedHtml(
+  partGeometry: PartGeometryMap | null,
+  sectionGeometry: SectionGeometry | null,
+  partStyles: PartStylesMap | null = null
+): boolean {
+  return partGeometry !== null || sectionGeometry !== null || partStyles !== null;
+}
+
+/**
+ * パーツの実測位置が無いとき（無効・失敗・残ったパーツ無し・時間切れ）、番号付きのパーツ候補の
+ * computed style だけを読む（`capturePartStyles` の依頼時）。実測があれば実測が style も返すので
+ * 何もしない。番号が無い・時間切れ・失敗は null。
+ * Reads just the computed styles of the numbered part candidates when asked and there is no part
+ * live geometry (off, failed, nothing kept, out of time). A no-op when the live geometry exists (it
+ * returns styles too); null without numbering, on timeout or on failure.
+ */
+export async function readPartStylesWhenAsked(
+  page: Page,
+  options: { capturePartStyles?: boolean },
+  partCapture: PartGeometryCapture | null,
+  partGeometry: PartGeometryMap | null,
+  sectionCapture: SectionGeometryCapture,
+  deadlineAt: number
+): Promise<PartStylesMap | null> {
+  if (partGeometry !== null || !options.capturePartStyles) return null;
+  // 番号はパーツ実測が振っていればその候補を、そうでなければセクションの実測が振った候補を使う
+  // Use the part capture's candidates when it numbered the page, else the section capture's
+  if (partCapture?.isNumbered) {
+    return capturePartStyles(page, [...partCapture.candidatePids], {
+      duplicates: partCapture.duplicatePids,
+      deadlineAt,
+    });
+  }
+  if (!sectionCapture.isNumbered) return null;
+  return capturePartStyles(page, sectionCapture.partCandidatePids(), {
+    duplicates: sectionCapture.duplicatePids(),
+    deadlineAt,
+  });
+}
+
+/** 実測を結果に付ける（あるものだけ）/ Attaches the measurements that exist */
+function attachIngestGeometry(
+  result: IngestResult,
+  partGeometry: PartGeometryMap | null,
+  sectionGeometry: SectionGeometry | null,
+  partStyles: PartStylesMap | null = null
+): void {
+  if (partGeometry) {
+    result.partGeometry = partGeometry;
+  }
+  if (partStyles) {
+    result.partStyles = partStyles;
+  }
+  if (sectionGeometry) {
+    result.sectionGeometry = sectionGeometry;
+  }
+}
 
 // =============================================
 // 型定義
@@ -136,6 +223,45 @@ export interface IngestAdapterOptions {
    * returned, `html` keeps `data-reftrix-pid`; strip it with `stripPartPids` before persisting.
    */
   capturePartGeometry?: boolean;
+  /**
+   * パーツ実測（`capturePartGeometry`）が無効でも、番号付きのパーツ候補の computed style だけを測る。
+   * 位置・候補の選別・bounding box には関与しない。`capturePartGeometry` が有効なときは実測が style も
+   * 返すので何もしない。`partStyles` が返ると `html` には `data-reftrix-pid` が残る（保存前に
+   * `stripPartPids` で外すこと）。`captureSectionGeometry` が番号を振れたときだけ動く。
+   * Read only the computed styles of numbered part candidates even when `capturePartGeometry` is off.
+   * Does not touch positions, candidate selection or bounding boxes. A no-op when
+   * `capturePartGeometry` is on (live geometry returns styles too). When `partStyles` is returned,
+   * `html` keeps `data-reftrix-pid` (strip it before persisting). Needs the numbering that
+   * `captureSectionGeometry` assigns.
+   */
+  capturePartStyles?: boolean;
+  /**
+   * セクションの実測位置をフルページのスクリーンショット直後に測る（ADR-0056）。true で実測が
+   * 取れたとき `html` には `data-reftrix-pid` が残り、`sectionGeometry` が返る。保存前に
+   * `stripPartPids` で外すこと。`capturePartGeometry` とは独立（番号は共有）。
+   * Measure section geometry right after the full-page screenshot (ADR-0056). When true and a
+   * measurement is returned, `html` keeps `data-reftrix-pid`; strip it before persisting.
+   * Independent of `capturePartGeometry` (the numbering is shared).
+   */
+  captureSectionGeometry?: boolean;
+  /**
+   * 実ブラウザでの動き（getContext・ライブラリ・canvas / video・rAF 等）を取り込みの終わりに集める
+   * （ADR-0057）。true で `liveMotion` が返る（失敗・時間切れは返らない）。hook 自体は WebGL の判定にも
+   * 使うので、この値に関係なく常に入れる。
+   * Collect live motion (getContext, libraries, canvas / video, rAF, ...) near the end of the ingest
+   * (ADR-0057). When true, `liveMotion` is returned (absent on failure or timeout). The hook itself
+   * is always installed because WebGL detection reads it too.
+   */
+  captureLiveMotion?: boolean;
+  /**
+   * 時間をおいたビューポートのスクリーンショット 3 枚の差分（frame-diff）を、取り込みの最後に集める
+   * （ADR-0057 Amendment 3）。true で `frameDiff` が返る（失敗・時間切れ・時間不足は返らない）。上限は
+   * 1.5 秒。
+   * Collect a timed frame-diff of three viewport screenshots at the very end of the ingest (ADR-0057
+   * Amendment 3). When true, `frameDiff` is returned (absent on failure, timeout or lack of time);
+   * capped at 1.5 s.
+   */
+  captureFrameDiff?: boolean;
   /** Computed Styles取得（デフォルトfalse、パフォーマンス考慮） */
   includeComputedStyles?: boolean;
   /** ソースタイプ */
@@ -174,7 +300,7 @@ export interface IngestAdapterOptions {
   forceKillOnTimeout?: boolean;
   /**
    * GPU有効化モード（WebGL重サイト向け）
-   * --use-angle=gl, --enable-gpu-rasterization, --ignore-gpu-blocklist を設定
+   * --use-angle=gl, --enable-gpu-rasterization を設定（--ignore-gpu-blocklist と --gpu-sandbox-start-early は渡さない、ADR-0058）
    * WebGL重サイト（Linear、Vercel、Notion等）のレンダリングパフォーマンス向上に使用
    * disableWebGL: trueと同時指定された場合はdisableWebGLが優先される
    * @default false
@@ -347,11 +473,55 @@ export interface IngestWarning {
 }
 
 /**
+ * 求められたときだけ実ブラウザでの動きを集める（ADR-0057）。失敗・時間切れは null。
+ * Collects live motion only when asked (ADR-0057); null on failure or timeout.
+ */
+async function collectLiveMotionWhenAsked(
+  page: Page,
+  options: { captureLiveMotion?: boolean },
+  deadlineAt: number
+): Promise<LiveMotionInventory | null> {
+  if (options.captureLiveMotion !== true) return null;
+  return collectLiveMotion(page, { deadlineAt });
+}
+
+/** 記録があるときだけ結果に付ける / Attaches the record only when there is one */
+function attachLiveMotion(result: IngestResult, liveMotion: LiveMotionInventory | null): void {
+  if (liveMotion) result.liveMotion = liveMotion;
+}
+
+/** 差分があるときだけ結果に付ける / Attaches the frame-diff only when there is one */
+function attachFrameDiff(result: IngestResult, frameDiff: LiveMotionFrameDiff | null): void {
+  if (frameDiff) result.frameDiff = frameDiff;
+}
+
+/**
+ * 求められたときだけ、時間をおいた画面の差分を撮る（ADR-0057 Amendment 3）。スクリーンショット・
+ * 実測・アニメーションの再開・動きの記録が済んだ後に呼ぶ。失敗・時間切れ・時間不足は null。
+ * Takes the timed frame-diff only when asked (ADR-0057 Amendment 3), after the screenshot, geometry
+ * measurement, animation resume and live-motion record; null on failure, timeout or lack of time.
+ */
+async function collectFrameDiffWhenAsked(
+  page: Page,
+  options: { captureFrameDiff?: boolean },
+  deadlineAt: number
+): Promise<LiveMotionFrameDiff | null> {
+  if (options.captureFrameDiff !== true) return null;
+  return captureFrameDiff(page, { deadlineAt });
+}
+
+/**
  * インジェスト結果
  */
 export interface IngestResult {
   success: boolean;
+  /** client 向けの失敗文言（`failure` を render したもの）/ client-facing failure text (the rendered `failure`) */
   error?: string;
+  /**
+   * 型付きの失敗（失敗時）。phase 0 はこれを `failedReason` の型付きコードとして投げる（ADR-0060）。
+   * The typed failure (on failure); phase 0 throws it as the typed code stored in `failedReason` (ADR-0060).
+   */
+  failure?: JobFailure;
   url: string;
   finalUrl: string;
   html: string;
@@ -364,6 +534,27 @@ export interface IngestResult {
    * Part-candidate document geometry (only with `capturePartGeometry`); `html` is then numbered.
    */
   partGeometry?: PartGeometryMap;
+  /**
+   * パーツ候補の computed style（`capturePartStyles` 時のみ）。このとき `html` は番号付き。
+   * Part-candidate computed styles (only with `capturePartStyles`); `html` is then numbered.
+   */
+  partStyles?: PartStylesMap;
+  /**
+   * 要素の文書座標の位置とセクション根のレイアウト（`captureSectionGeometry` 時のみ、ADR-0056）。
+   * このとき `html` は番号付き。/ Element geometry and section-root layout (only with
+   * `captureSectionGeometry`, ADR-0056); `html` is then numbered.
+   */
+  sectionGeometry?: SectionGeometry;
+  /**
+   * 実ブラウザでの動きの記録（`captureLiveMotion` 時のみ、ADR-0057）。
+   * Live motion record (only with `captureLiveMotion`, ADR-0057).
+   */
+  liveMotion?: LiveMotionInventory;
+  /**
+   * 時間をおいた画面の差分（`captureFrameDiff` 時のみ、ADR-0057 Amendment 3）。
+   * Timed frame-diff (only with `captureFrameDiff`, ADR-0057 Amendment 3).
+   */
+  frameDiff?: LiveMotionFrameDiff;
   viewportInfo: IngestViewportInfo;
   metadata: IngestPageMetadata;
   ingestedAt: Date;
@@ -427,37 +618,64 @@ const DNS_ERROR_PATTERNS = [
   "ENOTFOUND",
 ] as const;
 
-const NO_RESPONSE_MESSAGE = "No response received from page";
-
 /**
- * 取り込み失敗をクライアント向けの文言にする (CWE-209)。
- * Playwright の生のメッセージには call log やリダイレクト先の URL が入るため返さない。
- * 自前の McpError と `net::ERR_*` コードだけを残す。生のメッセージはサーバーログに出す。
+ * 取り込み失敗をクライアント向けの文言にする (CWE-209、ADR-0060)。
+ * 型付きの失敗（{@link toIngestFailure}）から文言を引く。Playwright の生のメッセージ（call log や
+ * リダイレクト先の URL）は返さない。生のメッセージはサーバーログに出す。
  *
- * Turn an ingest failure into a client-facing message (CWE-209). Playwright's raw
- * message carries its call log and redirect-target URLs, so it is never returned; only
- * our own McpError messages and the `net::ERR_*` code are kept. The raw message goes
- * to the server-side log.
+ * Turn an ingest failure into a client-facing message (CWE-209, ADR-0060): the text is looked up from the
+ * typed failure ({@link toIngestFailure}); Playwright's raw message (call log, redirect-target URLs) is
+ * never returned and goes to the server-side log.
  */
 export function toClientIngestError(error: unknown): string {
-  if (isBrowserMissingError(error)) {
-    return BROWSER_MISSING_MESSAGE;
-  }
+  return renderJobFailureForClient(toIngestFailure(error));
+}
+
+/** Playwright が応答を返さなかったときの内部の message（client には出ない）/ internal message when no response came (never shown to clients) */
+const NO_RESPONSE_INTERNAL_MESSAGE = "No response received from page";
+
+/** 取り込みの「遮断された URL」（型付き失敗つきの McpError）/ the blocked-URL McpError carrying its typed failure */
+function blockedUrlError(): McpError {
+  return attachJobFailure(new McpError(ErrorCode.FORBIDDEN, "Navigation ended at a blocked URL"), {
+    code: "BLOCKED_URL",
+  });
+}
+
+/** robots.txt 遮断の McpError（文言は型付き失敗の render と同じ）/ the robots.txt block McpError (text = the rendered typed failure) */
+function robotsBlockedError(url: string, robots: RobotsTxtCheckResult): McpError {
+  const failure = robotsBlockedFailure(url, robots.domain, robots.reason, robots.detail);
+  // detail は fetch_error の原因 (固定の enum)。有効なものだけ data に載せる / validated detail only
+  const detail =
+    failure.code === "ROBOTS_BLOCKED" ? knownRobotsFetchErrorDetail(failure.detail) : undefined;
+  return attachJobFailure(
+    new McpError(ErrorCode.ROBOTS_TXT_BLOCKED, renderJobFailureForClient(failure), {
+      domain: robots.domain,
+      reason: robots.reason,
+      ...(detail !== undefined ? { detail } : {}),
+    }),
+    failure
+  );
+}
+
+/**
+ * 取り込み失敗を型付きの失敗にする（ADR-0060）。生のメッセージは型に入らない（CWE-209）:
+ * 型付き失敗を付けた自前の McpError、ブラウザ起動失敗、`net::ERR_*` / timeout だけを残し、他は分類のみ。
+ * Turn an ingest failure into a typed failure; the raw message never enters it.
+ */
+export function toIngestFailure(error: unknown): JobFailure {
+  const attached = getAttachedJobFailure(error);
+  if (attached !== null) return attached;
+  const browser = classifyBrowserError(error);
+  if (browser !== null) return browser;
   if (error instanceof McpError) {
-    return error.message;
+    return {
+      code: "INGEST_REJECTED",
+      mcpCode: /^[A-Z_]{1,64}$/.test(error.code) ? error.code : "UNKNOWN",
+    };
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (message === NO_RESPONSE_MESSAGE) {
-    return message;
-  }
-  const netCode = /\bnet::ERR_[A-Z0-9_]+\b/.exec(message)?.[0];
-  if (/timeout|timed out/i.test(message)) {
-    return "Page load timeout";
-  }
-  if (netCode) {
-    return `Navigation failed (${netCode})`;
-  }
-  return sanitizeErrorMessage(error);
+  if (message === NO_RESPONSE_INTERNAL_MESSAGE) return { code: "NO_RESPONSE" };
+  return classifyNavigationMessage(message) ?? classifyError(error);
 }
 
 /**
@@ -510,11 +728,6 @@ const DEFAULT_VIEWPORT: IngestViewport = {
   height: 1080,
 };
 
-/** Lazy Loadingスクロール最小ステップ幅(px) / Min scroll step for lazy loading (px) */
-const LAZY_SCROLL_MIN_STEP_PX = 500;
-/** Lazy Loadingスクロール最大反復回数 / Max lazy loading scroll iterations */
-const LAZY_SCROLL_MAX_ITERATIONS = 50;
-
 /**
  * Lazy Loading スクロールの最大反復回数 (SSOT) を返す。
  * Returns the max lazy-loading scroll iteration cap (SSOT).
@@ -536,11 +749,6 @@ const LAZY_SCROLL_MAX_ITERATIONS = 50;
 export function getLazyScrollMaxIterations(): number {
   return LAZY_SCROLL_MAX_ITERATIONS;
 }
-/** スクロール後描画安定待ち(ms) / Paint stabilization wait after scroll (ms) */
-const LAZY_SCROLL_STABILIZE_MS = 500;
-/** rAFタイムアウト(ms) / requestAnimationFrame timeout (ms) */
-const RAF_TIMEOUT_MS = 2000;
-
 /**
  * WebGL関連定数
  */
@@ -641,7 +849,7 @@ interface PageWaitSequenceResult {
 }
 
 class PageIngestAdapter {
-  private browser: Browser | null = null;
+  private readonly sharedBrowser = new SharedBrowserManager();
 
   /**
    * ページ待機シーケンス（Step 0〜3）を実行する
@@ -704,12 +912,15 @@ class PageIngestAdapter {
       try {
         await page.waitForSelector("canvas", { timeout: WEBGL_CONSTANTS.CANVAS_WAIT_TIMEOUT_MS });
 
+        // live-motion hook の記録を読む（getContext は呼ばない、ADR-0057）
+        // Read the live-motion hook record (never call getContext, ADR-0057)
         const hasWebGL = await page.evaluate(`
           (function() {
             var canvas = document.querySelector('canvas');
             if (!canvas) return false;
-            var gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
-            return !!gl;
+            var lm = window['${LIVE_MOTION_RECORD_KEY}'];
+            var type = lm && typeof lm.contextOf === 'function' ? lm.contextOf(canvas) : null;
+            return type === 'webgl' || type === 'webgl2';
           })()
         `);
 
@@ -1115,24 +1326,16 @@ class PageIngestAdapter {
         var webgl1Count = 0;
         var webgl2Count = 0;
 
-        // 各Canvasに対してWebGLコンテキストをチェック
-        for (var i = 0; i < canvases.length; i++) {
-          var canvas = canvases[i];
-          try {
-            // WebGL2をまず試行
-            var gl2 = canvas.getContext('webgl2');
-            if (gl2) {
-              webgl2Count++;
-              continue;
-            }
-            // WebGL1を試行
-            var gl1 = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-            if (gl1) {
-              webgl1Count++;
-            }
-          } catch (e) {
-            // コンテキスト取得エラーは無視
-          }
+        // 各 Canvas の WebGL context は live-motion hook の記録で数える。getContext を呼ぶと
+        // context の無い canvas に context を作ってしまうため呼ばない（ADR-0057）。
+        // Count each canvas's WebGL context from the live-motion hook record; calling getContext
+        // would create a context on a canvas that has none (ADR-0057).
+        var lm = window['${LIVE_MOTION_RECORD_KEY}'];
+        var contextOf = lm && typeof lm.contextOf === 'function' ? lm.contextOf : null;
+        for (var i = 0; i < canvases.length && contextOf; i++) {
+          var type = contextOf(canvases[i]);
+          if (type === 'webgl2') webgl2Count++;
+          else if (type === 'webgl') webgl1Count++;
         }
 
         // Three.js検出
@@ -1399,34 +1602,13 @@ class PageIngestAdapter {
    * - isConnected()チェックで陳腐化した参照を検出
    *
    * v0.1.0セキュリティ改善:
-   * - --no-sandboxを削除（セキュリティリスク軽減）
-   * - --gpu-sandbox-start-earlyを追加（GPUプロセスのサンドボックス強化）
+   * - Chromium の sandbox を有効にして起動する（launchChromium が chromiumSandbox: true を付ける、INV-SEC-CHROMIUM-SANDBOX-003）
+   * - --gpu-sandbox-start-early は渡さない（sandbox の下で GL を壊す、実測 ADR-0057 Amendment 4）
    */
   private async getBrowser(): Promise<Browser> {
-    // ブラウザが存在するが閉じられている場合は参照をクリア
-    if (this.browser && !this.browser.isConnected()) {
-      if (isDevelopment()) {
-        logger.warn("[PageIngestAdapter] Browser disconnected, will re-launch...");
-      }
-      this.browser = null;
-    }
-
-    if (!this.browser) {
-      if (isDevelopment()) {
-        logger.info("[PageIngestAdapter] Launching Chromium browser...");
-      }
-      this.browser = await launchChromium({
-        headless: true,
-        args: [
-          "--disable-gpu",
-          "--disable-dev-shm-usage",
-          "--disable-setuid-sandbox",
-          // セキュリティ強化: --no-sandboxを削除し、GPUサンドボックスを早期起動
-          "--gpu-sandbox-start-early",
-        ],
-      });
-    }
-    return this.browser;
+    // 起動引数（GPU の条件付き hardware GL）・切断と webgl 喪失での作り直しは SharedBrowserManager が担う
+    // ADR-0058 Amendment 2。起動は launchChromium() を通る（egress guard / sandbox の不変条件）
+    return this.sharedBrowser.get();
   }
 
   /**
@@ -1462,14 +1644,12 @@ class PageIngestAdapter {
         // 標準のセキュリティ/パフォーマンス設定
         "--disable-gpu",
         "--disable-dev-shm-usage",
-        "--disable-setuid-sandbox",
-        // セキュリティ強化: --no-sandboxを削除し、GPUサンドボックスを早期起動
-        "--gpu-sandbox-start-early",
         // WebGL/3D関連を完全に無効化
         "--disable-webgl",
         "--disable-webgl2",
         "--disable-3d-apis",
-        "--disable-software-rasterizer",
+        // software GL を閉じ、GPU sandbox を起動できない host では失敗させる（SEC M-2）
+        ...NO_WEBGL_SANDBOXED_ARGS,
         "--disable-accelerated-2d-canvas",
         "--disable-accelerated-video-decode",
         // 追加のパフォーマンス最適化
@@ -1770,13 +1950,7 @@ class PageIngestAdapter {
     // robots.txt チェック（RFC 9309準拠）
     const robotsResult = await isUrlAllowedByRobotsTxt(url, ingestOptions.respectRobotsTxt);
     if (!robotsResult.allowed) {
-      throw new McpError(
-        ErrorCode.ROBOTS_TXT_BLOCKED,
-        `Blocked by robots.txt: ${url} (domain: ${robotsResult.domain}, reason: ${robotsResult.reason}). ` +
-          `Use respect_robots_txt: false to override. ` +
-          `Note: Overriding robots.txt may have legal implications depending on jurisdiction (e.g., EU DSM Directive Article 4).`,
-        { domain: robotsResult.domain, reason: robotsResult.reason }
-      );
+      throw robotsBlockedError(url, robotsResult);
     }
 
     let context: BrowserContext | null = null;
@@ -1834,11 +2008,15 @@ class PageIngestAdapter {
       }
 
       // 新しいコンテキストを作成
-      context = await browser.newContext({
+      context = await newLeasedContext(browser, {
         viewport,
         javaScriptEnabled: !ingestOptions.disableJavaScript,
         userAgent: browserUserAgent(browser),
       });
+      // ページの script より前に hook を入れる（WebGL の判定と動きの記録、ADR-0057）。失敗しても続ける
+      // Install the hook before any page script (WebGL detection and live motion, ADR-0057);
+      // failure is non-fatal
+      await installLiveMotionHook(context);
 
       page = await context.newPage();
 
@@ -1857,7 +2035,8 @@ class PageIngestAdapter {
 
       const globalTimeoutMs = timeout + 5000;
       // パーツの描画確認はこの締め切りより前に終える / The part paint check ends before this
-      const ingestDeadlineAt = Date.now() + timeout;
+      const ingestStartedAt = Date.now();
+      const ingestDeadlineAt = ingestStartedAt + timeout;
 
       globalTimeoutId = setTimeout(async () => {
         const timeoutError = new Error(
@@ -2015,7 +2194,7 @@ class PageIngestAdapter {
       }
 
       if (!response) {
-        throw lastError ?? new Error(NO_RESPONSE_MESSAGE);
+        throw lastError ?? new Error(NO_RESPONSE_INTERNAL_MESSAGE);
       }
 
       const finalUrl = page.url();
@@ -2023,7 +2202,7 @@ class PageIngestAdapter {
       // Defense in depth: re-validate the post-navigation URL (the primary defense is the
       // egress guard proxy in launchChromium). INV-SEC-SSRF-EGRESS-GUARD-001.
       if (isBlockedFinalUrl(finalUrl)) {
-        throw new McpError(ErrorCode.FORBIDDEN, "Navigation ended at a blocked URL");
+        throw blockedUrlError();
       }
 
       // 特定のセレクターを待機（オプション）
@@ -2047,12 +2226,30 @@ class PageIngestAdapter {
       const isWebGLSiteForTimeout = webglDetection?.detected ?? false;
       const timeoutMultiplier = isWebGLSiteForTimeout ? OPERATION_TIMEOUTS.WEBGL_MULTIPLIER : 1;
 
+      // Lazy Loading 発火: 番号付け・HTML 直列化・実測・スクリーンショットの**前**にスクロールする。
+      // スクロールで mount される要素を、保存する HTML・番号・実測が同じ状態で含むため
+      // （ADR-0056 Amendment 8、tracked-issues §51 (h)）。フルページのスクリーンショットを撮る
+      // 取り込みだけが対象（従来と同じ条件）。
+      // Trigger lazy loading BEFORE numbering, HTML serialization, measurement and the screenshot, so
+      // elements mounted on scroll are in the stored HTML, numbering and measurement in the same
+      // state (ADR-0056 Amendment 8, §51 (h)). Only an ingest taking a full-page screenshot scrolls
+      // (the same condition as before).
+      if (shouldScrollForLazyContent(ingestOptions, webglDetection?.detected ?? false)) {
+        await scrollThroughPageForLazyContent(page);
+      }
+
       // パーツ候補に番号を振る（HTML 取得の直前）/ Number part candidates right before page.content()
       const partCapture = ingestOptions.capturePartGeometry ? new PartGeometryCapture() : null;
       if (partCapture) {
         await partCapture.start(page);
       }
       let partGeometry: PartGeometryMap | null = null;
+      // セクションの実測（ADR-0056）。パーツ実測が番号を振っていればそれを使い、無ければ振る。
+      // 番号は HTML 取得の前に必要（解析する HTML に番号が載らないと結合できない）。
+      // Section geometry (ADR-0056): reuse the part capture's numbering or number now; the pids
+      // must exist before page.content() so the analyzed HTML carries them.
+      const sectionCapture = await SectionGeometryCapture.begin(page, ingestOptions, partCapture);
+      let sectionGeometry: SectionGeometry | null = null;
 
       // HTML取得（操作レベルタイムアウト付き）
       const rawHtml = await withTimeout(
@@ -2061,6 +2258,7 @@ class PageIngestAdapter {
         "page.content()"
       );
       partCapture?.noteSerializedHtml(rawHtml);
+      sectionCapture.noteSerializedHtml(rawHtml);
 
       // メタデータ抽出（操作レベルタイムアウト付き）
       const metadata = await withTimeout(
@@ -2107,80 +2305,6 @@ class PageIngestAdapter {
             }
           }
 
-          // Lazy Loading発火: fullPage screenshot前にページ全体をスクロール
-          // Trigger Lazy Loading: scroll through entire page before fullPage screenshot
-          // IntersectionObserverベースのLazy Loadingはビューポート外では発火しないため、
-          // スクロールで各セクションをビューポート内に入れてコンテンツを描画させる
-          if (effectiveFullPage) {
-            try {
-              const scrollHeight = await page.evaluate(() => document.documentElement.scrollHeight);
-              const viewportHeight = await page.evaluate(() => window.innerHeight);
-
-              // SEC: NaN/Infinity防御 — 無効値の場合はスクロールスキップ
-              // SEC: NaN/Infinity defense — skip scroll on invalid dimensions
-              if (
-                !Number.isFinite(scrollHeight) ||
-                !Number.isFinite(viewportHeight) ||
-                scrollHeight <= 0
-              ) {
-                if (isDevelopment()) {
-                  logger.debug(
-                    "[PageIngestAdapter] Skipping lazy loading scroll: invalid dimensions",
-                    {
-                      scrollHeight,
-                      viewportHeight,
-                    }
-                  );
-                }
-              } else {
-                const scrollStep = Math.max(viewportHeight, LAZY_SCROLL_MIN_STEP_PX);
-                const maxScrollIterations = LAZY_SCROLL_MAX_ITERATIONS;
-                let iterations = 0;
-
-                for (
-                  let y = 0;
-                  y < scrollHeight && iterations < maxScrollIterations;
-                  y += scrollStep
-                ) {
-                  await page.evaluate((sy: number) => window.scrollTo(0, sy), y);
-                  // requestAnimationFrame 2フレーム完了待ち + 2秒タイムアウトガード
-                  // Wait for 2 rAF frames + 2s timeout guard (consistent with section-screenshot-fallback.service.ts)
-                  await Promise.race([
-                    page.evaluate(
-                      () =>
-                        new Promise<void>((resolve) => {
-                          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-                        })
-                    ),
-                    page.waitForTimeout(RAF_TIMEOUT_MS),
-                  ]).catch(() => {
-                    /* non-fatal */
-                  });
-                  iterations++;
-                }
-
-                // 先頭に戻す / Scroll back to top
-                await page.evaluate(() => window.scrollTo(0, 0));
-                // 描画安定待ち / Wait for paint stabilization
-                await page.waitForTimeout(LAZY_SCROLL_STABILIZE_MS);
-
-                if (isDevelopment()) {
-                  logger.debug("[PageIngestAdapter] Lazy loading scroll completed", {
-                    scrollHeight,
-                    viewportHeight,
-                    iterations,
-                  });
-                }
-              }
-            } catch (scrollError) {
-              // Graceful Degradation: スクロール失敗時もスクリーンショットは続行
-              // Graceful Degradation: continue screenshot even if scroll fails
-              logger.warn("[PageIngestAdapter] Pre-screenshot scroll failed (non-fatal)", {
-                error: scrollError instanceof Error ? scrollError.message : String(scrollError),
-              });
-            }
-          }
-
           // 有限のアニメーション（フェードイン等）の完了を上限付きで待つ。パーツ撮影が
           // アニメーションを止める前に行う (INV-CAPTURE-FINITE-ANIMATION-WAIT-001)。
           // Wait, with a cap, for finite animations (fade-ins etc.) before part capture
@@ -2203,7 +2327,7 @@ class PageIngestAdapter {
           }
 
           if (partCapture) {
-            await partCapture.beforeScreenshot(page);
+            await partCapture.beforeScreenshot(page, ingestDeadlineAt);
           }
           const screenshotBuffer = await withGlobalTimeout(
             page.screenshot({
@@ -2213,13 +2337,16 @@ class PageIngestAdapter {
             }),
             "page.screenshot"
           );
+          // スクリーンショットと同じ状態で測る（失敗は実測なし）/ Measure in the screenshot's state
+          sectionGeometry = await sectionCapture.measure(page, { deadlineAt: ingestDeadlineAt });
           if (partCapture) {
             partGeometry = await partCapture.afterScreenshot(
               page,
               effectiveFullPage,
               viewportInfo.viewportHeight,
               screenshotBuffer,
-              ingestDeadlineAt
+              ingestDeadlineAt,
+              ingestStartedAt
             );
           }
           const screenshotBase64 = screenshotBuffer.toString("base64");
@@ -2253,9 +2380,33 @@ class PageIngestAdapter {
       // 撮影が失敗しても止めたアニメーションを再開する / Resume animations even if the shot failed
       await partCapture?.release();
 
-      // 位置が取れたときだけ番号付きの HTML を返す。それ以外は番号を外して従来と同じ HTML にする。
-      // Return numbered HTML only with geometry; otherwise strip so callers see the usual HTML.
-      const html = partGeometry ? rawHtml : stripPartPids(rawHtml);
+      // 実ブラウザでの動き（ADR-0057）。アニメーションの再開後に集める。失敗・時間切れは記録なし
+      // Live motion (ADR-0057), collected after animations resume; failure or timeout → none
+      const liveMotion = await collectLiveMotionWhenAsked(page, ingestOptions, ingestDeadlineAt);
+      // 時間をおいた画面の差分（ADR-0057 Amendment 3）。最後に撮り、スクロールしない
+      // Timed frame-diff (ADR-0057 Amendment 3): last, and without scrolling
+      const frameDiff = await collectFrameDiffWhenAsked(page, ingestOptions, ingestDeadlineAt);
+
+      // パーツの実測位置が無いとき（無効・失敗・残ったパーツ無し）も、番号付きのパーツ候補の computed
+      // style だけは測る（位置には関与しない）。時間切れ・失敗は null（パーツの computed_styles は空）。
+      // Without part live geometry (off, failed, nothing kept), still read just the computed styles
+      // of numbered part candidates (no positions). A timeout or failure is null (empty styles).
+      const partStyles = await readPartStylesWhenAsked(
+        page,
+        ingestOptions,
+        partCapture,
+        partGeometry,
+        sectionCapture,
+        ingestDeadlineAt
+      );
+
+      // パーツかセクションの位置・style が取れたときだけ番号付きの HTML を返す。それ以外は番号を外して
+      // 従来と同じ HTML にする。
+      // Return numbered HTML only with part / section geometry or part styles; otherwise strip so
+      // callers see the usual HTML.
+      const html = keepNumberedHtml(partGeometry, sectionGeometry, partStyles)
+        ? rawHtml
+        : stripPartPids(rawHtml);
 
       // Computed Styles取得（includeComputedStyles: true の場合のみ）
       let computedStyles: ComputedStyleInfo[] | undefined;
@@ -2302,9 +2453,10 @@ class PageIngestAdapter {
         result.computedStyles = computedStyles;
       }
 
-      if (partGeometry) {
-        result.partGeometry = partGeometry;
-      }
+      attachIngestGeometry(result, partGeometry, sectionGeometry, partStyles);
+
+      attachLiveMotion(result, liveMotion);
+      attachFrameDiff(result, frameDiff);
 
       // WebGL検出結果（検出された場合のみ設定）
       if (webglDetection?.detected) {
@@ -2341,9 +2493,11 @@ class PageIngestAdapter {
       // エラー結果を返す。client には toClientIngestError の文言だけを返す (raw は上の log に残る)
       // Return only the toClientIngestError text to clients (the raw message stays in
       // the server-side log above).
+      const failure = toIngestFailure(error);
       return {
         success: false,
-        error: toClientIngestError(error),
+        error: renderJobFailureForClient(failure),
+        failure,
         url,
         finalUrl: url,
         html: "",
@@ -2394,12 +2548,9 @@ class PageIngestAdapter {
    * ブラウザを終了
    */
   async close(): Promise<void> {
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-      if (isDevelopment()) {
-        logger.info("[PageIngestAdapter] Browser closed");
-      }
+    await this.sharedBrowser.close();
+    if (isDevelopment()) {
+      logger.info("[PageIngestAdapter] Browser closed");
     }
   }
 }

@@ -179,7 +179,8 @@ describe("ScrollVisionAnalyzer onProgress support", () => {
     // Should use indexed loop
     expect(source).toContain("for (let i = 0; i < captures.length; i++)");
     // Should call onProgress with (i+1, captures.length)
-    expect(source).toContain("config?.onProgress?.(i + 1, captures.length)");
+    expect(source).toContain("reportProgress(config, i + 1, captures.length)");
+    expect(source).toContain("config?.onProgress?.(completed, total)");
   });
 });
 

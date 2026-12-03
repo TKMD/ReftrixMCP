@@ -1,0 +1,151 @@
+<!doctype html>
+<!-- 合成 fixture: 見出しの語は、セクションの題名として読める見出しにだけ当てる（ADR-0056 Amendment 9、
+     tracked-issues §51 (e)）。正例: 平らな見出し「選ばれる理由」は feature。否定例: 記事の題名（リンクの
+     中）に「理由」がある日付付きの一覧は feature にせず stories、読点で区切った文の見出し
+     「Build, review, and ship」は testimonial にしない。
+     Synthetic fixture: heading words apply only to a heading that reads as the section title (ADR-0056
+     Amendment 9, tracked-issues §51 (e)). Positive: the plain heading 選ばれる理由 is feature. Negative:
+     a dated list whose article titles (inside links) hold 理由 is stories, not feature, and the
+     comma-separated sentence heading "Build, review, and ship" is not a testimonial. -->
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>Heading title or label</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .mv {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      section {
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .reasons {
+        height: 560px;
+      }
+      .journal {
+        height: 480px;
+        background: #f3f5f8;
+      }
+      .tools {
+        height: 600px;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 24px;
+        margin-top: 32px;
+      }
+      .card {
+        padding: 24px;
+        border: 1px solid #ccd;
+        border-radius: 8px;
+      }
+      .journal ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .journal li {
+        display: flex;
+        gap: 24px;
+        padding: 16px 0;
+        border-bottom: 1px solid #ccd;
+      }
+      .shots {
+        display: flex;
+        gap: 24px;
+        margin-top: 24px;
+      }
+      .shots img {
+        width: 320px;
+        height: 200px;
+        background: #cde;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">製品</a><a href="/b">会社</a><a href="/c">お問い合わせ</a></nav>
+    </header>
+    <div class="mv" data-eval-label="hero"><h1>仕事を、もっと軽く。</h1></div>
+    <section class="reasons" data-eval-label="feature">
+      <h2>選ばれる理由</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>かんたん</h3>
+          <p>初日から使えます。</p>
+        </div>
+        <div class="card">
+          <h3>あんしん</h3>
+          <p>毎日バックアップを取ります。</p>
+        </div>
+        <div class="card">
+          <h3>つながる</h3>
+          <p>いつものツールと連携します。</p>
+        </div>
+      </div>
+    </section>
+    <section class="journal" data-eval-label="stories">
+      <ul>
+        <li>
+          <time datetime="2026-10-03">2026.10.03</time>
+          <h3><a href="/p1">移行を決めた理由</a></h3>
+        </li>
+        <li>
+          <time datetime="2026-09-21">2026.09.21</time>
+          <h3><a href="/p2">月次の振り返りを続けるコツ</a></h3>
+        </li>
+        <li>
+          <time datetime="2026-09-05">2026.09.05</time>
+          <h3><a href="/p3">導入から半年で変わったこと</a></h3>
+        </li>
+        <li>
+          <time datetime="2026-08-18">2026.08.18</time>
+          <h3><a href="/p4">データを守るための 3 つの習慣</a></h3>
+        </li>
+      </ul>
+    </section>
+    <section class="tools" data-eval-label="feature">
+      <h2>Build, review, and ship</h2>
+      <p>One workspace for the whole delivery loop.</p>
+      <div class="shots">
+        <img
+          src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+          alt=""
+        />
+        <img
+          src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+          alt=""
+        />
+      </div>
+      <h3>Plan</h3>
+      <h3>Track</h3>
+    </section>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

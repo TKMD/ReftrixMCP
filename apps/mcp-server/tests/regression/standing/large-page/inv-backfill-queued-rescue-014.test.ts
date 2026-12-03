@@ -78,7 +78,7 @@ const TWENTY_MIN_MS = 20 * 60 * 1000;
  *
  * - `getJob` → null: no live BullMQ job (P1 in-flight skip is not taken unless
  *   overridden), so the stale `queued` row is rescue/give-up eligible.
- * - `getWaitingCount` → small: back-pressure allows enqueue.
+ * - `getJobCountByTypes` → small: back-pressure allows enqueue.
  * - `client` → rejects: forces the collision guard's **fail-open** path, which
  *   still calls `queue.add` — so `add` is the real enqueue side-effect spy and
  *   the rescue assertion exercises the actual
@@ -95,7 +95,7 @@ function buildRescueQueueMock(overrides?: { hasLiveJob?: boolean; waitingCount?:
   const queue = {
     // hasActiveQueueJob iterates the 7 categories; "active" state = live job.
     getJob: vi.fn(async () => (overrides?.hasLiveJob ? { getState: async () => "active" } : null)),
-    getWaitingCount: vi.fn(async () => overrides?.waitingCount ?? 0),
+    getJobCountByTypes: vi.fn(async () => overrides?.waitingCount ?? 0),
     // Reject so enqueueWithCollisionGuard takes the fail-open branch → queue.add.
     get client() {
       return Promise.reject(new Error("redis-unavailable (test fail-open)"));
@@ -302,7 +302,7 @@ describe(`${INV_NAME}: queued-stuck rescue (job-loss recovery → completed)`, (
             }
             return null;
           }),
-          getWaitingCount: vi.fn(async () => 0),
+          getJobCountByTypes: vi.fn(async () => 0),
           get client() {
             return Promise.reject(new Error("redis-unavailable (test fail-open)"));
           },

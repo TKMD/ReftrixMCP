@@ -293,6 +293,30 @@ describe("page.getJobStatus(batch_id) — former page.getBatchStatus", () => {
       }
     });
 
+    it("バッチの失敗ジョブの生エラー（path・内部 URL）は client に出ない / a raw worker error never reaches the batch output", async () => {
+      mockRedisClient.get.mockResolvedValue(createBatchMetadata());
+      mockRedisClient.setex.mockResolvedValue("OK");
+      const raw =
+        "page.goto: net::ERR_CONNECTION_REFUSED at https://internal.corp.example/admin\nCall log:\n  at node_modules/playwright-core/lib/page.js:55";
+      (getJobStatus as Mock)
+        .mockResolvedValueOnce({ state: "failed", error: raw })
+        .mockResolvedValueOnce({
+          state: "failed",
+          error: "Invalid `prisma.webPage.update()` invocation in /home/x/worker.ts",
+        });
+
+      const result = await pageGetBatchStatusHandler({ batch_id: VALID_BATCH_ID });
+
+      expect(result.success).toBe(true);
+      const serialised = JSON.stringify(result);
+      expect(serialised).not.toMatch(/\/home\/|internal\.corp|Call log|prisma\./i);
+      if (result.success) {
+        for (const job of result.data.jobs) {
+          if (job.state === "failed") expect(typeof job.error).toBe("string");
+        }
+      }
+    });
+
     it("全失敗バッチ: state='failed'", async () => {
       // Arrange — 全ジョブ失敗
       mockRedisClient.get.mockResolvedValue(createBatchMetadata());

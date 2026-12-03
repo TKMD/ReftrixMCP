@@ -709,7 +709,10 @@ export async function qualityEvaluateHandler(
 export const qualityEvaluateToolDefinition = {
   name: "quality.evaluate",
   description:
-    "Evaluate web design quality on 3 axes (originality, craftsmanship, contextuality) with AI cliche detection",
+    "Evaluate web design quality on 3 axes (originality, craftsmanship, contextuality) with AI cliche detection. " +
+    "Uses the full evaluator (axe-core accessibility, optional Playwright axe, pattern comparison when available). " +
+    "page.analyze's quality section uses a lighter static evaluator, so the same site scores differently " +
+    "between the two (e.g. 73.9 C here vs 88 B there); compare scores only within one tool.",
   annotations: {
     title: "Quality Evaluate",
     readOnlyHint: true,

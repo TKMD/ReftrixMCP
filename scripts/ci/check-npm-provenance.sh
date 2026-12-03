@@ -17,6 +17,12 @@
 #   2. predicate.buildDefinition.externalParameters.workflow.repository == EXPECTED_REPOSITORY
 #   3. ...workflow.path == EXPECTED_WORKFLOW_PATH
 #   4. every predicate.buildDefinition.resolvedDependencies[].digest.gitCommit == <tag_commit_sha>
+#   5. ...workflow.ref == refs/tags/v<version> (publish.yml refuses a run whose github.ref is
+#      not that tag ref, so a branch or another tag cannot have produced this version)
+#   6. predicate.runDetails.builder.id == EXPECTED_BUILDER_ID (GitHub-hosted runner)
+#   7. predicate.buildDefinition.buildType == EXPECTED_BUILD_TYPE (GitHub Actions workflow v1)
+# Rows 5-7 bind IO-RS1BI-09. Their values were read from the live registry response for
+# @reftrixmcp/mcp-server 0.6.1 and 0.8.0 (2026-11-09).
 # The JSON paths were compared with the live registry response for @reftrixmcp/*@0.6.1
 # (tag commit bcb281b3, 2026-10-21): rc 0 for the real values, rc 1 for a wrong tag commit sha.
 #
@@ -31,6 +37,8 @@ NPM_PROPAGATION_MAX_SECONDS=1800
 REGISTRY_BASE="https://registry.npmjs.org"
 EXPECTED_REPOSITORY="https://github.com/TKMD/ReftrixMCP"
 EXPECTED_WORKFLOW_PATH=".github/workflows/publish.yml"
+EXPECTED_BUILDER_ID="https://github.com/actions/runner/github-hosted"
+EXPECTED_BUILD_TYPE="https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1"
 SLSA_PREDICATE="https://slsa.dev/provenance/v1"
 BACKOFF_START=5
 BACKOFF_CAP=30
@@ -101,6 +109,12 @@ verify() {
     mismatch "repository differs"
   jq -e --arg w "$EXPECTED_WORKFLOW_PATH" '.predicate.buildDefinition.externalParameters.workflow.path == $w' <<<"$statement" >/dev/null 2>&1 ||
     mismatch "workflow path differs"
+  jq -e --arg r "refs/tags/v${VERSION}" '.predicate.buildDefinition.externalParameters.workflow.ref == $r' <<<"$statement" >/dev/null 2>&1 ||
+    mismatch "workflow ref differs from refs/tags/v<version>"
+  jq -e --arg b "$EXPECTED_BUILDER_ID" '.predicate.runDetails.builder.id == $b' <<<"$statement" >/dev/null 2>&1 ||
+    mismatch "builder id differs"
+  jq -e --arg t "$EXPECTED_BUILD_TYPE" '.predicate.buildDefinition.buildType == $t' <<<"$statement" >/dev/null 2>&1 ||
+    mismatch "build type differs"
   jq -e --arg c "$TAG_SHA" '[.predicate.buildDefinition.resolvedDependencies[]?.digest.gitCommit] | length > 0 and all(. == $c)' <<<"$statement" >/dev/null 2>&1 ||
     mismatch "commit differs from the tag commit"
 }

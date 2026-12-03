@@ -20,7 +20,11 @@
 import { normalizeScreenshotBase64 } from "../../utils/image-format-gate";
 import { HardwareDetector, HardwareType, type HardwareInfo } from "./hardware-detector.js";
 import { ImageOptimizer, type OptimizeResult } from "./image-optimizer.js";
-import { OllamaVisionClient, type HardwareDetectorLike } from "./ollama-vision-client.js";
+import {
+  OllamaVisionClient,
+  type HardwareDetectorLike,
+  type VisionCallOptions,
+} from "./ollama-vision-client.js";
 
 // =============================================================================
 // 型定義
@@ -34,6 +38,11 @@ export interface VisionAnalysisOptions {
   enableOptimization?: boolean;
   /** 元画像を強制使用するか（最適化をスキップ） */
   forceOriginal?: boolean;
+  /**
+   * Called at the start of every Ollama attempt, including retries (see `VisionCallOptions`).
+   * Ollama の各試行（リトライを含む）の開始時に呼ぶ（`VisionCallOptions` 参照）。
+   */
+  onAttempt?: (() => void) | undefined;
 }
 
 /**
@@ -116,11 +125,17 @@ interface ImageOptimizerLike {
 interface OllamaVisionClientLike {
   generate?(image: string, prompt: string): Promise<string>;
   generateJSON?<T = unknown>(image: string, prompt: string): Promise<T>;
-  generateWithImageSize(image: string, prompt: string, imageSizeBytes: number): Promise<string>;
+  generateWithImageSize(
+    image: string,
+    prompt: string,
+    imageSizeBytes: number,
+    callOptions?: VisionCallOptions
+  ): Promise<string>;
   generateJSONWithImageSize<T = unknown>(
     image: string,
     prompt: string,
-    imageSizeBytes: number
+    imageSizeBytes: number,
+    callOptions?: VisionCallOptions
   ): Promise<T>;
   isAvailable(): Promise<boolean>;
 }
@@ -219,7 +234,8 @@ export class LlamaVisionAdapter {
     const response = await this.ollamaClient.generateWithImageSize(
       imageToAnalyze,
       prompt,
-      imageSizeForTimeout
+      imageSizeForTimeout,
+      { onAttempt: options?.onAttempt }
     );
 
     // メトリクス作成
@@ -272,7 +288,8 @@ export class LlamaVisionAdapter {
     const response = await this.ollamaClient.generateJSONWithImageSize<T>(
       imageToAnalyze,
       prompt,
-      imageSizeForTimeout
+      imageSizeForTimeout,
+      { onAttempt: options?.onAttempt }
     );
 
     // メトリクス作成

@@ -17,6 +17,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { installLiveMotionHook } from "../../../../src/services/motion/live-motion-capture";
 import { chromium, type Browser, type Page, type BrowserContext } from "playwright";
 import * as fs from "fs";
 import * as path from "path";
@@ -63,7 +64,6 @@ describe("WebGLAnimationDetectorService 統合テスト", () => {
       headless: true,
       args: [
         "--no-sandbox",
-        "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         // WebGLを有効化
         "--enable-webgl",
@@ -73,6 +73,8 @@ describe("WebGLAnimationDetectorService 統合テスト", () => {
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
     });
+    // WebGL の判定は live-motion hook の記録を読む（ADR-0057）/ WebGL checks read the hook record
+    await installLiveMotionHook(context);
   });
 
   afterAll(async () => {

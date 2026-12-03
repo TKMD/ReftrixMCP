@@ -287,6 +287,29 @@ describe("reconcileStaleBackfillJobs (v0.4.0 PR5 / PR6)", () => {
       expect(updateManySpy).not.toHaveBeenCalled();
     });
 
+    it("leaves in_progress untouched when queue has a prioritized (waiting) job", async () => {
+      // BullMQ 5: a job added with a priority (backfill always sets one) waits in `prioritized`.
+      const updateManySpy = vi.fn(async () => ({ count: 1 }));
+      const prisma = buildPrismaMock({ pages: [page], updateManySpy });
+      const queue = buildQueueMock({
+        [page.id]: [{ id: buildBackfillJobId(page.id, "section_visual"), state: "prioritized" }],
+      });
+      const result = await reconcileStaleBackfillJobs({ prisma, queue });
+      expect(result.staleDetected).toBe(0);
+      expect(updateManySpy).not.toHaveBeenCalled();
+    });
+
+    it("leaves in_progress untouched when queue has a waiting-children job", async () => {
+      const updateManySpy = vi.fn(async () => ({ count: 1 }));
+      const prisma = buildPrismaMock({ pages: [page], updateManySpy });
+      const queue = buildQueueMock({
+        [page.id]: [{ id: buildBackfillJobId(page.id, "part_text"), state: "waiting-children" }],
+      });
+      const result = await reconcileStaleBackfillJobs({ prisma, queue });
+      expect(result.staleDetected).toBe(0);
+      expect(updateManySpy).not.toHaveBeenCalled();
+    });
+
     it("leaves in_progress untouched when queue has delayed job", async () => {
       const updateManySpy = vi.fn(async () => ({ count: 1 }));
       const prisma = buildPrismaMock({ pages: [page], updateManySpy });

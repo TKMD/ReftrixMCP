@@ -356,8 +356,8 @@ async function dispatchByReasonPolicy(
 /**
  * Auto-recoverable reason dispatcher. Each handler is cyclomatic ≤5.
  *
- * Switch coverage is exhaustive over all 7 `auto_recoverable` reasons.
- * Adding a new reason in `classifyFailureReasonPolicy` returning
+ * Switch coverage is exhaustive over all 8 `auto_recoverable` reasons.
+ * Adding a new reason to `FAILURE_REASON_POLICY` as
  * `"auto_recoverable"` requires updating this switch (TS exhaustiveness check
  * via `_exhaustive` never-binding).
  */
@@ -377,7 +377,8 @@ async function dispatchAutoRecoverable(
     case "lock_lost":
     case "supervisor_restart_orphan":
     case "dual_run_race":
-      // Lifecycle-origin reasons: simply re-enqueue (next run picks up state).
+    case "job_exception":
+      // Lifecycle-origin / job-exception reasons: simply re-enqueue (next run picks up state).
       return { outcome: "re_enqueued" };
     default: {
       const _exhaustive: never = reason as never;

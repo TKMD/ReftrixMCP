@@ -13,6 +13,8 @@ import type { PageAnalyzeInput, Grade, VisualFeatures } from "../schemas";
 import type { ComputedStyleInfo } from "../../../services/page-ingest-adapter";
 import type { CSSVariableExtractionResult } from "../../../services/visual/css-variable-extractor.service";
 import type { BackgroundDesignDetection } from "../../../services/background/background-design-detector.service";
+import type { SectionLayoutGeometry } from "../../../services/section/section-geometry";
+import type { ContinuationFold } from "../../../services/page/section-postprocessor.service";
 
 /**
  * BackgroundDesignDetection の型エイリアス（LayoutServiceResult用）
@@ -258,11 +260,24 @@ export interface LayoutServiceResult {
       endY: number;
       height: number;
     };
+    /**
+     * 取り込み時の実測位置と根要素のレイアウト（ADR-0056）。実測できたセクションだけに付く。
+     * Measured geometry and root layout from ingest (ADR-0056); only on measured sections.
+     */
+    layoutGeometry?: SectionLayoutGeometry;
     /** セクション単位のVision解析結果（perSectionVision=true時のみ） */
     visionFeatures?: SectionVisionFeatures;
   }>;
   /** Vision API 解析結果（useVision=true 時のみ） */
   visionFeatures?: PageVisionFeatures;
+  /**
+   * 後処理の Rule 1 が、実測のある群で見出しの無い続きを直前のセクションに畳んだ記録（内部用。ベンチが
+   * 出力して目で確かめる。畳みが無いときは付かない。tracked-issues §51 L-5）。
+   * Folds made by Rule 1 on measured groups (heading-less continuations folded into the preceding
+   * section); internal, printed by the bench for a check by eye; absent when nothing was folded
+   * (tracked-issues §51 L-5).
+   */
+  continuationFolds?: ContinuationFold[];
   /** Embedding用テキスト表現（Vision解析結果から生成） */
   textRepresentation?: string;
   /**
@@ -829,6 +844,20 @@ export interface MotionDetectionExtendedContext extends MotionDetectionContext {
    * @since v0.1.0
    */
   layoutFirstModeEnabled?: boolean;
+  /**
+   * WebGL アニメーション検出用の専用ブラウザでのアクセスを省く印（ADR-0057 Amendment 1）。
+   * Phase 0 の動きの記録が「canvas も WebGL の要求も 3D ライブラリも無い」ことを示したときだけ
+   * Phase 2 が付ける。無いときは従来どおりアクセスする。
+   * Marker telling the handler to skip the dedicated WebGL-animation browser visit (ADR-0057
+   * Amendment 1). Phase 2 sets it only when the Phase 0 record proves no canvas, no WebGL request
+   * and no 3D library; without it the visit happens as before.
+   */
+  webglAnimationSkip?: { reason: string };
+  /**
+   * 検出を途中で止める信号（Phase 2 が motionTimeout の切れたときに abort する）。
+   * Signal to stop the detection midway (Phase 2 aborts it when motionTimeout expires).
+   */
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -893,6 +922,7 @@ export interface WebPageCreateData {
   id?: string | undefined;
   url: string;
   title?: string | undefined;
+  description?: string | undefined;
   htmlContent?: string | undefined;
   screenshotFullUrl?: string | undefined;
   sourceType: string;
@@ -904,6 +934,7 @@ export interface WebPageCreateData {
  */
 export interface WebPageUpdateData {
   title?: string | undefined;
+  description?: string | undefined;
   htmlContent?: string | undefined;
   screenshotFullUrl?: string | undefined;
   sourceType?: string | undefined;

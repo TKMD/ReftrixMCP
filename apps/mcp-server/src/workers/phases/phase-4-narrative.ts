@@ -156,8 +156,12 @@ export async function processNarrativePhase(
         if (layoutResultForNarrative.sections) {
           narrativeInput.existingAnalysis.sections = layoutResultForNarrative.sections;
         }
-        if (layoutResultForNarrative.visionFeatures) {
-          narrativeInput.existingAnalysis.visualFeatures = layoutResultForNarrative.visionFeatures;
+        // visualFeatures = スクリーンショットから決定論的に抽出した色・テーマ（Narrative の色彩印象の根拠）。
+        // visionFeatures（Vision API の解析結果）とは別物で、以前は後者が誤ってここに渡されていた。
+        // visualFeatures = colours / theme extracted deterministically from the screenshot (evidence for
+        // the colour impression). Not the Vision API's `visionFeatures`, which used to be passed here.
+        if (layoutResultForNarrative.visualFeatures) {
+          narrativeInput.existingAnalysis.visualFeatures = layoutResultForNarrative.visualFeatures;
         }
         if (layoutResultForNarrative.externalCssContent) {
           narrativeInput.externalCss = layoutResultForNarrative.externalCssContent;

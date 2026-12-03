@@ -991,6 +991,55 @@ export function buildDescriptionParts(metadata: AssetMetadata): DescriptionParts
 }
 
 /**
+ * 説明文の文を順に集める (メイン → スタイル → ソース → 用途ヒント)
+ * Collect sentences in order: main, style, source, usage hint
+ */
+function collectSentences(
+  parts: DescriptionParts,
+  flags: { includeSourceInfo: boolean; includeUsageHint: boolean }
+): string[] {
+  const sentences: string[] = [parts.mainDescription];
+  if (parts.styleInfo) sentences.push(parts.styleInfo);
+  if (flags.includeSourceInfo && parts.sourceInfo) sentences.push(parts.sourceInfo);
+  if (flags.includeUsageHint && parts.usageHint) sentences.push(parts.usageHint);
+  return sentences;
+}
+
+/**
+ * 説明文に未掲載のタグを日本語訳して最大 2 件返す
+ * Up to two translated tags that do not already appear in the sentence text
+ */
+function findRelevantTags(metadata: AssetMetadata, sentenceText: string): string[] {
+  const parsed = parseIconName(metadata.name);
+  return metadata.tags
+    .filter((t) => !parsed.keywords.includes(t) && t !== parsed.source)
+    .slice(0, 3)
+    .map((t) => {
+      const translated = translateToJapanese(t);
+      // 翻訳が行われた場合（元と異なる場合）のみ返す
+      return translated !== t ? translated : null;
+    })
+    .filter((t): t is string => t !== null && !sentenceText.includes(t))
+    .slice(0, 2);
+}
+
+/**
+ * maxLength を超える説明文を切り詰める (最後の句点で切るか末尾に ... を付ける)
+ * Truncate a description longer than maxLength (at the last period, else with an ellipsis)
+ */
+function truncateDescription(description: string, maxLength: number): string {
+  if (description.length <= maxLength) return description;
+  // maxLengthより短くなるように切り詰め、末尾に...を追加
+  const truncated = description.substring(0, maxLength - 3);
+  // 最後の句点を見つけて、そこで切る
+  const lastPeriod = truncated.lastIndexOf("。");
+  if (lastPeriod > 0 && lastPeriod > maxLength - 20) {
+    return truncated.substring(0, lastPeriod + 1);
+  }
+  return truncated + "...";
+}
+
+/**
  * アセットメタデータからdescriptionを自動生成
  *
  * @param metadata アセットメタデータ
@@ -1008,41 +1057,13 @@ export function generateDescription(
     console.error("[DescriptionGenerator] Generating for:", metadata.name);
   }
 
-  const parts = buildDescriptionParts(metadata);
-  const sentences: string[] = [];
-
-  // メイン説明
-  sentences.push(parts.mainDescription);
-
-  // スタイル情報
-  if (parts.styleInfo) {
-    sentences.push(parts.styleInfo);
-  }
-
-  // ソース情報
-  if (includeSourceInfo && parts.sourceInfo) {
-    sentences.push(parts.sourceInfo);
-  }
-
-  // 用途ヒント
-  if (includeUsageHint && parts.usageHint) {
-    sentences.push(parts.usageHint);
-  }
+  const sentences = collectSentences(buildDescriptionParts(metadata), {
+    includeSourceInfo,
+    includeUsageHint,
+  });
 
   // タグからの追加情報
-  const parsed = parseIconName(metadata.name);
-  const sentenceText = sentences.join("");
-  const relevantTags = metadata.tags
-    .filter((t) => !parsed.keywords.includes(t) && t !== parsed.source)
-    .slice(0, 3)
-    .map((t) => {
-      const translated = translateToJapanese(t);
-      // 翻訳が行われた場合（元と異なる場合）のみ返す
-      return translated !== t ? translated : null;
-    })
-    .filter((t): t is string => t !== null && !sentenceText.includes(t))
-    .slice(0, 2);
-
+  const relevantTags = findRelevantTags(metadata, sentences.join(""));
   if (relevantTags.length > 0) {
     sentences.push(`関連: ${relevantTags.join("、")}`);
   }
@@ -1054,17 +1075,7 @@ export function generateDescription(
   }
 
   // 長さ制限
-  if (description.length > maxLength) {
-    // maxLengthより短くなるように切り詰め、末尾に...を追加
-    const truncated = description.substring(0, maxLength - 3);
-    // 最後の句点を見つけて、そこで切る
-    const lastPeriod = truncated.lastIndexOf("。");
-    if (lastPeriod > 0 && lastPeriod > maxLength - 20) {
-      description = truncated.substring(0, lastPeriod + 1);
-    } else {
-      description = truncated + "...";
-    }
-  }
+  description = truncateDescription(description, maxLength);
 
   if (isDevEnvironment()) {
     // eslint-disable-next-line no-console -- Intentional debug log in development

@@ -9,6 +9,8 @@ export default defineConfig({
     environment: "node",
     pool: "forks",
     maxWorkers: 3, // メモリ枯渇防止: 各ワーカー約3.5GB消費
+    // CO-R2-98: fill a cold model cache once, before the fork workers (see tests/support/model-cache-warmup.ts)
+    globalSetup: ["./tests/support/global-setup.ts"],
     include: ["tests/**/*.test.ts"],
     coverage: {
       provider: "v8",

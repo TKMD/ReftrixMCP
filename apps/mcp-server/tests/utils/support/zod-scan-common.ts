@@ -23,6 +23,37 @@ export function walkTsFiles(dir: string): string[] {
   return out.sort();
 }
 
+const MCP_ROOT = path.resolve(__dirname, "../../..");
+const PACKAGES_ROOT = path.resolve(MCP_ROOT, "../../packages");
+
+/** `apps/mcp-server/src` and `packages/<pkg>/src` for every package that has a `src`. */
+export const ZOD_SCAN_ROOTS: readonly string[] = [
+  path.join(MCP_ROOT, "src"),
+  ...fs
+    .readdirSync(PACKAGES_ROOT, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && fs.existsSync(path.join(PACKAGES_ROOT, d.name, "src")))
+    .map((d) => path.join(PACKAGES_ROOT, d.name, "src")),
+];
+
+/** Source extensions the `.ts` scanners do not read. Any file with one of them is an unscanned hole. */
+export const UNSCANNED_SOURCE_EXTENSIONS: readonly string[] = [".tsx", ".mts", ".cts", ".jsx"];
+
+/** Files under `dir` with an extension in UNSCANNED_SOURCE_EXTENSIONS. */
+export function walkUnscannedSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string): void => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && UNSCANNED_SOURCE_EXTENSIONS.some((x) => full.endsWith(x))) {
+        out.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
 export interface ScannedSource {
   /** path relative to the package root (posix separators) */
   rel: string;

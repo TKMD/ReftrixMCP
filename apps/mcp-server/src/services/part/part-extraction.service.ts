@@ -18,6 +18,7 @@ import { JSDOM } from "jsdom";
 import createDOMPurify from "dompurify";
 import sharp from "../../utils/sharp-safe";
 import { createHash } from "crypto";
+import zlib from "node:zlib";
 
 import {
   type PartType,
@@ -35,6 +36,7 @@ import {
 import { logger, isDevelopment } from "../../utils/logger";
 import { PART_PID_ATTR, readPartPid } from "../../utils/part-pid";
 import type { PartGeometryMap, PartLiveGeometry } from "./part-live-geometry";
+import type { PartStylesMap } from "./part-style-capture";
 
 // ============================================================================
 // Constants / 定数
@@ -175,6 +177,14 @@ export async function extractPartsFromSection(params: {
    * (visible) geometry are candidates, and their position and computed styles come from it.
    */
   liveGeometry?: PartGeometryMap;
+  /**
+   * 取り込み時に測った computed style だけ（番号 → style）。パーツ実測が無効のとき、位置・候補の
+   * 選別は従来どおりのまま、style だけをここから引く（`liveGeometry` があればそちらが優先）。
+   * Ingest-time computed styles only (pid → styles). When part live geometry is off, candidate
+   * selection and positions stay as before and only the styles come from here (`liveGeometry`
+   * wins when present).
+   */
+  partStyles?: PartStylesMap;
 }): Promise<PartExtractionResult> {
   const startTime = Date.now();
   const {
@@ -185,6 +195,7 @@ export async function extractPartsFromSection(params: {
     fullScreenshot,
     sourceUrl,
     liveGeometry,
+    partStyles,
   } = params;
 
   // 空入力 / Empty input guard
@@ -206,30 +217,36 @@ export async function extractPartsFromSection(params: {
     const partType = identifyPartType(element);
     if (partType === null) continue;
     if (!allowedTypes.has(partType)) continue;
-    if (liveGeometry && !lookupLiveGeometry(element, liveGeometry)) {
-      // 非表示・画面外・測定外の要素は選ばない / Hidden, off-page or unmeasured: not a candidate
+    if (isProvenHidden(element, liveGeometry)) {
+      // 非表示と確かめた要素（checkVisibility が false）だけを選ばない。それ以外は従来どおり候補にする
+      // Only proven-hidden elements (checkVisibility false) are skipped; everything else stays a candidate
       notVisibleCount++;
       continue;
     }
     candidates.push({ element, partType });
   }
 
-  // タイプ別サンプリング / Per-type sampling
+  // タイプ別サンプリング。実測があるときは、位置を確かめた候補を各タイプの上限の中で先に選ぶ
+  // （上限と件数は変えない。選んだ候補は文書順に並べ直す）。実測が無ければ従来どおり文書順
+  // Per-type sampling. With live geometry, candidates whose position was verified are taken first
+  // within each type's cap (same caps and count; the picks go back to document order). Without
+  // live geometry the order is document order, as before
   const typeCounters = new Map<PartType, number>();
-  const sampledCandidates: Array<{ element: Element; partType: PartType; sampleIndex: number }> =
-    [];
+  const picked: Array<{ element: Element; partType: PartType; order: number }> = [];
   let skippedCount = 0;
 
-  for (const candidate of candidates) {
+  for (const candidate of positionedFirst(candidates, liveGeometry)) {
     const currentCount = typeCounters.get(candidate.partType) ?? 0;
     if (currentCount >= config.maxPartsPerType) {
       skippedCount++;
       continue;
     }
 
-    // minPartSize フィルタ（JSDOMではgetBoundingClientRectが0を返す場合がある）
-    const live = liveGeometry ? lookupLiveGeometry(candidate.element, liveGeometry) : undefined;
-    const rect = live ?? candidate.element.getBoundingClientRect();
+    // minPartSize フィルタ（JSDOMではgetBoundingClientRectが0を返す場合がある）。実測があっても
+    // 常に JSDOM の箱で判定する（無効のときと同じ意味にし、残す件数を「無効 − hidden」に保つ）
+    // Min-size filter: always on the JSDOM box, even with live geometry, so it means the same as
+    // with the flag off and the kept count stays "flag-off minus hidden"
+    const rect = candidate.element.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
       if (rect.width < config.minPartSize && rect.height < config.minPartSize) {
         skippedCount++;
@@ -238,14 +255,13 @@ export async function extractPartsFromSection(params: {
     }
 
     typeCounters.set(candidate.partType, currentCount + 1);
-    sampledCandidates.push({
-      ...candidate,
-      sampleIndex: currentCount,
-    });
+    picked.push(candidate);
   }
+  const sampledCandidates = inDocumentOrder(picked);
 
   // 各候補をExtractedPartに変換 / Convert each candidate to ExtractedPart
   const parts: ExtractedPart[] = [];
+  const cropJobs: CropJob[] = [];
 
   for (const { element, partType, sampleIndex } of sampledCandidates) {
     const isLogo = isLogoElement(element);
@@ -271,28 +287,19 @@ export async function extractPartsFromSection(params: {
 
     // 計算済みスタイル / Computed styles
     const live = liveGeometry ? lookupLiveGeometry(element, liveGeometry) : undefined;
-    const elementId = element.id || element.getAttribute("data-part-id") || "";
-    const computedStyles = live?.styles ?? computedStylesMap.get(elementId) ?? {};
+    const computedStyles = resolveComputedStyles(element, live, partStyles, computedStylesMap);
 
     // バウンディングボックス（セクション相対）/ Bounding box (section-relative)
     // 実測値はクランプしない（セクション原点を足すと文書座標に正確に戻るように）。
     // Live values are not clamped, so adding the section origin restores the exact document rect.
-    const boundingBox: BoundingBox = live
-      ? {
-          x: live.x - sectionBoundingBox.x,
-          y: live.y - sectionBoundingBox.y,
-          width: live.width,
-          height: live.height,
-        }
-      : jsdomSectionRelativeBox(element, sectionBoundingBox);
+    // 描画確認が届かなかった候補は位置を保存しない（従来の経路と同じ）
+    // A candidate the paint check did not reach keeps no measured position (as on the usual path)
+    const boundingBox = sectionRelativeBox(element, liveGeometry, sectionBoundingBox);
 
     // インタラクション情報 / Interaction info
     const interactionInfo = extractInteractionInfo(element, computedStyles);
 
-    // 画像クロップ / Image crop
-    let cropBuffer: Buffer | null = null;
-    let visualSignature: string | null = null;
-
+    // 画像クロップは後でまとめて行う（下の cropJobs）/ Image crops run together below (cropJobs)
     if (
       fullScreenshot &&
       !isLogo &&
@@ -300,24 +307,16 @@ export async function extractPartsFromSection(params: {
       boundingBox.width > 0 &&
       boundingBox.height > 0
     ) {
-      try {
-        cropBuffer = await cropAndResizePart(
-          fullScreenshot,
-          {
-            x: boundingBox.x + sectionBoundingBox.x,
-            y: boundingBox.y + sectionBoundingBox.y,
-            width: boundingBox.width,
-            height: boundingBox.height,
-          },
-          config.cropSize
-        );
-        visualSignature = computeVisualSignature(cropBuffer);
-      } catch (error) {
-        logger.warn("[part-extraction] Failed to crop part image", {
-          partType,
-          error: (error as Error).message,
-        });
-      }
+      cropJobs.push({
+        index: parts.length,
+        partType,
+        box: {
+          x: boundingBox.x + sectionBoundingBox.x,
+          y: boundingBox.y + sectionBoundingBox.y,
+          width: boundingBox.width,
+          height: boundingBox.height,
+        },
+      });
     }
 
     // パーツサブタイプ判定 / Part subtype determination
@@ -341,17 +340,35 @@ export async function extractPartsFromSection(params: {
       cssClasses,
       attributes,
       interactionInfo,
-      visualSignature,
+      visualSignature: null,
       sampleIndex,
       piiRiskLevel,
       tags,
       metadata,
       sourceUrl: sourceUrl ?? null,
       usageScope: "inspiration_only",
-      cropBuffer: piiRiskLevel === "high" ? null : cropBuffer,
+      cropBuffer: null,
     };
 
     parts.push(extractedPart);
+  }
+
+  // 切り抜きは同時に最大 CROP_CONCURRENCY 件。結果は元の順のパーツへ戻す（出力は逐次と同じ）
+  // Up to CROP_CONCURRENCY crops at once; results go back to their parts (same output as serial)
+  if (fullScreenshot && cropJobs.length > 0) {
+    await runWithConcurrency(cropJobs, CROP_CONCURRENCY, async (job) => {
+      try {
+        const cropBuffer = await cropAndResizePart(fullScreenshot, job.box, config.cropSize);
+        const part = parts[job.index]!;
+        part.cropBuffer = cropBuffer;
+        part.visualSignature = computeVisualSignature(cropBuffer);
+      } catch (error) {
+        logger.warn("[part-extraction] Failed to crop part image", {
+          partType: job.partType,
+          error: (error as Error).message,
+        });
+      }
+    });
   }
 
   const durationMs = Date.now() - startTime;
@@ -371,12 +388,106 @@ export async function extractPartsFromSection(params: {
     : { parts, skippedCount, durationMs };
 }
 
+/**
+ * 候補に文書順の番号を付け、実測があるときは位置を確かめた候補を前に出す（安定な並べ替え、
+ * それぞれの中では文書順）。実測が無ければ文書順のまま。
+ * Numbers the candidates in document order and, with live geometry, moves the ones with a verified
+ * position to the front (stable: document order within each). Without live geometry the order is
+ * unchanged.
+ */
+function positionedFirst(
+  candidates: ReadonlyArray<{ element: Element; partType: PartType }>,
+  liveGeometry: PartGeometryMap | undefined
+): Array<{ element: Element; partType: PartType; order: number }> {
+  const numbered = candidates.map((c, order) => ({ ...c, order }));
+  if (!liveGeometry) return numbered;
+  const positioned = numbered.filter((c) => measuredPosition(c.element, liveGeometry));
+  const rest = numbered.filter((c) => !measuredPosition(c.element, liveGeometry));
+  return [...positioned, ...rest];
+}
+
+/**
+ * 選んだ候補を文書順に戻し、タイプごとの通し番号（sampleIndex）を付け直す。
+ * Puts the picks back in document order and renumbers sampleIndex per type.
+ */
+function inDocumentOrder(
+  picked: ReadonlyArray<{ element: Element; partType: PartType; order: number }>
+): Array<{ element: Element; partType: PartType; sampleIndex: number }> {
+  const perType = new Map<PartType, number>();
+  return [...picked]
+    .sort((p, q) => p.order - q.order)
+    .map(({ element, partType }) => {
+      const sampleIndex = perType.get(partType) ?? 0;
+      perType.set(partType, sampleIndex + 1);
+      return { element, partType, sampleIndex };
+    });
+}
+
+/**
+ * パーツの computed style を決める。優先順位: 実測（liveGeometry）→ 取り込み時に測った style
+ * （partStyles、パーツ実測が無効のとき）→ 要素 id / data-part-id で引く既存の map → 空。
+ * Resolves a part's computed styles. Precedence: live geometry, then the ingest-time styles
+ * (`partStyles`, when part live geometry is off), then the legacy map keyed by element id /
+ * `data-part-id`, then empty.
+ */
+function resolveComputedStyles(
+  element: Element,
+  live: PartLiveGeometry | undefined,
+  partStyles: PartStylesMap | undefined,
+  computedStylesMap: Map<string, Record<string, string>>
+): Record<string, string> {
+  if (live?.styles) return live.styles;
+  const pid = partStyles ? readPartPid(element) : null;
+  const measured = pid === null ? undefined : partStyles?.get(pid);
+  const elementId = element.id || element.getAttribute("data-part-id") || "";
+  return measured ?? computedStylesMap.get(elementId) ?? {};
+}
+
 function lookupLiveGeometry(
   element: Element,
   liveGeometry: PartGeometryMap
 ): PartLiveGeometry | undefined {
   const pid = readPartPid(element);
   return pid === null ? undefined : liveGeometry.get(pid);
+}
+
+/** 非表示と確かめた（checkVisibility が false）候補か / Whether the candidate is proven hidden */
+function isProvenHidden(element: Element, liveGeometry: PartGeometryMap | undefined): boolean {
+  return liveGeometry !== undefined && lookupLiveGeometry(element, liveGeometry)?.hidden === true;
+}
+
+/**
+ * 実測の位置（描画確認が届かなかった `unverified` の候補は位置なし）。
+ * The measured position; none for an `unverified` candidate the paint check did not reach.
+ */
+function measuredPosition(
+  element: Element,
+  liveGeometry: PartGeometryMap | undefined
+): PartLiveGeometry | undefined {
+  const live = liveGeometry ? lookupLiveGeometry(element, liveGeometry) : undefined;
+  // 位置なし（unverified）と非表示（hidden）は位置を使わない / No position for unverified or hidden
+  return live && !live.unverified && !live.hidden ? live : undefined;
+}
+
+/**
+ * セクション相対の箱。実測があればそれを（クランプせず、セクション原点を足すと文書座標に戻る）、
+ * 無ければ JSDOM の値を使う。
+ * Section-relative box: the measured one when present (unclamped, so adding the section origin
+ * restores the document rect), else JSDOM's.
+ */
+function sectionRelativeBox(
+  element: Element,
+  liveGeometry: PartGeometryMap | undefined,
+  sectionBoundingBox: BoundingBox
+): BoundingBox {
+  const position = measuredPosition(element, liveGeometry);
+  if (!position) return jsdomSectionRelativeBox(element, sectionBoundingBox);
+  return {
+    x: position.x - sectionBoundingBox.x,
+    y: position.y - sectionBoundingBox.y,
+    width: position.width,
+    height: position.height,
+  };
 }
 
 function jsdomSectionRelativeBox(element: Element, sectionBoundingBox: BoundingBox): BoundingBox {
@@ -544,6 +655,32 @@ export function clampExtractRegion(
   return { left, top, width, height };
 }
 
+/** パーツ画像の切り抜きを同時に行う数（sharp の作業スレッド数と同じ）/ Concurrent part crops (sharp's default thread pool) */
+const CROP_CONCURRENCY = 4;
+
+/** 後でまとめて行う切り抜き / A crop deferred until all parts are built */
+interface CropJob {
+  index: number;
+  partType: PartType;
+  box: BoundingBox;
+}
+
+/** 最大 `limit` 件ずつ並行に処理する / Runs `work` over items with at most `limit` in flight */
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T) => Promise<void>
+): Promise<void> {
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++]!;
+      await work(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
 /**
  * 画像をクロップしてリサイズする
  * Crop and resize image
@@ -564,6 +701,26 @@ export async function cropAndResizePart(
     );
   }
 
+  // 一度だけ decode した画素から切り出す（パーツごとにページ全体の PNG を decode しない）。
+  // 出力は PNG 入力の経路と byte 単位で同じ（INV-SHARP-PIPELINE-PARITY-001 Layer A）。
+  // Crop from pixels decoded once per screenshot instead of decoding the whole-page PNG per part;
+  // the output is byte-identical to the PNG-input path (INV-SHARP-PIPELINE-PARITY-001 Layer A).
+  const decoded = await decodeScreenshotOnce(fullScreenshot);
+  if (decoded !== null) {
+    const region = clampExtractRegion(boundingBox, decoded.width, decoded.height);
+    const png = await sharp(decoded.data, {
+      raw: { width: decoded.width, height: decoded.height, channels: decoded.channels },
+    })
+      .extract(region)
+      .resize(cropSize, cropSize, { fit: "cover", kernel: "cubic" })
+      .removeAlpha()
+      .toColorspace("srgb")
+      .png()
+      .toBuffer();
+    const patched = replacePngPhys(png, decoded.phys);
+    if (patched !== null) return patched;
+  }
+
   const metadata = await sharp(fullScreenshot).metadata();
   const imgWidth = metadata.width ?? 0;
   const imgHeight = metadata.height ?? 0;
@@ -577,6 +734,165 @@ export async function cropAndResizePart(
     .removeAlpha()
     .toColorspace("srgb")
     .toBuffer();
+}
+
+/** 一度だけ decode したスクリーンショット / A screenshot decoded once */
+export interface DecodedScreenshot {
+  data: Buffer;
+  width: number;
+  height: number;
+  channels: 1 | 2 | 3 | 4;
+  /** 入力 PNG の pHYs chunk の中身（9 byte）/ Payload of the input PNG's pHYs chunk (9 bytes) */
+  phys: Buffer;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * PNG の IDAT より前の chunk を読む。形式が違えば null。
+ * Reads the chunks before IDAT; null when the buffer is not a well-formed PNG.
+ */
+function pngHeaderChunks(
+  png: Buffer
+): Array<{ type: string; offset: number; length: number }> | null {
+  if (png.length < 8 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  const out: Array<{ type: string; offset: number; length: number }> = [];
+  let offset = 8;
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("latin1", offset + 4, offset + 8);
+    if (offset + 12 + length > png.length) return null;
+    if (type === "IDAT") return out;
+    out.push({ type, offset, length });
+    offset += 12 + length;
+  }
+  return null;
+}
+
+/**
+ * 出力 PNG の pHYs chunk の中身を差し替える（CRC も計算し直す）。PNG 入力の経路は入力の解像度を
+ * そのまま書くが、生画素からの経路は libvips の既定値を書く。違いはこの 9 byte だけ。
+ * Replaces the payload of the output's pHYs chunk (recomputing the CRC). The PNG-input path writes
+ * the input's resolution, the raw path writes libvips' default; these 9 bytes are the only difference.
+ */
+function replacePngPhys(png: Buffer, phys: Buffer): Buffer | null {
+  const chunks = pngHeaderChunks(png);
+  const chunk = chunks?.find((c) => c.type === "pHYs" && c.length === 9);
+  if (!chunk) return null;
+  const out = Buffer.from(png);
+  phys.copy(out, chunk.offset + 8);
+  out.writeUInt32BE(
+    zlib.crc32(out.subarray(chunk.offset + 4, chunk.offset + 8 + 9)),
+    chunk.offset + 17
+  );
+  return out;
+}
+
+/** スクリーンショットごとの decode 結果（Buffer が解放されれば消える）/ Per-screenshot decode, dropped with the Buffer */
+const decodedScreenshots = new WeakMap<Buffer, Promise<DecodedScreenshot | null>>();
+
+let noPhysOutputPhys: Promise<Buffer | null> | null = null;
+
+/**
+ * pHYs の無い PNG（Chromium のスクリーンショット）を PNG 入力の経路に通したとき出力に書かれる pHYs
+ * の中身。1 × 1 の PNG から pHYs を外して実際に通して得る（libvips の既定値に追従する）。プロセスで 1 回。
+ * The pHYs payload the PNG-input path writes for a PNG without pHYs (Chromium screenshots), found
+ * by running a 1 × 1 PNG stripped of its pHYs through that path (follows libvips' default). Once
+ * per process.
+ */
+function physForInputWithoutPhys(): Promise<Buffer | null> {
+  noPhysOutputPhys ??= (async (): Promise<Buffer | null> => {
+    try {
+      const probe = await sharp({
+        create: { width: 2, height: 2, channels: 3, background: { r: 1, g: 2, b: 3 } },
+      })
+        .png()
+        .toBuffer();
+      const chunks = pngHeaderChunks(probe);
+      const phys = chunks?.find((c) => c.type === "pHYs");
+      const stripped = phys
+        ? Buffer.concat([
+            probe.subarray(0, phys.offset),
+            probe.subarray(phys.offset + 12 + phys.length),
+          ])
+        : probe;
+      const out = await sharp(stripped)
+        .extract({ left: 0, top: 0, width: 1, height: 1 })
+        .resize(2, 2, { fit: "cover", kernel: "cubic" })
+        .removeAlpha()
+        .toColorspace("srgb")
+        .toBuffer();
+      const outPhys = pngHeaderChunks(out)?.find((c) => c.type === "pHYs" && c.length === 9);
+      return outPhys ? Buffer.from(out.subarray(outPhys.offset + 8, outPhys.offset + 17)) : null;
+    } catch {
+      return null;
+    }
+  })();
+  return noPhysOutputPhys;
+}
+
+/**
+ * 出力に書く pHYs の中身を決める。IDAT 前の chunk が IHDR だけなら PNG 入力の経路が書く既定値、
+ * IHDR + pHYs ならその中身。それ以外は null（従来の経路を使う）。
+ * The pHYs payload to write: the PNG-input path's default when only IHDR precedes IDAT, the
+ * input's own payload for IHDR + pHYs, otherwise null (use the usual path).
+ */
+async function outputPhysFor(png: Buffer): Promise<Buffer | null> {
+  const chunks = pngHeaderChunks(png);
+  if (!chunks || chunks[0]?.type !== "IHDR") return null;
+  if (chunks.length === 1) return physForInputWithoutPhys();
+  const phys = chunks[1]!;
+  if (chunks.length !== 2 || phys.type !== "pHYs" || phys.length !== 9) return null;
+  return Buffer.from(png.subarray(phys.offset + 8, phys.offset + 17));
+}
+
+/**
+ * 1 回だけ decode する経路の画素数の上限（24 MP）。超える画像は従来どおりパーツごとに decode する
+ * （生画素を抽出の間ずっと持たない。1280 × 20000 で約 +107 MB になっていた、TDA M-1）。
+ * Pixel cap (24 MP) for the decode-once path; larger images keep the per-part decode, so raw
+ * pixels are not held for the whole extraction (1280 × 20000 cost about +107 MB, TDA M-1).
+ */
+export const CROP_DECODE_ONCE_MAX_PIXELS = 24_000_000;
+
+/**
+ * IHDR が 1 回だけ decode する経路の条件を満たすか: ビット深度 8 で、画素数が上限以下（TDA L-1・M-1）。
+ * Whether the IHDR qualifies for the decode-once path: bit depth 8 and at most the pixel cap.
+ */
+function ihdrQualifies(png: Buffer): boolean {
+  // IHDR の中身は署名 8 byte + 長さ 4 + 種類 4 の後: 幅 4・高さ 4・ビット深度 1
+  // IHDR data follows the 8-byte signature and the 4-byte length and type: width, height, bit depth
+  if (png.length < 25) return false;
+  const pixels = png.readUInt32BE(16) * png.readUInt32BE(20);
+  return png[24] === 8 && pixels <= CROP_DECODE_ONCE_MAX_PIXELS;
+}
+
+/** 切り抜き用に生画素へ decode する（使えない PNG は null）/ Decodes to raw pixels for crops */
+async function decodeForCrops(png: Buffer): Promise<DecodedScreenshot | null> {
+  if (!ihdrQualifies(png)) return null;
+  const phys = await outputPhysFor(png);
+  if (phys === null) return null;
+  try {
+    const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+    const channels = info.channels;
+    if (channels !== 1 && channels !== 2 && channels !== 3 && channels !== 4) return null;
+    return { data, width: info.width, height: info.height, channels, phys };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * スクリーンショットを一度だけ生画素へ decode する。IDAT より前の chunk が IHDR だけか IHDR と pHYs
+ * だけの PNG に限る（他の chunk があると PNG 入力の経路と出力が変わりうるので、従来の経路を使う）。
+ * Decodes the screenshot to raw pixels once. Only PNGs whose chunks before IDAT are IHDR alone or
+ * IHDR and pHYs qualify; anything else uses the usual path, whose output could otherwise differ.
+ */
+export function decodeScreenshotOnce(png: Buffer): Promise<DecodedScreenshot | null> {
+  const cached = decodedScreenshots.get(png);
+  if (cached) return cached;
+  const pending = decodeForCrops(png);
+  decodedScreenshots.set(png, pending);
+  return pending;
 }
 
 /**

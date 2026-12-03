@@ -58,7 +58,7 @@ vi.mock("../../src/queues/embedding-backfill-queue", async () => {
     createEmbeddingBackfillQueue: vi.fn(() => ({
       add: vi.fn(),
       close: vi.fn(),
-      getWaitingCount: vi.fn(async () => 0),
+      getJobCountByTypes: vi.fn(async () => 0),
     })),
   };
 });

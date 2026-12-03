@@ -96,7 +96,10 @@ describe("PageAnalyzeWorker - Lock Extension", () => {
     it("should clearInterval in stop() method", () => {
       const fnStart = workerSource.indexOf("function createLockExtender");
       expect(fnStart).toBeGreaterThan(-1);
-      const fnSection = workerSource.slice(fnStart, fnStart + 1500);
+      // The progress watchdog (INV-WORKER-PROGRESS-WATCHDOG-001) put the stalled check before the
+      // extension, so stop() moved down; window widened 1500 → 2000.
+      // 進捗 watchdog の判定が延長の前に入り stop() が下がったため窓を 1500 → 2000 に広げた。
+      const fnSection = workerSource.slice(fnStart, fnStart + 2000);
       expect(fnSection).toContain("clearInterval");
     });
 

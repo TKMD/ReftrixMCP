@@ -19,26 +19,58 @@ import * as path from "node:path";
 import ts from "typescript";
 import { describe, it, expect } from "vitest";
 
-import { walkTsFiles } from "./support/zod-scan-common";
+import { ZOD_SCAN_ROOTS, walkTsFiles, walkUnscannedSourceFiles } from "./support/zod-scan-common";
 
-const SRC_ROOT = path.resolve(__dirname, "../../src");
-const PACKAGES_ROOT = path.resolve(__dirname, "../../../../packages");
-const SCAN_ROOTS = [
-  SRC_ROOT,
-  ...fs
-    .readdirSync(PACKAGES_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(PACKAGES_ROOT, d.name, "src")))
-    .map((d) => path.join(PACKAGES_ROOT, d.name, "src")),
-];
+const SCAN_ROOTS = ZOD_SCAN_ROOTS;
 
 const isV3 = (spec: string): boolean => spec === "zod/v3" || spec.startsWith("zod/v3/");
 
-/** Positions of every module specifier that names `zod/v3`. */
+const isCreateRequireCall = (n: ts.Node): boolean =>
+  ts.isCallExpression(n) &&
+  ((ts.isIdentifier(n.expression) && n.expression.text === "createRequire") ||
+    (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "createRequire"));
+
+/**
+ * Local names bound to a loader: a `createRequire(...)` result (`const r = createRequire(import.meta.url)`),
+ * or `require` itself / `module.require` (`const r = require`), or another such name.
+ */
+function createRequireNames(sf: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const init = n.initializer;
+      const isRequireRef =
+        (ts.isIdentifier(init) && (init.text === "require" || names.has(init.text))) ||
+        (ts.isPropertyAccessExpression(init) && init.name.text === "require");
+      if (isCreateRequireCall(init) || isRequireRef) names.add(n.name.text);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return names;
+}
+
+/**
+ * Positions of every module specifier that names `zod/v3`, and of every loader call whose
+ * specifier is not a string literal (it cannot be proven not to be `zod/v3`). Loader calls are
+ * `require()`, `import()`, a `createRequire()` result (bound or called in place) and its
+ * `.resolve()`. `typeof import("zod/v3")` types are included.
+ */
 function v3Imports(fileName: string, text: string): string[] {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const requireNames = createRequireNames(sf);
   const found: string[] = [];
   const at = (n: ts.Node): string =>
     `${fileName}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
+  const isLoader = (callee: ts.Expression): boolean => {
+    if (callee.kind === ts.SyntaxKind.ImportKeyword) return true;
+    if (ts.isIdentifier(callee)) return callee.text === "require" || requireNames.has(callee.text);
+    if (isCreateRequireCall(callee)) return true;
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "resolve") {
+      return isLoader(callee.expression);
+    }
+    return false;
+  };
   const visit = (n: ts.Node): void => {
     if (
       (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) &&
@@ -56,14 +88,17 @@ function v3Imports(fileName: string, text: string): string[] {
     ) {
       found.push(at(n));
     }
-    if (ts.isCallExpression(n) && n.arguments.length >= 1) {
-      const callee = n.expression;
-      const isRequire = ts.isIdentifier(callee) && callee.text === "require";
-      const isDynamic = callee.kind === ts.SyntaxKind.ImportKeyword;
+    if (
+      ts.isImportTypeNode(n) &&
+      ts.isLiteralTypeNode(n.argument) &&
+      ts.isStringLiteralLike(n.argument.literal) &&
+      isV3(n.argument.literal.text)
+    ) {
+      found.push(at(n));
+    }
+    if (ts.isCallExpression(n) && n.arguments.length >= 1 && isLoader(n.expression)) {
       const arg = n.arguments[0];
-      if ((isRequire || isDynamic) && arg && ts.isStringLiteralLike(arg) && isV3(arg.text)) {
-        found.push(at(n));
-      }
+      if (arg && (!ts.isStringLiteralLike(arg) || isV3(arg.text))) found.push(at(n));
     }
     ts.forEachChild(n, visit);
   };
@@ -81,6 +116,19 @@ describe("INV-ZOD-NO-V3-IMPORT-001", () => {
     ["dynamic import", 'const m = await import("zod/v3");'],
     ["import equals", 'import z = require("zod/v3");'],
     ["deeper path", 'import { x } from "zod/v3/types";'],
+    ["createRequire called in place", 'createRequire(import.meta.url)("zod/v3");'],
+    ["bound createRequire", 'const r = createRequire(import.meta.url);\nconst z = r("zod/v3");'],
+    [
+      "bound createRequire resolve",
+      'import * as m from "node:module";\nconst r = m.createRequire(u);\nr.resolve("zod/v3");',
+    ],
+    ["require alias", 'const r = require;\nr("zod/v3");'],
+    ["require alias chain", 'const a = require;\nconst b = a;\nb("zod/v3");'],
+    ["module.require alias", 'const r = module.require;\nr("zod/v3");'],
+    ["variable specifier (import)", "const m = await import(spec);"],
+    ["variable specifier (require)", "const m = require(spec);"],
+    ["variable specifier (createRequire)", "const r = createRequire(u);\nr(spec);"],
+    ["typeof import type", 'type Z = typeof import("zod/v3");'],
   ])("(a) positive control: %s is detected", (_name, code) => {
     expect(v3Imports("fixture.ts", code)).toHaveLength(1);
   });
@@ -93,6 +141,9 @@ describe("INV-ZOD-NO-V3-IMPORT-001", () => {
       'const a = require("zod");',
       'const b = await import("zod/v4");',
       'const c = "zod/v3";',
+      'const r = createRequire(u);\nr.resolve("onnxruntime-node");',
+      'type Z = typeof import("zod");',
+      "const other = (x: string) => x;\nother(spec);",
     ].join("\n");
     expect(v3Imports("fixture.ts", code)).toEqual([]);
   });
@@ -100,6 +151,8 @@ describe("INV-ZOD-NO-V3-IMPORT-001", () => {
   it("(b) the source trees import no zod/v3", () => {
     const files = SCAN_ROOTS.flatMap((root) => walkTsFiles(root));
     expect(SCAN_ROOTS.length).toBeGreaterThanOrEqual(5);
+    // the scanners read .ts only: a .tsx / .mts / .cts / .jsx file would be an unscanned hole
+    expect(SCAN_ROOTS.flatMap((root) => walkUnscannedSourceFiles(root))).toEqual([]);
     expect(files.length).toBeGreaterThan(490);
     expect(files.flatMap((f) => v3Imports(f, fs.readFileSync(f, "utf8")))).toEqual([]);
   });

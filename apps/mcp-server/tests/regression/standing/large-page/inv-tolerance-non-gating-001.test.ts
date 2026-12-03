@@ -232,9 +232,20 @@ describe("INV-TOLERANCE-NON-GATING-001: Layer (i) AST source-pin", () => {
   it("INV-TOLERANCE-NON-GATING-001: (M-02 parity) browser gate body pins the absoluteY = rect.top + window.scrollY computation", () => {
     assertInvName(expect.getState().currentTestName ?? "", "INV-TOLERANCE-NON-GATING-001");
     const body = getGateBodyText(bboxFile);
-    // Mirror of Node SSOT `finalizeMatch`: `absoluteY = rect.top + scrollY` (browser
-    // uses `window.scrollY`). Pins the absolute-Y semantic shared with the SSOT.
-    expect(/absoluteY\s*=\s*rect\.top\s*\+\s*window\.scrollY/.test(body)).toBe(true);
+    // Mirror of Node SSOT `finalizeMatch`: `absoluteY = rect.top + scrollY`. The browser reads
+    // `scrollY` from `scrollingElement.scrollTop`, using `window.scrollY` only when there is no
+    // scrolling element, so a page global shadowing it cannot win (tracked part-live-geometry.md §21). Pins the absolute-Y semantic shared
+    // with the SSOT and the guarded read.
+    expect(/absoluteY\s*=\s*rect\.top\s*\+\s*scrollY\b/.test(body)).toBe(true);
+    expect(
+      /const\s*\[\s*,\s*scrollY\s*\]\s*=\s*\[\s*window\.scrollX\s*,\s*window\.scrollY\b/.test(body)
+    ).toBe(true);
+    // scrollingElement first (a numeric shadow such as `var scrollY = 0` must not win)
+    expect(
+      /if\s*\(\s*i\s*<\s*2\s*&&\s*se\s*\)\s*return\s+i\s*===\s*0\s*\?\s*se\.scrollLeft\s*:\s*se\.scrollTop/.test(
+        body
+      )
+    ).toBe(true);
     // Self-cancel crop y: `absoluteY - part.sectionStartY` (>= 0 after the clamp gate).
     expect(/absoluteY\s*-\s*part\.sectionStartY/.test(body)).toBe(true);
   });

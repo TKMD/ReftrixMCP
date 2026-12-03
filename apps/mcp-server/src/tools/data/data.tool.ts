@@ -14,6 +14,7 @@
  * @module tools/data/data.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { z, ZodError } from "zod";
 import { createDIFactory } from "../../utils/di-factory";
 import { sanitizeErrorMessage } from "../../utils/sanitize-error";
@@ -772,7 +773,9 @@ export const dataExportToolDefinition = {
     "GDPR Art.20「データポータビリティの権利」に基づくデータエクスポート。" +
     "指定されたpage/profileの全関連データをJSON形式でエクスポート。PII情報を明示的にマーキング。" +
     "GDPR Art.20 Right to Data Portability. Exports all related data for the specified target in JSON format. " +
-    "PII fields are explicitly marked.",
+    "PII fields are explicitly marked." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Data Export (GDPR Art.20)",
     readOnlyHint: true,

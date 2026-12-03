@@ -16,6 +16,7 @@
  * @module tools/layout/inspect/inspect.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../../utils/page-meta-text";
 import { createDIFactory } from "../../../utils/di-factory";
 import {
   layoutInspectInputSchema,
@@ -42,6 +43,7 @@ import { createLogger, isDevelopment } from "../../../utils/logger";
 import { getToolErrorMessage } from "../../../utils/error-messages";
 import { sanitizeErrorMessage } from "../../../utils/sanitize-error";
 import {
+  IMAGE_BASE64_MAX_CHARS,
   normalizeScreenshotBase64,
   rejectNonRasterScreenshot,
 } from "../../../utils/image-format-gate";
@@ -740,7 +742,10 @@ export async function layoutInspectHandler(input: unknown): Promise<LayoutInspec
  */
 export const layoutInspectToolDefinition = {
   name: "layout.inspect",
-  description: "Parse HTML and extract section structure, grid, typography info",
+  description:
+    "Parse HTML and extract section structure, grid, typography info" +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Layout Inspect",
     readOnlyHint: true,
@@ -759,6 +764,36 @@ export const layoutInspectToolDefinition = {
         type: "string",
         minLength: 1,
         description: "Direct HTML input",
+      },
+      screenshot: {
+        type: "object",
+        description:
+          "Screenshot image analyzed with the Vision API (PNG / JPEG / WebP, detected from the leading bytes)",
+        properties: {
+          base64: {
+            type: "string",
+            minLength: 100,
+            maxLength: IMAGE_BASE64_MAX_CHARS,
+            description: "Base64-encoded image data (a data URI prefix is accepted)",
+          },
+          mimeType: {
+            type: "string",
+            enum: ["image/png", "image/jpeg", "image/webp"],
+            default: "image/png",
+            description: "Image MIME type (default: image/png)",
+          },
+          width: {
+            type: "integer",
+            minimum: 1,
+            description: "Image width in pixels (optional)",
+          },
+          height: {
+            type: "integer",
+            minimum: 1,
+            description: "Image height in pixels (optional)",
+          },
+        },
+        required: ["base64"],
       },
       options: {
         type: "object",

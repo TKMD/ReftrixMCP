@@ -1,0 +1,680 @@
+{
+  "apps/mcp-server/src/config/redis.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/index.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/middleware/args-type-coercion.ts": {
+    "values": [12, 11]
+  },
+  "apps/mcp-server/src/middleware/auth.ts": {
+    "values": [19]
+  },
+  "apps/mcp-server/src/middleware/light-response-controller.ts": {
+    "values": [32, 11]
+  },
+  "apps/mcp-server/src/queues/embedding-backfill-queue.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/queues/page-analyze-queue.ts": {
+    "values": [19]
+  },
+  "apps/mcp-server/src/router.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/scripts/backfill-embeddings.ts": {
+    "values": [15, 15]
+  },
+  "apps/mcp-server/src/scripts/reconcile-backfill.ts": {
+    "values": [15, 11]
+  },
+  "apps/mcp-server/src/scripts/start-workers.ts": {
+    "values": [21, 16, 14, 14]
+  },
+  "apps/mcp-server/src/server.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/services/backfill-pending.builder.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/services/backfill-reconciliation.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/backfill-status.helper.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/services/background-search.service.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/services/background/background-design-db.service.ts": {
+    "values": [18]
+  },
+  "apps/mcp-server/src/services/background/background-design-detector.service.ts": {
+    "values": [53, 27, 21, 17, 12, 11]
+  },
+  "apps/mcp-server/src/services/background/background-design-embedding.service.ts": {
+    "values": [26, 20]
+  },
+  "apps/mcp-server/src/services/brief/brief-parser-service.ts": {
+    "values": [16, 14]
+  },
+  "apps/mcp-server/src/services/database-dumper.service.ts": {
+    "values": [16, 11]
+  },
+  "apps/mcp-server/src/services/design-change-tracker.service.ts": {
+    "values": [18, 16]
+  },
+  "apps/mcp-server/src/services/design-compare.service.ts": {
+    "values": [35, 11]
+  },
+  "apps/mcp-server/src/services/design/reproduction-render.service.ts": {
+    "values": [15, 12]
+  },
+  "apps/mcp-server/src/services/design/reproduction-scoring.ts": {
+    "values": [22, 18, 12]
+  },
+  "apps/mcp-server/src/services/design/reproduction-verify.service.ts": {
+    "values": [69, 15, 11]
+  },
+  "apps/mcp-server/src/services/embedding-backfill.service.ts": {
+    "values": [14, 11]
+  },
+  "apps/mcp-server/src/services/embedding-validation.service.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/services/external-css-fetcher.ts": {
+    "values": [24, 23, 19, 15, 14]
+  },
+  "apps/mcp-server/src/services/facet.service.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/services/gpu-resource-manager.ts": {
+    "values": [12, 11]
+  },
+  "apps/mcp-server/src/services/layout-embedding.service.ts": {
+    "values": [33, 31, 20, 20, 19, 17, 14, 13, 12]
+  },
+  "apps/mcp-server/src/services/layout-search.service.ts": {
+    "values": [38, 25, 24, 19, 14]
+  },
+  "apps/mcp-server/src/services/layout-to-code.service.ts": {
+    "values": [37, 30, 24, 22, 20, 18, 17, 16, 15, 14, 14, 11]
+  },
+  "apps/mcp-server/src/services/layout/html-to-jsx-converter.ts": {
+    "values": [23, 13, 12]
+  },
+  "apps/mcp-server/src/services/layout/semantic-html-converter.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/services/layout/style-to-tailwind-mapper.ts": {
+    "values": [69, 16, 15, 14]
+  },
+  "apps/mcp-server/src/services/motion-persistence.service.ts": {
+    "values": [21, 20]
+  },
+  "apps/mcp-server/src/services/motion-search.service.ts": {
+    "values": [32, 22, 16, 14, 11]
+  },
+  "apps/mcp-server/src/services/motion/analyzers/color-change.analyzer.ts": {
+    "values": [42, 33, 15, 13, 11]
+  },
+  "apps/mcp-server/src/services/motion/analyzers/frame-diff.analyzer.ts": {
+    "values": [13, 12]
+  },
+  "apps/mcp-server/src/services/motion/analyzers/motion-vector.estimator.ts": {
+    "values": [31, 16, 13, 13]
+  },
+  "apps/mcp-server/src/services/motion/analyzers/webgl-motion-analyzer.ts": {
+    "values": [19, 15, 14]
+  },
+  "apps/mcp-server/src/services/motion/animation-metrics-collector.service.ts": {
+    "values": [33, 18, 16]
+  },
+  "apps/mcp-server/src/services/motion/cls-calculator.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/motion/existing-animation-detector.service.ts": {
+    "values": [16, 11]
+  },
+  "apps/mcp-server/src/services/motion/fade-detector.service.ts": {
+    "values": [34]
+  },
+  "apps/mcp-server/src/services/motion/frame-analysis-save.helper.ts": {
+    "values": [24, 12]
+  },
+  "apps/mcp-server/src/services/motion/frame-capture.service.ts": {
+    "values": [27]
+  },
+  "apps/mcp-server/src/services/motion/frame-embedding.service.ts": {
+    "values": [24, 19]
+  },
+  "apps/mcp-server/src/services/motion/frame-image-analysis.service.ts": {
+    "values": [24, 22, 15, 14, 13, 12, 11, 11, 11]
+  },
+  "apps/mcp-server/src/services/motion/frame-image-analyzer.adapter.ts": {
+    "values": [33, 13]
+  },
+  "apps/mcp-server/src/services/motion/js-animation-detector.ts": {
+    "values": [36, 23, 22, 20, 19, 16, 15]
+  },
+  "apps/mcp-server/src/services/motion/js-animation-embedding.service.ts": {
+    "values": [18]
+  },
+  "apps/mcp-server/src/services/motion/js-animation-search.service.ts": {
+    "values": [16, 16, 12, 12]
+  },
+  "apps/mcp-server/src/services/motion/motion-db.service.ts": {
+    "values": [29, 15]
+  },
+  "apps/mcp-server/src/services/motion/three-js-scene-extractor.ts": {
+    "values": [67, 51, 44, 42, 36, 34, 33, 21]
+  },
+  "apps/mcp-server/src/services/motion/visual-category-classifier.ts": {
+    "values": [27, 20, 19, 16, 15, 12]
+  },
+  "apps/mcp-server/src/services/motion/webgl-animation-categorizer.ts": {
+    "values": [18, 11]
+  },
+  "apps/mcp-server/src/services/motion/webgl-animation-detector.service.ts": {
+    "values": [16, 13, 12]
+  },
+  "apps/mcp-server/src/services/motion/webgl-animation-embedding.service.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/services/narrative/analyzers/layout-structure.analyzer.ts": {
+    "values": [36, 28, 16, 15]
+  },
+  "apps/mcp-server/src/services/narrative/analyzers/worldview.analyzer.ts": {
+    "values": [18, 11]
+  },
+  "apps/mcp-server/src/services/narrative/generators/confidence-calculator.ts": {
+    "values": [15, 15]
+  },
+  "apps/mcp-server/src/services/narrative/generators/text-representation.generator.ts": {
+    "values": [32, 23]
+  },
+  "apps/mcp-server/src/services/narrative/narrative-analysis.service.ts": {
+    "values": [15, 12]
+  },
+  "apps/mcp-server/src/services/narrative/narrative-search.service.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/services/page-ingest-adapter.ts": {
+    "values": [82, 39, 13]
+  },
+  "apps/mcp-server/src/services/page/css-animation-parser.service.ts": {
+    "values": [24, 20, 16, 13, 13]
+  },
+  "apps/mcp-server/src/services/page/fallback-analyzer.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/page/frame-analyzer.service.ts": {
+    "values": [23, 17]
+  },
+  "apps/mcp-server/src/services/page/layout-analyzer.service.ts": {
+    "values": [33, 26, 22, 22, 14, 14, 14, 12, 12]
+  },
+  "apps/mcp-server/src/services/page/motion-detector.service.ts": {
+    "values": [11, 11]
+  },
+  "apps/mcp-server/src/services/page/quality-evaluator.service.ts": {
+    "values": [54, 32, 20, 18, 15, 14]
+  },
+  "apps/mcp-server/src/services/page/runtime-animation-detector.service.ts": {
+    "values": [25, 11]
+  },
+  "apps/mcp-server/src/services/page/section-postprocessor.service.ts": {
+    "values": [14, 13, 12, 12]
+  },
+  "apps/mcp-server/src/services/page/video-recorder.service.ts": {
+    "values": [30]
+  },
+  "apps/mcp-server/src/services/part/part-backfill.service.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/services/part/part-bbox-playwright.service.ts": {
+    "values": [30, 16]
+  },
+  "apps/mcp-server/src/services/part/part-embedding.service.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/services/part/part-extraction.service.ts": {
+    "values": [31, 13]
+  },
+  "apps/mcp-server/src/services/part/part-live-geometry.ts": {
+    "values": [19, 13, 13, 12, 12]
+  },
+  "apps/mcp-server/src/services/part/part-paint-order.ts": {
+    "values": [49, 28, 16, 11]
+  },
+  "apps/mcp-server/src/services/part/part-search.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/part/section-screenshot-fallback.service.ts": {
+    "values": [60]
+  },
+  "apps/mcp-server/src/services/performance/core-web-vitals.service.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/services/performance/performance-evaluation.service.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/services/persistent-cache.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/services/phase0-cleanup.service.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/services/preference-rerank.helper.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/services/project-context-analyzer.ts": {
+    "values": [18, 13, 12, 11, 11]
+  },
+  "apps/mcp-server/src/services/quality-evaluate-service-export.ts": {
+    "values": [11, 11]
+  },
+  "apps/mcp-server/src/services/quality/benchmark.service.ts": {
+    "values": [14, 11, 11]
+  },
+  "apps/mcp-server/src/services/quality/contrast-check.service.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/services/quality/pattern-matcher.service.ts": {
+    "values": [37, 15, 13, 11]
+  },
+  "apps/mcp-server/src/services/quality/playwright-axe.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/quality/visual-design-analyzer.service.ts": {
+    "values": [14, 14, 13, 12, 11]
+  },
+  "apps/mcp-server/src/services/query-context-analyzer.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/queue-cleanup.service.ts": {
+    "values": [20]
+  },
+  "apps/mcp-server/src/services/responsive-search.service.ts": {
+    "values": [28]
+  },
+  "apps/mcp-server/src/services/responsive/difference-detector.service.ts": {
+    "values": [27, 24, 23, 11]
+  },
+  "apps/mcp-server/src/services/responsive/multi-viewport-capture.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/responsive/responsive-analysis-embedding.service.ts": {
+    "values": [19]
+  },
+  "apps/mcp-server/src/services/responsive/responsive-analysis.service.ts": {
+    "values": [48]
+  },
+  "apps/mcp-server/src/services/responsive/responsive-diff.service.ts": {
+    "values": [26]
+  },
+  "apps/mcp-server/src/services/responsive/responsive-quality-evaluator.service.ts": {
+    "values": [22, 11]
+  },
+  "apps/mcp-server/src/services/screenshot-persistence.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/search-log.service.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/services/search/cross-encoder-rerank.service.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/services/search/mood-brandtone-search.service.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/services/section-screenshot.service.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/services/service-initializer.ts": {
+    "values": [21]
+  },
+  "apps/mcp-server/src/services/similar-site.service.ts": {
+    "values": [20]
+  },
+  "apps/mcp-server/src/services/vision-adapter/llama-vision.adapter.ts": {
+    "values": [31, 24, 19, 17, 16, 16, 13, 13, 13, 13, 12, 12, 11]
+  },
+  "apps/mcp-server/src/services/vision-adapter/local.adapter.ts": {
+    "values": [25, 14, 12, 12]
+  },
+  "apps/mcp-server/src/services/vision-adapter/mock.adapter.ts": {
+    "values": [25, 15, 12]
+  },
+  "apps/mcp-server/src/services/vision-embedding-search.service.ts": {
+    "values": [32]
+  },
+  "apps/mcp-server/src/services/vision-embedding.service.ts": {
+    "values": [18, 14]
+  },
+  "apps/mcp-server/src/services/vision/llama-vision-adapter.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/services/vision/ollama-readiness-probe.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/vision/ollama-vision-client.ts": {
+    "values": [13, 12, 11]
+  },
+  "apps/mcp-server/src/services/vision/scroll-vision-capture.service.ts": {
+    "values": [22]
+  },
+  "apps/mcp-server/src/services/vision/theme.analyzer.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/vision/vision-fallback.service.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/services/vision/vision-unload-handshake.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/services/visual-extractor/gradient-detector.service.ts": {
+    "values": [24, 23, 22, 20, 13]
+  },
+  "apps/mcp-server/src/services/visual-extractor/visual-decoration-detector.service.ts": {
+    "values": [35, 18, 17, 16, 12, 12, 11]
+  },
+  "apps/mcp-server/src/services/visual-extractor/visual-feature-merger.service.ts": {
+    "values": [26, 12]
+  },
+  "apps/mcp-server/src/services/visual/css-variable-extractor.service.ts": {
+    "values": [39, 29, 23, 12]
+  },
+  "apps/mcp-server/src/services/visual/typography-extractor.service.ts": {
+    "values": [62, 24, 17, 16, 11]
+  },
+  "apps/mcp-server/src/services/web-page.service.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/services/worker-db-save.service.ts": {
+    "values": [20, 18, 16, 15, 12]
+  },
+  "apps/mcp-server/src/services/worker-stall-recovery.service.ts": {
+    "values": [12]
+  },
+  "apps/mcp-server/src/services/worker-supervisor.service.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/tools/accessibility/audit.tool.ts": {
+    "values": [27]
+  },
+  "apps/mcp-server/src/tools/audit/query.tool.ts": {
+    "values": [11, 11]
+  },
+  "apps/mcp-server/src/tools/background/search.tool.ts": {
+    "values": [22]
+  },
+  "apps/mcp-server/src/tools/common/error-codes.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/tools/data/data.tool.ts": {
+    "values": [36, 14]
+  },
+  "apps/mcp-server/src/tools/design/search-by-image.tool.ts": {
+    "values": [32]
+  },
+  "apps/mcp-server/src/tools/design/verify-reproduction.tool.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/tools/layout/ingest.tool.ts": {
+    "values": [214, 19, 13]
+  },
+  "apps/mcp-server/src/tools/layout/inspect/inspect.tool.ts": {
+    "values": [112]
+  },
+  "apps/mcp-server/src/tools/layout/inspect/inspect.utils.ts": {
+    "values": [22, 20, 19, 18, 18, 13, 12, 11]
+  },
+  "apps/mcp-server/src/tools/layout/inspect/visual-extractors.utils.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/tools/layout/search-executor.ts": {
+    "values": [68, 42]
+  },
+  "apps/mcp-server/src/tools/layout/search-helpers.ts": {
+    "values": [26, 23]
+  },
+  "apps/mcp-server/src/tools/layout/search.tool.ts": {
+    "values": [63]
+  },
+  "apps/mcp-server/src/tools/layout/to-code.tool.ts": {
+    "values": [15, 15]
+  },
+  "apps/mcp-server/src/tools/motion/analyze-frames.handler.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/tools/motion/code-generators.ts": {
+    "values": [38, 35, 23, 23, 20, 19, 15, 14]
+  },
+  "apps/mcp-server/src/tools/motion/css-mode-handler.ts": {
+    "values": [68, 17, 14, 13]
+  },
+  "apps/mcp-server/src/tools/motion/detect.schemas.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/tools/motion/detect.tool.ts": {
+    "values": [42, 30, 23, 20, 17, 16, 15, 12]
+  },
+  "apps/mcp-server/src/tools/motion/detection-modes.ts": {
+    "values": [38, 19]
+  },
+  "apps/mcp-server/src/tools/motion/pattern-converter.ts": {
+    "values": [22, 16, 14]
+  },
+  "apps/mcp-server/src/tools/motion/search-helpers.ts": {
+    "values": [28, 25, 19]
+  },
+  "apps/mcp-server/src/tools/motion/search.tool.ts": {
+    "values": [25, 15]
+  },
+  "apps/mcp-server/src/tools/narrative/analyze.tool.ts": {
+    "values": [21, 12]
+  },
+  "apps/mcp-server/src/tools/narrative/search.tool.ts": {
+    "values": [32]
+  },
+  "apps/mcp-server/src/tools/page/analyze.tool.ts": {
+    "values": [86]
+  },
+  "apps/mcp-server/src/tools/page/batch-analyze.tool.ts": {
+    "values": [26, 16]
+  },
+  "apps/mcp-server/src/tools/page/get-batch-status.tool.ts": {
+    "values": [29]
+  },
+  "apps/mcp-server/src/tools/page/get-job-status.tool.ts": {
+    "values": [23]
+  },
+  "apps/mcp-server/src/tools/page/handlers/db-handler.ts": {
+    "values": [20, 20]
+  },
+  "apps/mcp-server/src/tools/page/handlers/embedding-handler.ts": {
+    "values": [34, 22]
+  },
+  "apps/mcp-server/src/tools/page/handlers/js-animation-handler.ts": {
+    "values": [60, 25, 21, 14, 13, 12, 11, 11]
+  },
+  "apps/mcp-server/src/tools/page/handlers/layout-handler.ts": {
+    "values": [82, 55, 32, 17]
+  },
+  "apps/mcp-server/src/tools/page/handlers/motion-handler.ts": {
+    "values": [108, 28, 13, 13, 12, 12, 12]
+  },
+  "apps/mcp-server/src/tools/page/handlers/narrative-handler.ts": {
+    "values": [30]
+  },
+  "apps/mcp-server/src/tools/page/handlers/quality-handler.ts": {
+    "values": [18]
+  },
+  "apps/mcp-server/src/tools/page/handlers/result-builder.ts": {
+    "values": [46, 29, 19, 14]
+  },
+  "apps/mcp-server/src/tools/page/handlers/sync-helpers.ts": {
+    "values": [31, 22, 14, 13]
+  },
+  "apps/mcp-server/src/tools/page/handlers/sync-phase-handlers-tier2.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/tools/page/handlers/sync-phase-handlers.ts": {
+    "values": [49, 36, 29, 25, 22, 16, 13, 13]
+  },
+  "apps/mcp-server/src/tools/page/handlers/sync-processing.ts": {
+    "values": [87]
+  },
+  "apps/mcp-server/src/tools/page/handlers/timeout-utils.ts": {
+    "values": [24, 13]
+  },
+  "apps/mcp-server/src/tools/page/handlers/video-handler.ts": {
+    "values": [20, 16, 11]
+  },
+  "apps/mcp-server/src/tools/page/handlers/webgl-animation-handler.ts": {
+    "values": [37]
+  },
+  "apps/mcp-server/src/tools/page/handlers/webgl-detector.ts": {
+    "values": [16, 13, 12]
+  },
+  "apps/mcp-server/src/tools/page/handlers/webgl-pre-detector.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/tools/part/compare.tool.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/tools/part/inspect.tool.ts": {
+    "values": [23]
+  },
+  "apps/mcp-server/src/tools/part/search.tool.ts": {
+    "values": [27]
+  },
+  "apps/mcp-server/src/tools/performance/evaluate.tool.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/tools/quality/evaluate-engine.ts": {
+    "values": [78, 31, 26, 14, 13, 12]
+  },
+  "apps/mcp-server/src/tools/quality/evaluate.tool.ts": {
+    "values": [81]
+  },
+  "apps/mcp-server/src/tools/quality/improvement-utils.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/tools/responsive/capture.tool.ts": {
+    "values": [15]
+  },
+  "apps/mcp-server/src/tools/responsive/search.tool.ts": {
+    "values": [26]
+  },
+  "apps/mcp-server/src/tools/search-unified.tool.ts": {
+    "values": [33]
+  },
+  "apps/mcp-server/src/tools/system-health.ts": {
+    "values": [41]
+  },
+  "apps/mcp-server/src/utils/actionable-warning.ts": {
+    "values": [19]
+  },
+  "apps/mcp-server/src/utils/bbox-clipping.ts": {
+    "values": [13]
+  },
+  "apps/mcp-server/src/utils/blank-image-detector.ts": {
+    "values": [17]
+  },
+  "apps/mcp-server/src/utils/color.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/utils/html-sanitizer.ts": {
+    "values": [21]
+  },
+  "apps/mcp-server/src/utils/path-security.ts": {
+    "values": [16]
+  },
+  "apps/mcp-server/src/utils/safe-parse-int.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/utils/url-validator.ts": {
+    "values": [25, 23, 14]
+  },
+  "apps/mcp-server/src/utils/vector-math.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/workers/page-analyze-worker.ts": {
+    "values": [149, 29, 17, 12, 11]
+  },
+  "apps/mcp-server/src/workers/phases/embedding-backfill-fork-orchestrator.ts": {
+    "values": [15, 12]
+  },
+  "apps/mcp-server/src/workers/phases/phase-0-ingest.ts": {
+    "values": [25]
+  },
+  "apps/mcp-server/src/workers/phases/phase-1-layout.ts": {
+    "values": [77, 18]
+  },
+  "apps/mcp-server/src/workers/phases/phase-2-motion.ts": {
+    "values": [91]
+  },
+  "apps/mcp-server/src/workers/phases/phase-3-quality.ts": {
+    "values": [43]
+  },
+  "apps/mcp-server/src/workers/phases/phase-4-narrative.ts": {
+    "values": [83]
+  },
+  "apps/mcp-server/src/workers/phases/phase-5-embedding.ts": {
+    "values": [74, 49, 37, 30, 27, 23, 15, 14, 13, 13, 12, 11]
+  },
+  "apps/mcp-server/src/workers/phases/phase-5-fork-orchestrator.ts": {
+    "values": [46, 12]
+  },
+  "apps/mcp-server/src/workers/phases/phase-5-raw-decode.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/workers/phases/phase-5-text-embedding-child.ts": {
+    "values": [11]
+  },
+  "apps/mcp-server/src/workers/phases/phase-5-visual-embedding-child.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/workers/phases/shared/bbox-resolution.helper.ts": {
+    "values": [14]
+  },
+  "apps/mcp-server/src/workers/phases/types.ts": {
+    "values": [20]
+  },
+  "apps/mcp-server/src/workers/shared/post-job-lifecycle.ts": {
+    "values": [11]
+  },
+  "packages/webdesign-core/src/code-generator/index.ts": {
+    "values": [15, 14, 14, 13]
+  },
+  "packages/webdesign-core/src/motion-detector/index.ts": {
+    "values": [34, 19, 17, 15, 12]
+  },
+  "packages/webdesign-core/src/motion-detector/motion-embedding.ts": {
+    "values": [27, 24, 18, 16]
+  },
+  "packages/webdesign-core/src/quality-evaluator/scoring-system.ts": {
+    "values": [16, 14, 13, 13, 11]
+  },
+  "packages/webdesign-core/src/section-classifier/index.ts": {
+    "values": [37, 32, 16, 14]
+  },
+  "packages/webdesign-core/src/section-detector/index.ts": {
+    "values": [120, 32, 24, 16]
+  },
+  "packages/webdesign-core/src/services/element-visibility-detector.ts": {
+    "values": [29, 17, 17, 11]
+  },
+  "packages/webdesign-core/src/services/preflight-probe.service.ts": {
+    "values": [17, 11]
+  },
+  "packages/webdesign-core/src/text-representation/index.ts": {
+    "values": [26, 23, 22, 12]
+  },
+  "packages/webdesign-core/src/utils/css-variable-resolver.ts": {
+    "values": [11]
+  }
+}

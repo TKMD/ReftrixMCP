@@ -14,6 +14,7 @@
  * @module tests/unit/tools/page/handlers/js-animation-error-handling
  */
 
+import { BROWSER_LAUNCH_FAILED_MESSAGE } from "../../../../../src/utils/browser-launch-error";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Loggerモック（vi.hoistedで先に定義）
@@ -138,8 +139,9 @@ describe("js-animation-handler エラーハンドリング強化", () => {
       // エラー結果が返される（Phase 3: BROWSER_ERRORコードが返される）
       expect(result.js_animation_error).toBeDefined();
       expect(result.js_animation_error?.code).toBe("JS_ANIMATION_BROWSER_ERROR");
-      // sanitizeErrorMessage適用後: "does not exist" → "Resource not found" + hint
-      expect(result.js_animation_error?.message).toContain("Resource not found");
+      // launchChromium() が起動失敗を固定文言にする（ADR-0058 SEC L-2）。内部 path は client に出ない
+      expect(result.js_animation_error?.message).toContain(BROWSER_LAUNCH_FAILED_MESSAGE);
+      expect(result.js_animation_error?.message).not.toContain("/path/to");
       // WebGL/3Dサイト向けのヒントが含まれる
       expect(result.js_animation_error?.message).toContain("disableWebGL");
     });
@@ -151,8 +153,9 @@ describe("js-animation-handler エラーハンドリング強化", () => {
       const result = await executeJSAnimationMode("https://example.com", true);
 
       expect(result.js_animation_error).toBeDefined();
-      // モジュール未インストールは汎用エラーコード
-      expect(result.js_animation_error?.code).toBe("JS_ANIMATION_DETECTION_ERROR");
+      // 起動点の失敗は launchChromium() が固定文言の BrowserLaunchFailedError にするため、ブラウザのエラーとして分類する
+      expect(result.js_animation_error?.code).toBe("JS_ANIMATION_BROWSER_ERROR");
+      expect(result.js_animation_error?.message).not.toContain("Cannot find module");
 
       // 全環境でwarnログが出力される（isDevelopmentガード除去後）
       expect(mockLogger.warn).toHaveBeenCalled();

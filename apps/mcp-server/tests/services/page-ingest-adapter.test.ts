@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type * as VramUtilsModule from "../../src/services/vision/vram-utils";
 
 // モックオブジェクトを外部で定義してテストからアクセス可能にする
 const mockPage: {
@@ -56,11 +57,13 @@ const mockPage: {
 };
 
 const mockContext = {
+  on: vi.fn(), // 貸し出し（ADR-0058 Amendment 3）が close イベントを購読する
   newPage: vi.fn(),
   close: vi.fn(),
 };
 
 const mockBrowser = {
+  isConnected: () => true, // 共有ブラウザの貸し出しが接続を確かめる（ADR-0058 Amendment 3）
   newContext: vi.fn(),
   close: vi.fn(),
 };
@@ -72,6 +75,14 @@ vi.mock("playwright", () => ({
   chromium: {
     launch: mockLaunch,
   },
+}));
+
+// 共有ブラウザは空き VRAM で起動引数を決める（ADR-0058 Amendment 2）。host の GPU に依らず今の引数（--disable-gpu）に固定する
+vi.mock("../../src/services/vision/vram-utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof VramUtilsModule>()),
+  queryVramDetailed: vi.fn().mockResolvedValue({ status: "error", reason: "command_failed" }),
+  queryVramByGpu: vi.fn().mockResolvedValue({ status: "error", reason: "command_failed" }),
+  queryVram: vi.fn().mockResolvedValue(null),
 }));
 
 // loggerモック
@@ -734,22 +745,20 @@ describe("PageIngestAdapter", () => {
 
       expect(mockLaunch).toHaveBeenCalledWith(
         expect.objectContaining({
-          args: expect.arrayContaining([
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--disable-setuid-sandbox",
-            // v0.1.0: --no-sandboxを削除、--gpu-sandbox-start-earlyを追加
-            "--gpu-sandbox-start-early",
-          ]),
+          args: expect.arrayContaining(["--disable-gpu", "--disable-dev-shm-usage"]),
+          // sandbox を有効にして起動する（INV-SEC-CHROMIUM-SANDBOX-003）
+          chromiumSandbox: true,
         })
       );
+      // --gpu-sandbox-start-early は sandbox の下で GL を壊すので渡さない
+      expect(mockLaunch.mock.calls[0]?.[0]?.args).not.toContain("--gpu-sandbox-start-early");
     });
 
     it("--no-sandboxが含まれないこと（セキュリティ強化）", async () => {
       await pageIngestAdapter.ingest({ url: "https://example.com" });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--no-sandbox");
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--no-sandbox");
     });
   });
 
@@ -1517,6 +1526,51 @@ describe("PageIngestAdapter", () => {
       const child = result.computedStyles?.[0]?.children?.[0];
       expect(child?.path).toBe("div > h1");
       expect(child?.selector).toBe("h1.site-title");
+    });
+  });
+
+  // ADR-0056 Amendment 8 / tracked-issues §51 (h): HTML は lazy scroll の後に直列化する
+  // HTML is serialized after the lazy-loading scroll
+  describe("lazy scroll の順序 (ADR-0056 Amendment 8)", () => {
+    const scrollCallOrders = (): number[] =>
+      mockPage.evaluate.mock.calls
+        .map((call, i) => ({ call, order: mockPage.evaluate.mock.invocationCallOrder[i] ?? 0 }))
+        .filter(({ call }) => String(call[0]).includes("scrollTo"))
+        .map(({ order }) => order);
+
+    beforeEach(() => {
+      const defaultImpl = mockPage.evaluate.getMockImplementation() as
+        | ((script: unknown, ...rest: unknown[]) => Promise<unknown>)
+        | undefined;
+      mockPage.evaluate.mockImplementation((script: unknown, ...rest: unknown[]) => {
+        const source = String(script);
+        if (source.includes("documentElement.scrollHeight") && !source.includes("documentWidth")) {
+          return Promise.resolve(3000);
+        }
+        if (source.includes("window.innerHeight") && !source.includes("documentWidth")) {
+          return Promise.resolve(1080);
+        }
+        return defaultImpl?.(script, ...rest) ?? Promise.resolve({});
+      });
+    });
+
+    it("スクロールが page.content() より前に行われる", async () => {
+      const result = await pageIngestAdapter.ingest({ url: "https://example.com" });
+      expect(result.success).toBe(true);
+      const scrolls = scrollCallOrders();
+      expect(scrolls.length).toBeGreaterThan(0);
+      const contentOrder = mockPage.content.mock.invocationCallOrder[0] ?? 0;
+      expect(Math.max(...scrolls)).toBeLessThan(contentOrder);
+    });
+
+    it("スクリーンショットを撮らない取り込みはスクロールしない（従来どおり）", async () => {
+      await pageIngestAdapter.ingest({ url: "https://example.com", skipScreenshot: true });
+      expect(scrollCallOrders()).toHaveLength(0);
+    });
+
+    it("fullPage: false のときはスクロールしない（従来どおり）", async () => {
+      await pageIngestAdapter.ingest({ url: "https://example.com", fullPage: false });
+      expect(scrollCallOrders()).toHaveLength(0);
     });
   });
 });

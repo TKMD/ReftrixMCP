@@ -33,7 +33,8 @@
  * Temp filename prefix: the `.tmp.` separator appended to the storage path
  * (`cache.json`) before `${pid}.${ts}`.
  *
- * NOTE: 実 temp ファイル名は `cache.json.tmp.<pid>.<ts>` の形をとる。
+ * NOTE: 実 temp ファイル名は `cache.json.tmp.<pid>.<ts>.<seq>` の形をとる
+ *       (以前は `cache.json.tmp.<pid>.<ts>`、どちらも下の regex に一致する)。
  *       `CACHE_TEMP_PREFIX` は basename の先頭一致判定に用いる。
  */
 export const CACHE_TEMP_PREFIX = "cache.json.tmp." as const;

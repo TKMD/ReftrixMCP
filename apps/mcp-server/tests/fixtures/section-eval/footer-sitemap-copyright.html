@@ -1,0 +1,107 @@
+<!doctype html>
+<!-- 合成 fixture: `<footer>` は利用規約などの 1 行だけを包み、その直上のサイトマップ（リンクの一覧）と
+     直後の著作権の行は `<footer>` の外にある。3 つを合わせて 1 つの footer にする（ADR-0056
+     Amendment 11）。直上の問い合わせの帯（リンク 1 つ）は footer に入れない。
+     footer のラベルは 3 つの要素にまたがるので、同じ `data-eval-group` で 1 つのラベルにまとめる。
+     Synthetic fixture: `<footer>` wraps only a terms row; the sitemap (a list of links) directly
+     above it and the copyright row right after it sit outside `<footer>`. The three make one
+     footer (ADR-0056 Amendment 11); the contact band above them (one link) stays out of it.
+     The footer label spans three elements, merged into one label by a shared `data-eval-group`. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Footer with sitemap and copyright outside it</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 100px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        box-sizing: border-box;
+      }
+      .kv {
+        height: 700px;
+        padding: 200px 40px 0;
+        box-sizing: border-box;
+        background: #352;
+        color: #fff;
+      }
+      .features {
+        height: 800px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .contact {
+        height: 300px;
+        padding: 60px 40px;
+        box-sizing: border-box;
+        background: #eee;
+      }
+      .sitemap {
+        height: 520px;
+        padding: 40px;
+        box-sizing: border-box;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 8px 24px;
+        background: #222;
+      }
+      .sitemap a {
+        color: #ccc;
+      }
+      footer {
+        height: 120px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ccc;
+      }
+      .copyright {
+        height: 50px;
+        padding: 12px 40px;
+        box-sizing: border-box;
+        background: #111;
+        color: #999;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a><a href="/products">Products</a><a href="/stores">Stores</a
+      ><a href="/support">Support</a>
+    </header>
+    <section class="kv" data-eval-label="hero">
+      <h1>Gear for every season</h1>
+      <p>Tents, cookware and apparel made to last.</p>
+    </section>
+    <section class="features" data-eval-label="feature">
+      <h2>Features</h2>
+      <p>Lifetime repairs, recycled materials and a store near you.</p>
+    </section>
+    <div class="contact" data-eval-label="contact">
+      <h2>Contact us</h2>
+      <p>Questions about an order? <a href="/contact">Send us a message</a>.</p>
+    </div>
+    <div class="sitemap" data-eval-label="footer" data-eval-group="footer">
+      <a href="/s/1">Tents</a><a href="/s/2">Tarps</a><a href="/s/3">Sleeping bags</a
+      ><a href="/s/4">Mats</a><a href="/s/5">Chairs</a><a href="/s/6">Tables</a
+      ><a href="/s/7">Stoves</a><a href="/s/8">Cookware</a><a href="/s/9">Cups</a
+      ><a href="/s/10">Lanterns</a><a href="/s/11">Jackets</a><a href="/s/12">Pants</a
+      ><a href="/s/13">Shirts</a><a href="/s/14">Hats</a><a href="/s/15">Bags</a
+      ><a href="/s/16">Stores</a><a href="/s/17">Events</a><a href="/s/18">Repairs</a
+      ><a href="/s/19">Rentals</a><a href="/s/20">Gift cards</a><a href="/s/21">Company</a
+      ><a href="/s/22">Careers</a><a href="/s/23">Press</a><a href="/s/24">Investors</a>
+    </div>
+    <footer data-eval-label="footer" data-eval-group="footer">
+      <a href="/terms">Terms</a> <a href="/privacy">Privacy</a> <a href="/cookies">Cookies</a>
+    </footer>
+    <div class="copyright" data-eval-label="footer" data-eval-group="footer">
+      <small>&copy; 2026 Example Outdoor Inc. All rights reserved.</small>
+    </div>
+  </body>
+</html>

@@ -32,6 +32,8 @@ import {
   motionCategorySchema,
 } from "../../src/tools/motion/shared.schemas";
 
+import { walkTsFiles } from "./support/zod-scan-common";
+
 const SRC_ROOT = path.resolve(__dirname, "../../src");
 
 /** The enum-keyed record sites, fixed. `key` is the property name that holds the record. */
@@ -45,16 +47,6 @@ const SITES = [
     keySchema: "cssFrameworkTypeSchema",
   },
 ] as const;
-
-function walkTs(dir: string, out: string[] = []): string[] {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      if (e.name !== "node_modules" && e.name !== "dist") walkTs(p, out);
-    } else if (p.endsWith(".ts")) out.push(p);
-  }
-  return out;
-}
 
 interface RecordCall {
   /** property that holds the record ("" when none) */
@@ -112,7 +104,7 @@ function isEnumKeyed(r: RecordCall): boolean {
 /** Every `z.record` call under src, as `file:property:keyText` with a multi-line flag. */
 function allRecordCalls(): Array<RecordCall & { file: string }> {
   const out: Array<RecordCall & { file: string }> = [];
-  for (const f of walkTs(SRC_ROOT)) {
+  for (const f of walkTsFiles(SRC_ROOT)) {
     for (const r of scanRecordCalls(f, fs.readFileSync(f, "utf8"))) {
       out.push({ ...r, file: path.relative(SRC_ROOT, f) });
     }

@@ -22,8 +22,8 @@
 # scripts/ci/fixtures/npm-403-republish.txt) holds both strings too. A fixture may only be
 # taken from a source that writes nothing (npm CLI / registry source text, with URL and
 # retrieval date in its header). No such fixture ships, so the classifier is disabled and
-# every publish failure exits 2. A classified package gets deadline =
-# classification time + NPM_PROPAGATION_MAX_SECONDS.
+# every publish failure exits 2. A classified package keeps the
+# deadline the caller passed (default: now + NPM_PROPAGATION_MAX_SECONDS); it is never reset.
 #
 # Exit: 0 visible | 1 deadline reached | 2 bad input, missing tool, deadline ceiling, or a
 # publish failure that is not a classified republish.
@@ -83,7 +83,8 @@ if [ -n "$STDERR_FILE" ]; then
       exit 2
     fi
     CLASSIFIED_AT=$(now)
-    DEADLINE=$((CLASSIFIED_AT + NPM_PROPAGATION_MAX_SECONDS))
+    # the caller's deadline (its publish time + 1800 s) stays: a republish was visible before
+    # this run, so a second 1800 s window would only double a Tier gate (RS1BII-L08)
     echo "[wait] $PKG@$VERSION: 403 classified as republish at=$CLASSIFIED_AT deadline=$DEADLINE"
   else
     echo "::error::$PKG@$VERSION: publish failed and it is not a republish (unclassified 403 or other refusal)" >&2

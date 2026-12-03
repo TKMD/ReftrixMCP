@@ -249,14 +249,44 @@ export class BboxResolutionPipeline {
     const maxIterations = this.config.preEmptiveScrollMaxIterations;
     await page.evaluate(async (iterations: number) => {
       for (let i = 0; i < iterations; i++) {
-        const before = window.scrollY;
-        const step = Math.max(1, Math.floor(window.innerHeight * 0.8));
+        // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+        // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+        const [, before, , vh] = [
+          window.scrollX,
+          window.scrollY,
+          window.innerWidth,
+          window.innerHeight,
+        ].map((v, i) => {
+          const se = document.scrollingElement;
+          if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+          if (typeof v === "number") return v;
+          const root = document.documentElement;
+          return (
+            Number([root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]) || 0
+          );
+        }) as [number, number, number, number];
+        const step = Math.max(1, Math.floor(vh * 0.8));
         window.scrollTo(0, before + step);
         // rAF wait — let IntersectionObservers fire
         await new Promise<void>((resolve) =>
           requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
         );
-        const after = window.scrollY;
+        // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+        // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+        const [, after] = [
+          window.scrollX,
+          window.scrollY,
+          window.innerWidth,
+          window.innerHeight,
+        ].map((v, i) => {
+          const se = document.scrollingElement;
+          if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+          if (typeof v === "number") return v;
+          const root = document.documentElement;
+          return (
+            Number([root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]) || 0
+          );
+        }) as [number, number, number, number];
         if (after === before) break; // hit page bottom
       }
       window.scrollTo(0, 0);

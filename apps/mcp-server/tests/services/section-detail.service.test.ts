@@ -6,7 +6,7 @@
  *
  * Covers `getSectionDetail` (its tests moved here from the internal API test suite,
  * which was removed together with the internal read HTTP API),
- * `getSectionParts` (per-part redaction, query shape, hasCrop), the empty-input
+ * `getSectionParts` (per-part redaction, query shape, no crop field), the empty-input
  * short-circuit of `getHighPiiSectionIds`, and the read-only source pin for the module.
  * Prisma is mocked (no real DB); the real-DB leg lives in
  * `tests/integration/section-detail-high-pii.integration.test.ts`.
@@ -129,13 +129,12 @@ describe("getSectionParts — section-scoped parts (section.inspect, per-part re
     );
   });
 
-  it("derives hasCrop from crop_storage_path presence only (raw path never exposed)", async () => {
-    mockedPartFindMany.mockResolvedValue([
-      { ...partRow("c", "none"), embedding: { cropStoragePath: "/x/y.png" } },
-    ]);
+  it("neither selects the embedding relation nor returns a crop field (the crop path columns were dropped)", async () => {
+    mockedPartFindMany.mockResolvedValue([partRow("c", "none")]);
     const [p] = await getSectionParts(SECTION_A, 50);
-    expect(p.hasCrop).toBe(true);
-    expect(JSON.stringify(p)).not.toContain("/x/y.png");
+    const arg = mockedPartFindMany.mock.calls[0]![0] as { select: Record<string, unknown> };
+    expect(arg.select).not.toHaveProperty("embedding");
+    expect(p).not.toHaveProperty("hasCrop");
   });
 });
 

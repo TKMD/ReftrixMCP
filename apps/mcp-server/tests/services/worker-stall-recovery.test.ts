@@ -352,10 +352,10 @@ describe("Worker Stall Recovery", () => {
         category: "processing_interrupted",
         action: "moved_to_failed",
       });
-      expect(moveToFailed).toHaveBeenCalledWith(
-        "job-mid-process",
-        expect.stringContaining("progress: 45%")
-      );
+      expect(moveToFailed).toHaveBeenCalledWith("job-mid-process", {
+        code: "WORKER_RESTART_DURING_PROCESSING",
+        progress: 45,
+      });
     });
 
     it("orphaned never_started ジョブを failed に遷移する", async () => {
@@ -574,6 +574,7 @@ describe("Worker Stall Recovery", () => {
                 moveToFailed,
                 moveToCompleted,
                 getState: vi.fn().mockResolvedValue(job.state),
+                isLocked: vi.fn().mockResolvedValue(false),
               }
             : null
         ),
@@ -641,7 +642,8 @@ describe("Worker Stall Recovery", () => {
       const resolvedJob = await accessor.getJob("job-mid");
       expect(resolvedJob?.moveToFailed).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: expect.stringContaining("worker_restart_during_processing"),
+          name: "JobFailureError",
+          failure: { code: "WORKER_RESTART_DURING_PROCESSING", progress: expect.any(Number) },
         }),
         "0",
         false
@@ -674,6 +676,21 @@ describe("Worker Stall Recovery", () => {
       expect(result.category).toBeNull();
     });
 
+    it("getState が unknown のジョブ（消えた）は not_found を返す", async () => {
+      const accessor = createMockAccessor({
+        id: "job-gone",
+        progress: 30,
+        processedOn: Date.now() - 3_600_000,
+        state: "unknown",
+        data: { webPageId: "wp-gone", url: "https://gone.example.com" },
+      });
+
+      const result = await handleStalledJob("job-gone", accessor);
+
+      expect(result.success).toBe(true);
+      expect(result.action).toBe("not_found");
+    });
+
     it("既にcompleted状態のジョブはスキップする", async () => {
       const accessor = createMockAccessor({
         id: "job-done",
@@ -704,20 +721,110 @@ describe("Worker Stall Recovery", () => {
       expect(result.action).toBe("skipped");
     });
 
-    it("waiting状態のstalled job（retry後）はfailedに遷移する", async () => {
-      const accessor = createMockAccessor({
-        id: "job-waiting",
-        progress: 30,
+    // BullMQ の moveToFinished は active リストに無いジョブに -3 (JobNotInState) を返す。
+    // 下の accessor はその挙動を再現し、active 以外で move を呼ぶと reject する。
+    // BullMQ's moveToFinished returns -3 (JobNotInState) for a job outside the active
+    // list; this accessor reproduces that and rejects a move on any non-active job.
+    function createBullmqFaithfulAccessor(job: {
+      id: string;
+      progress: number;
+      processedOn: number | undefined;
+      state: string;
+      /** ロックキーがあるか / whether the lock key exists */
+      locked?: boolean;
+    }): {
+      accessor: StalledJobAccessor;
+      moveToFailed: ReturnType<typeof vi.fn>;
+      moveToCompleted: ReturnType<typeof vi.fn>;
+    } {
+      const rejectUnlessActive = async (): Promise<void> => {
+        if (job.state !== "active") {
+          throw new Error(`Job ${job.id} is not in the active state. moveToFinished (-3)`);
+        }
+      };
+      const moveToFailed = vi.fn(rejectUnlessActive);
+      const moveToCompleted = vi.fn(rejectUnlessActive);
+      const accessor: StalledJobAccessor = {
+        getJob: vi.fn().mockResolvedValue({
+          id: job.id,
+          progress: job.progress,
+          processedOn: job.processedOn,
+          data: { webPageId: `wp-${job.id}`, url: `https://${job.id}.example.com` },
+          moveToFailed,
+          moveToCompleted,
+          getState: vi.fn().mockResolvedValue(job.state),
+          isLocked: vi.fn().mockResolvedValue(job.locked ?? false),
+        }),
+      };
+      return { accessor, moveToFailed, moveToCompleted };
+    }
+
+    it.each(["waiting", "prioritized", "delayed", "waiting-children"])(
+      "%s 状態の stalled job は BullMQ の stall retry に任せ、move を呼ばない (L-4)",
+      async (state) => {
+        const { accessor, moveToFailed, moveToCompleted } = createBullmqFaithfulAccessor({
+          id: `job-${state}`,
+          progress: 30,
+          processedOn: Date.now() - 3_600_000,
+          state,
+        });
+
+        const result = await handleStalledJob(`job-${state}`, accessor);
+
+        expect(result.success).toBe(true);
+        expect(result.action).toBe("left_for_retry");
+        expect(moveToFailed).not.toHaveBeenCalled();
+        expect(moveToCompleted).not.toHaveBeenCalled();
+      }
+    );
+
+    it("waiting 状態で progress >= 90% の stalled job も moveToCompleted を呼ばない (L-4)", async () => {
+      const { accessor, moveToCompleted } = createBullmqFaithfulAccessor({
+        id: "job-waiting-saved",
+        progress: 95,
         processedOn: Date.now() - 3_600_000,
         state: "waiting",
-        data: { webPageId: "wp-waiting", url: "https://waiting.example.com" },
       });
 
-      const result = await handleStalledJob("job-waiting", accessor);
+      const result = await handleStalledJob("job-waiting-saved", accessor);
+
+      expect(result.success).toBe(true);
+      expect(result.action).toBe("left_for_retry");
+      expect(moveToCompleted).not.toHaveBeenCalled();
+    });
+
+    it("ロックキーがある active job は processedOn が古くても動かさない (L-4 / TDA L-1)", async () => {
+      // processedOn is old but a worker keeps refreshing the lock: it is live.
+      const { accessor, moveToFailed, moveToCompleted } = createBullmqFaithfulAccessor({
+        id: "job-refetched",
+        progress: 30,
+        processedOn: Date.now() - 3_600_000,
+        state: "active",
+        locked: true,
+      });
+
+      const result = await handleStalledJob("job-refetched", accessor);
+
+      expect(result.success).toBe(true);
+      expect(result.action).toBe("skipped");
+      expect(moveToFailed).not.toHaveBeenCalled();
+      expect(moveToCompleted).not.toHaveBeenCalled();
+    });
+
+    it("ロックキーの無い active job は processedOn が新しくても failed に遷移する", async () => {
+      const { accessor, moveToFailed } = createBullmqFaithfulAccessor({
+        id: "job-expired",
+        progress: 30,
+        processedOn: Date.now() - 60_000,
+        state: "active",
+        locked: false,
+      });
+
+      const result = await handleStalledJob("job-expired", accessor);
 
       expect(result.success).toBe(true);
       expect(result.action).toBe("moved_to_failed");
-      expect(result.category).toBe("processing_interrupted");
+      expect(moveToFailed).toHaveBeenCalledTimes(1);
     });
 
     it("moveToCompleted がエラーの場合はsuccess=falseを返す", async () => {
@@ -731,6 +838,7 @@ describe("Worker Stall Recovery", () => {
           moveToFailed: vi.fn().mockResolvedValue(undefined),
           moveToCompleted,
           getState: vi.fn().mockResolvedValue("active"),
+          isLocked: vi.fn().mockResolvedValue(false),
         }),
       };
 

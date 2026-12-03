@@ -15,12 +15,19 @@
  * @module queues/page-analyze-queue
  */
 
+import { countWaitingJobs, toPublishedJobState } from "./queue-job-state";
 import { Queue, QueueEvents, type ConnectionOptions } from "bullmq";
 import { v5 as uuidv5 } from "uuid";
 import { getRedisConfig, type RedisConfig } from "../config/redis";
+import type { ScrollVisionStoppedEarly } from "../services/vision/scroll-vision.analyzer";
+import type { LiveMotionSummary } from "../services/motion/live-motion-capture";
+import type { LiveMotionFrameDiff } from "../services/motion/live-motion-frame-diff";
+import type { LiveMotionGpuObservation } from "../services/motion/live-motion-gpu-probe";
+import type { WEBGL_VISIT_SKIP_REASONS } from "../services/motion/live-motion-handoff";
 import { getAuditLogService } from "../services/audit-log.service";
 import { logger } from "../utils/logger";
-import { sanitizeAnalysisErrorForClient, sanitizeErrorMessage } from "../utils/sanitize-error";
+import { sanitizeErrorMessage, clientFailureFromReason } from "../utils/sanitize-error";
+import type { JobFailureCode } from "../utils/job-failure";
 import { truncateId } from "../utils/truncate-id";
 import { normalizeUrlForValidation } from "../utils/url-validator";
 import { enqueueWithCollisionGuard, type EnqueueResult } from "./enqueue-with-collision-guard";
@@ -286,12 +293,15 @@ export interface EmbeddingBackfillPendingSkipRecovery {
   enqueuedCategories: string[];
   /**
    * この recovery 試行後の retry count（CAS guard で increment 済み）。
-   * `SKIP_RECOVERY_RETRY_CAP`（5）を超えた場合 backfillStatus=failed に遷移し、
-   * `backfillPending` は返されない。
+   * retry 回数は解析 1 回あたりの予算で、新しい解析は開始時に 0 に戻すので、worker の
+   * skip recovery では通常 1 になる。`SKIP_RECOVERY_RETRY_CAP`（5）の上限は再投入を
+   * 繰り返す reconciliation cron が見て、達したページを `failed` にする（ADR-0008 §8）。
    *
-   * Retry count after this recovery attempt (incremented by the CAS guard).
-   * Once it exceeds `SKIP_RECOVERY_RETRY_CAP` (5), backfillStatus → failed and
-   * no `backfillPending` is surfaced.
+   * Retry count after this recovery attempt (incremented by the CAS guard). The
+   * count is a per-analysis budget reset when an analysis starts, so the worker's
+   * skip recovery normally reports 1. The `SKIP_RECOVERY_RETRY_CAP` (5) cap is
+   * enforced by the reconciliation cron that repeats re-enqueues, which moves a
+   * page at the cap to `failed` (ADR-0008 §8).
    */
   retryCount: number;
   /**
@@ -324,11 +334,42 @@ export interface PageAnalyzeJobResult {
       scrollVisionAnalyzed?: boolean;
       /** Number of scroll-triggered animations detected */
       scrollTriggeredAnimations?: number;
+      /**
+       * スクロール Vision が連続タイムアウトで残りのキャプチャを打ち切ったときだけ設定される。
+       * Set only when scroll vision skipped its remaining captures after consecutive timeouts.
+       */
+      scrollVisionStoppedEarly?: ScrollVisionStoppedEarly;
     };
     motion?: {
       patternsDetected: number;
       jsAnimationsDetected: number;
       webglAnimationsDetected?: number | undefined;
+      /**
+       * Phase 0 で実ブラウザから集めた動きの要約（ADR-0057）。集められなかったときは無い。
+       * Summary of live motion collected in Phase 0 (ADR-0057); absent when not collected.
+       */
+      live?: LiveMotionSummary | undefined;
+      /**
+       * Phase 0 で時間をおいて撮った画面の差分（ADR-0057 Amendment 3）。撮れなかったときは無い。
+       * 「変化なし」は「動きが無い」ではない。
+       * Timed frame-diff from Phase 0 (ADR-0057 Amendment 3); absent when not captured. "No change"
+       * does not mean "no motion".
+       */
+      frameDiff?: LiveMotionFrameDiff | undefined;
+      /**
+       * GPU mode（opt-in）で、専用の GPU ブラウザから観測した WebGL（ADR-0057 Amendment 3）。無効のとき、
+       * 観測の対象でないとき、失敗したときは無い。
+       * WebGL observed in the dedicated GPU browser by the opt-in GPU mode (ADR-0057 Amendment 3);
+       * absent when off, not applicable or failed.
+       */
+      liveGpu?: LiveMotionGpuObservation | undefined;
+      /**
+       * WebGL 検出用の専用ブラウザでのアクセスを省いたときの理由（ADR-0057 Amendment 1）。省かなかった
+       * ときは無い。「省いた」と「アクセスして 0 件」を区別する。
+       * Why the dedicated WebGL-animation browser visit was skipped (ADR-0057 Amendment 1); absent when
+       * it happened. Tells "skipped" from "visited and found nothing".
+       */
+      webglVisitSkipped?: { reason: (typeof WEBGL_VISIT_SKIP_REASONS)[number] } | undefined;
     };
     quality?: {
       overallScore: number;
@@ -429,8 +470,10 @@ export interface PageAnalyzeJobStatus {
   currentPhase?: AnalysisPhase;
   /** Result (if completed) */
   result?: PageAnalyzeJobResult;
-  /** Error (if failed) */
+  /** Client-safe error text (if failed), looked up from `errorCode` (ADR-0060) */
   error?: string;
+  /** Typed failure code (if failed) / 型付きの失敗 code */
+  errorCode?: JobFailureCode;
   /** Timestamps */
   timestamps: {
     created?: number;
@@ -642,7 +685,7 @@ export async function getJobStatus(
   // Build result object, only including defined optional properties
   const status: PageAnalyzeJobStatus = {
     jobId: job.id || jobId,
-    state: state as PageAnalyzeJobStatus["state"],
+    state: toPublishedJobState(state),
     progress,
     timestamps,
   };
@@ -661,15 +704,14 @@ export async function getJobStatus(
     status.result = job.returnvalue;
   }
   if (state === "failed" && job.failedReason) {
-    // Plan v3 Track T4 SEC L-03 / CO-T4-02: sanitise BullMQ failedReason to
-    // client-safe `analysis_pipeline_interrupted` for T4 reasons; pass-through
-    // for non-T4 reasons. Defense-in-depth at queue boundary (in addition to
-    // page.getJobStatus tool boundary). CWE-209 information exposure.
-    // Plan v3 T4 SEC L-03: BullMQ `failedReason` 生暴露を queue 境界で sanitise。
-    // T4 reason は client-safe literal に 1:1 mapping。非 T4 は pass-through。
-    const sanitised = sanitizeAnalysisErrorForClient(job.failedReason);
-    if (sanitised !== null) {
-      status.error = sanitised;
+    // ADR-0060 (CWE-209): BullMQ `failedReason` is decoded once into a typed code and the client text is
+    // looked up from the code (a non-wire string, such as a T4 reason or a pre-ADR-0060 text, is INTERNAL_ERROR; raw worker errors never pass).
+    // The tool boundary passes `errorCode` through.
+    // ADR-0060: failedReason を 1 回 decode して型付き code にし、client 文言は code から引く。
+    const failure = clientFailureFromReason(job.failedReason);
+    if (failure !== null) {
+      status.error = failure.text;
+      status.errorCode = failure.code;
     }
   }
 
@@ -708,7 +750,7 @@ export async function checkQueueHealth(
 }> {
   try {
     const [waiting, active, completed, failed, delayed] = await Promise.all([
-      queue.getWaitingCount(),
+      countWaitingJobs(queue),
       queue.getActiveCount(),
       queue.getCompletedCount(),
       queue.getFailedCount(),

@@ -22,6 +22,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // =============================================================================
 // 型定義（テスト用）
@@ -130,9 +131,8 @@ describe("MoodAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // Mock fetch to return valid Ollama response
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "professional",
             secondaryMood: "minimal",
@@ -140,8 +140,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["clean typography", "neutral colors"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -155,9 +155,8 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "professional",
             secondaryMood: "elegant",
@@ -165,8 +164,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["refined design"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -181,17 +180,16 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "modern",
             confidence: 0.78,
             indicators: ["contemporary style"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -204,17 +202,16 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "playful",
             confidence: 0.82,
             indicators: ["bright colors", "fun typography", "dynamic layout"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -227,9 +224,8 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "elegant",
             secondaryMood: "luxurious",
@@ -237,8 +233,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["sophisticated palette", "refined typography"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -258,9 +254,8 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
 
       // 低信頼度レスポンスをモック
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "playful",
             secondaryMood: "creative",
@@ -268,8 +263,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["test"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
       const result = await analyzer.analyze(screenshot);
@@ -281,9 +276,8 @@ describe("MoodAnalyzer", () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "professional",
             secondaryMood: "minimal",
@@ -291,8 +285,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["clean typography", "neutral colors"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
       const result = await analyzer.analyze(screenshot);
@@ -382,12 +376,11 @@ describe("MoodAnalyzer", () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: "not a valid json object",
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
       const result = await analyzer.analyze(screenshot);
@@ -407,9 +400,8 @@ describe("MoodAnalyzer", () => {
       const screenshot = createTestBase64Image();
 
       // 最初の呼び出しのみモック（キャッシュにより2回目は呼ばれない）
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "minimal",
             secondaryMood: "calm",
@@ -417,8 +409,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["whitespace", "simple typography"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       await analyzer.analyze(screenshot);
       await analyzer.analyze(screenshot);
@@ -438,9 +430,8 @@ describe("MoodAnalyzer", () => {
           new Promise((resolve) =>
             setTimeout(
               () =>
-                resolve({
-                  ok: true,
-                  json: async () => ({
+                resolve(
+                  ollamaGenerateResponse({
                     response: JSON.stringify({
                       primaryMood: "bold",
                       secondaryMood: "energetic",
@@ -448,8 +439,8 @@ describe("MoodAnalyzer", () => {
                       indicators: ["strong colors"],
                       colorContextUsed: false,
                     }),
-                  }),
-                }),
+                  })
+                ),
               100
             )
           )
@@ -473,28 +464,26 @@ describe("MoodAnalyzer", () => {
       const screenshot2 = createTestBase64Image(2000);
 
       // 2回分のモックを設定（異なるスクリーンショットは別々のキャッシュキー）
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "elegant",
             confidence: 0.9,
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        })
+      );
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "elegant",
             confidence: 0.9,
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       await analyzer.analyze(screenshot1);
       await analyzer.analyze(screenshot2);
@@ -524,17 +513,16 @@ describe("MoodAnalyzer", () => {
       const analyzer = new MoodAnalyzer();
       const loggerSpy = vi.spyOn(logger, "info");
       const screenshot = createTestBase64Image();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "professional",
             confidence: 0.8,
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       await analyzer.analyze(screenshot);
 
@@ -547,9 +535,8 @@ describe("MoodAnalyzer", () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
       const maliciousResponse = '"; DROP TABLE sections; --';
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: maliciousResponse,
             secondaryMood: "creative",
@@ -557,8 +544,8 @@ describe("MoodAnalyzer", () => {
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
       const result = await analyzer.analyze(screenshot);
@@ -569,17 +556,16 @@ describe("MoodAnalyzer", () => {
     it("should reject XSS in indicators", async () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "professional",
             confidence: 0.8,
             indicators: ['<script>alert("xss")</script>'],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const screenshot = createTestBase64Image();
       const result = await analyzer.analyze(screenshot);
@@ -607,9 +593,8 @@ describe("MoodAnalyzer", () => {
         contentDensity: 0.4,
       };
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "elegant",
             secondaryMood: "luxurious",
@@ -617,8 +602,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["dark theme", "low density"],
             colorContextUsed: true,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyzeWithContext(screenshot, colorContext);
 
@@ -629,17 +614,16 @@ describe("MoodAnalyzer", () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "minimal",
             confidence: 0.75,
             indicators: [],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result = await analyzer.analyze(screenshot);
 
@@ -670,17 +654,16 @@ describe("MoodAnalyzer", () => {
         .map((_, i) => createTestBase64Image(1000 + i * 100));
       // Mock fetch for multiple concurrent calls
       mockFetch.mockImplementation(() =>
-        Promise.resolve({
-          ok: true,
-          json: async () => ({
+        Promise.resolve(
+          ollamaGenerateResponse({
             response: JSON.stringify({
               primaryMood: "professional",
               confidence: 0.8,
               indicators: [],
               colorContextUsed: false,
             }),
-          }),
-        })
+          })
+        )
       );
 
       const results = await Promise.all(screenshots.map((s) => analyzer.analyze(s)));
@@ -694,9 +677,8 @@ describe("MoodAnalyzer", () => {
       const { MoodAnalyzer } = await import("@/services/vision/mood.analyzer");
       const analyzer = new MoodAnalyzer();
       const screenshot = createTestBase64Image();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: JSON.stringify({
             primaryMood: "bold",
             secondaryMood: "energetic",
@@ -704,8 +686,8 @@ describe("MoodAnalyzer", () => {
             indicators: ["vibrant colors"],
             colorContextUsed: false,
           }),
-        }),
-      });
+        })
+      );
 
       const result1 = await analyzer.analyze(screenshot);
       const result2 = await analyzer.analyze(screenshot);
@@ -725,9 +707,8 @@ describe("MoodAnalyzer Integration", () => {
     const analyzer = new MoodAnalyzer();
     const screenshot = createTestBase64Image();
 
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    mockFetch.mockResolvedValueOnce(
+      ollamaGenerateResponse({
         response: JSON.stringify({
           primaryMood: "professional",
           secondaryMood: "elegant",
@@ -735,8 +716,8 @@ describe("MoodAnalyzer Integration", () => {
           indicators: ["clean layout", "subtle colors", "professional typography"],
           colorContextUsed: false,
         }),
-      }),
-    });
+      })
+    );
 
     const result1 = await analyzer.analyze(screenshot);
 

@@ -17,6 +17,7 @@
  * @module services/page/video-recorder.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Browser, Page, BrowserContext } from "playwright";
 import * as fs from "node:fs";
@@ -174,12 +175,7 @@ export class VideoRecorderService {
       }
       this.browser = await launchChromium({
         headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-        ],
+        args: ["--disable-dev-shm-usage", "--disable-gpu"],
       });
     }
     return this.browser;
@@ -263,7 +259,7 @@ export class VideoRecorderService {
       this.tempDirs.push(tempDir);
 
       // 録画設定付きでコンテキストを作成
-      context = await browser.newContext({
+      context = await newLeasedContext(browser, {
         viewport: opts.viewport ?? null,
         recordVideo: {
           dir: tempDir,

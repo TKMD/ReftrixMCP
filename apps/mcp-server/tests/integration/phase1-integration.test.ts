@@ -5,11 +5,11 @@
  * Phase 1 統合テスト
  *
  * Phase 1で実装された2つのモック置換機能の統合テスト:
- * 1. MOCK-001: PlaywrightCrawlerService - Webクローリングサービス
+ * 1. page.analyze のエラー変換（サービスは mock）/ page.analyze error mapping (mocked service)
  * 2. MOCK-007-OSS: LocalStorageProvider - ローカルストレージプロバイダー
  *
  * テスト対象:
- * - PlaywrightCrawler → page.analyze 統合
+ * - page.analyze のエラー変換 / page.analyze error mapping
  * - LocalStorageProvider の基本フロー
  * - モジュール間連携と整合性
  *
@@ -24,8 +24,8 @@ import * as os from "os";
 // =============================================================================
 // v0.5.1 F4 (ADR-0020 Decision 4): LocalStorageProvider mock 化
 // =============================================================================
-// Phase 1 integration test の test 意図は **Phase 1 logic** (PlaywrightCrawler →
-// page.analyze の orchestration) の検証であり、storage backend の actual I/O
+// Phase 1 integration test の test 意図は **Phase 1 logic** (page.analyze の
+// orchestration) の検証であり、storage backend の actual I/O
 // latency に依存する assertion は本来の test 責務外。
 //
 // ADR-0020 Decision 4 に従い、`LocalStorageProvider` を `vi.mock` で in-memory
@@ -165,17 +165,6 @@ vi.mock("../../src/services/storage/local-storage.provider", async () => {
   };
 });
 
-// PlaywrightCrawlerService
-import {
-  PlaywrightCrawlerService,
-  crawlPage,
-  closeSharedService,
-  SSRFBlockedError,
-  InvalidProtocolError,
-  CrawlError,
-  type CrawlOptions,
-} from "../../src/services/page/playwright-crawler.service";
-
 // page.analyze ツール
 import {
   pageAnalyzeHandler,
@@ -245,11 +234,11 @@ const INVALID_PROTOCOL_URLS = [
 ];
 
 // =============================================================================
-// PlaywrightCrawlerService → page.analyze 統合テスト
+// page.analyze 統合テスト（サービスは mock）
 // =============================================================================
 
-describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", () => {
-  describe("page.analyze がPlaywrightCrawlerServiceを正しく呼び出すこと", () => {
+describe("Phase 1 統合テスト: page.analyze", () => {
+  describe("page.analyze がサービスを正しく呼び出すこと", () => {
     let mockFetchHtml: ReturnType<typeof vi.fn>;
     let mockAnalyzeLayout: ReturnType<typeof vi.fn>;
     let mockDetectMotion: ReturnType<typeof vi.fn>;
@@ -589,7 +578,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
       mockFetchHtml = vi.fn().mockImplementation(async (url: string) => {
         const urlObj = new URL(url);
         if (!["http:", "https:"].includes(urlObj.protocol)) {
-          throw new InvalidProtocolError(`Invalid protocol: ${urlObj.protocol}`);
+          throw new Error(`Invalid protocol: ${urlObj.protocol}`);
         }
         return { html: MOCK_HTML, title: "Test" };
       });
@@ -630,7 +619,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
       mockFetchHtml = vi
         .fn()
         .mockRejectedValue(
-          new CrawlError("Network error: unable to resolve DNS for nonexistent.example.com")
+          new Error("Network error: unable to resolve DNS for nonexistent.example.com")
         );
 
       setPageAnalyzeServiceFactory(() => ({
@@ -643,7 +632,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
       vi.restoreAllMocks();
     });
 
-    it("CrawlErrorがNETWORK_ERRORに変換されること", async () => {
+    it("取得エラーがNETWORK_ERRORに変換されること", async () => {
       // Arrange
       // v0.1.0: useVision=false で自動asyncモードを無効化
       const input = {
@@ -669,9 +658,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
 
     beforeEach(() => {
       // タイムアウトエラーをシミュレート
-      mockFetchHtml = vi
-        .fn()
-        .mockRejectedValue(new CrawlError("Timeout: page load exceeded 5000ms"));
+      mockFetchHtml = vi.fn().mockRejectedValue(new Error("Timeout: page load exceeded 5000ms"));
 
       setPageAnalyzeServiceFactory(() => ({
         fetchHtml: mockFetchHtml,
@@ -718,7 +705,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
       mockFetchHtml = vi
         .fn()
         .mockRejectedValue(
-          new CrawlError("Page not found: 404 error for https://example.com/not-found", 404)
+          new Error("Page not found: 404 error for https://example.com/not-found")
         );
       setPageAnalyzeServiceFactory(() => ({ fetchHtml: mockFetchHtml }));
 
@@ -744,7 +731,7 @@ describe("Phase 1 統合テスト: PlaywrightCrawlerService → page.analyze", (
       // Arrange
       mockFetchHtml = vi
         .fn()
-        .mockRejectedValue(new CrawlError("Server error: 500 for https://example.com", 500));
+        .mockRejectedValue(new Error("Server error: 500 for https://example.com"));
       setPageAnalyzeServiceFactory(() => ({ fetchHtml: mockFetchHtml }));
 
       // v0.1.0: useVision=false で自動asyncモードを無効化
@@ -1152,7 +1139,7 @@ describe("Phase 1 統合テスト: LocalStorageProvider", () => {
 // =============================================================================
 
 describe("Phase 1 統合テスト: モジュール間連携", () => {
-  describe("PlaywrightCrawlerService と LocalStorageProvider の連携", () => {
+  describe("page.analyze と LocalStorageProvider の連携", () => {
     let storageProvider: LocalStorageProvider;
     let testDir: string;
 

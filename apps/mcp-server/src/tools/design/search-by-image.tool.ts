@@ -19,13 +19,18 @@
  * @module tools/design/search-by-image.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { ROBOTS_TXT } from "@reftrixmcp/core";
 import { robotsTxtBlockMessage } from "../../utils/robots-blocked";
 import { z } from "zod";
 import sharp from "../../utils/sharp-safe";
 import {
   assertAllowedRaster,
+  IMAGE_BASE64_MAX_CHARS,
+  IMAGE_INPUT_MAX_BYTES,
+  normalizeScreenshotBase64,
   P1_RASTER_ALLOW,
+  readResponseBodyCapped,
   UNSUPPORTED_IMAGE_FORMAT_MESSAGE,
   UnsupportedImageFormatError,
 } from "../../utils/image-format-gate";
@@ -53,7 +58,6 @@ import { checkEgressHost, getEgressDispatcher } from "@reftrixmcp/core";
  *
  * Decoded-byte cap for base64 image input (10MB). Used only inside this file.
  */
-const MAX_BASE64_BYTES = 10 * 1024 * 1024;
 
 /** RRFのkパラメータ（既存設定と統一） */
 const RRF_K = 60;
@@ -80,6 +84,7 @@ export const designSearchByImageInputSchema = z.object({
   image: z
     .string()
     .min(1)
+    .max(IMAGE_BASE64_MAX_CHARS)
     .describe(
       "Base64エンコードされた画像データ（data:image/...;base64,... 形式も可）またはHTTPS画像URL"
     ),
@@ -219,21 +224,18 @@ function isImageUrl(image: string): boolean {
  */
 function decodeBase64Image(input: string): Buffer {
   // data URI形式の場合、base64部分のみ抽出
-  let base64Data = input;
-  if (input.startsWith("data:")) {
-    const commaIndex = input.indexOf(",");
-    if (commaIndex === -1) {
-      throw new Error("Invalid data URI format: missing comma separator");
-    }
-    base64Data = input.substring(commaIndex + 1);
+  // CO-R2-96: 接頭辞の除去は共通の normalizeScreenshotBase64 に統一（ラベル・大文字小文字を問わない）
+  const base64Data = normalizeScreenshotBase64(input);
+  if (base64Data === input && /^data:/i.test(input)) {
+    throw new Error("Invalid data URI format: expected base64 data URI");
   }
 
   const buffer = Buffer.from(base64Data, "base64");
 
   // サイズ検証
-  if (buffer.length > MAX_BASE64_BYTES) {
+  if (buffer.length > IMAGE_INPUT_MAX_BYTES) {
     throw new Error(
-      `Image size ${(buffer.length / 1024 / 1024).toFixed(1)}MB exceeds maximum ${MAX_BASE64_BYTES / 1024 / 1024}MB`
+      `Image size ${(buffer.length / 1024 / 1024).toFixed(1)}MB exceeds maximum ${IMAGE_INPUT_MAX_BYTES / 1024 / 1024}MB`
     );
   }
 
@@ -251,32 +253,26 @@ function decodeBase64Image(input: string): Buffer {
  * Performs a single-hop fetch with `redirect:"manual"` (no auto-follow). 3xx responses are
  * returned raw so the caller can re-validate the Location header (SEC-W3-H2 / CWE-918).
  */
-async function fetchImageHopManual(safeUrl: string): Promise<Response> {
+async function fetchImageHopManual(safeUrl: string, signal: AbortSignal): Promise<Response> {
   // 名前解決後の全アドレスが公開であること (公開名→内部 IP を拒否、INV-SEC-SSRF-EGRESS-GUARD-001)
   // Every resolved address must be public (refuses public names that resolve inside)
   const egress = await checkEgressHost(new URL(safeUrl).hostname);
   if (!egress.allowed) {
     throw new Error("SSRF blocked: the image host resolves to a non-public address");
   }
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
-  try {
-    return await fetch(safeUrl, {
-      // CWE-918: never auto-follow — a 302 to 169.254.169.254 would bypass the initial gate.
-      redirect: "manual",
-      // 接続時の名前解決も検査し、検査済みアドレスに固定する (rebinding 対策)
-      // Connection-time lookup is checked and pinned too (rebinding)
-      ...({ dispatcher: getEgressDispatcher() } as RequestInit),
-      signal: controller.signal,
-      headers: {
-        // ReftrixBot のトークンと識別 URL (INV-CRAWLER-UA-IDENTITY-001) / ReftrixBot token and info URL
-        "User-Agent": ROBOTS_TXT.USER_AGENT,
-        Accept: "image/*",
-      },
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return await fetch(safeUrl, {
+    // CWE-918: never auto-follow — a 302 to 169.254.169.254 would bypass the initial gate.
+    redirect: "manual",
+    // 接続時の名前解決も検査し、検査済みアドレスに固定する (rebinding 対策)
+    // Connection-time lookup is checked and pinned too (rebinding)
+    ...({ dispatcher: getEgressDispatcher() } as RequestInit),
+    signal,
+    headers: {
+      // ReftrixBot のトークンと識別 URL (INV-CRAWLER-UA-IDENTITY-001) / ReftrixBot token and info URL
+      "User-Agent": ROBOTS_TXT.USER_AGENT,
+      Accept: "image/*",
+    },
+  });
 }
 
 /**
@@ -311,7 +307,7 @@ function resolveRedirectTarget(response: Response, baseUrl: string): string {
  * 2xx 画像 response を検証して Buffer を返す（content-type image/* + size cap、CWE-770）。
  * Validates a 2xx image response and returns its Buffer (content-type + size cap).
  */
-async function readImageResponse(response: Response): Promise<Buffer> {
+async function readImageResponse(response: Response, signal: AbortSignal): Promise<Buffer> {
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
@@ -320,13 +316,14 @@ async function readImageResponse(response: Response): Promise<Buffer> {
     throw new Error(`Invalid content-type: ${contentType} (expected image/*)`);
   }
   const contentLength = response.headers.get("content-length");
-  if (contentLength && parseInt(contentLength, 10) > MAX_BASE64_BYTES) {
-    throw new Error(`Image size exceeds maximum ${MAX_BASE64_BYTES / 1024 / 1024}MB`);
+  if (contentLength && parseInt(contentLength, 10) > IMAGE_INPUT_MAX_BYTES) {
+    throw new Error(`Image size exceeds maximum ${IMAGE_INPUT_MAX_BYTES / 1024 / 1024}MB`);
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > MAX_BASE64_BYTES) {
+  // CO-R2-90 (1): content-length が無い・偽の応答でも、上限を超えた時点で読み取りを打ち切る
+  const buffer = await readResponseBodyCapped(response, IMAGE_INPUT_MAX_BYTES, signal);
+  if (buffer.length > IMAGE_INPUT_MAX_BYTES) {
     throw new Error(
-      `Image size ${(buffer.length / 1024 / 1024).toFixed(1)}MB exceeds maximum ${MAX_BASE64_BYTES / 1024 / 1024}MB`
+      `Image size ${(buffer.length / 1024 / 1024).toFixed(1)}MB exceeds maximum ${IMAGE_INPUT_MAX_BYTES / 1024 / 1024}MB`
     );
   }
   return buffer;
@@ -349,15 +346,32 @@ async function fetchImageFromUrl(url: string): Promise<Buffer> {
   if (!validation.valid) {
     throw new Error(`SSRF blocked: ${validation.error}`);
   }
-  let currentUrl = validation.normalizedUrl ?? url;
+  // タイムアウトは body を読み終えるまで有効（hop をまたいで 1 本）。遅い body での占有を防ぐ（CWE-400）
+  // One deadline across all hops that stays live until the body is fully read (slow-drip defence)
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
+  try {
+    return await fetchImageFollowingRedirects(validation.normalizedUrl ?? url, controller.signal);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
+/** redirect を 1 hop ずつ再検証しながら辿り、画像を読む / Follows redirects hop by hop, re-validating each */
+async function fetchImageFollowingRedirects(
+  startUrl: string,
+  signal: AbortSignal
+): Promise<Buffer> {
+  let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_IMAGE_REDIRECT_HOPS; hop++) {
-    const response = await fetchImageHopManual(currentUrl);
+    const response = await fetchImageHopManual(currentUrl, signal);
     // 3xx (with a Location header) = a redirect to re-validate; otherwise read as the image.
     const isRedirect = response.status >= 300 && response.status < 400;
     if (!isRedirect) {
-      return await readImageResponse(response);
+      return await readImageResponse(response, signal);
     }
+    // 3xx の body は読まずに捨てる / Discard a 3xx body unread
+    await response.body?.cancel().catch(() => undefined);
     currentUrl = resolveRedirectTarget(response, currentUrl);
   }
   throw new Error(`Too many redirects (>${MAX_IMAGE_REDIRECT_HOPS})`);
@@ -1000,7 +1014,9 @@ export const designSearchByImageToolDefinition = {
     "画像から視覚的に類似したデザインセクションを検索します。" +
     "Base64エンコード画像またはHTTPS画像URLを入力として受け付けます。" +
     "DINOv2 visual embeddingを使用したHNSW検索で類似デザインを発見します。" +
-    "オプションのテキストクエリを指定すると、RRF 3-source融合（text 40% + vision 30% + fulltext 30%）でハイブリッド検索を実行します。",
+    "オプションのテキストクエリを指定すると、RRF 3-source融合（text 40% + vision 30% + fulltext 30%）でハイブリッド検索を実行します。" +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Design Search by Image",
     readOnlyHint: true,
@@ -1012,6 +1028,8 @@ export const designSearchByImageToolDefinition = {
     properties: {
       image: {
         type: "string",
+        minLength: 1,
+        maxLength: IMAGE_BASE64_MAX_CHARS,
         description:
           "Base64エンコードされた画像データ（data:image/...;base64,... 形式も可）またはHTTPS画像URL。受理形式は PNG / JPEG / WebP（先頭バイトで判定）。それ以外は UNSUPPORTED_IMAGE_FORMAT で拒否",
       },

@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- 合成 fixture（否定例）: 自分の h2 の下に、h3 の項目が縦に並ぶ 1 つのセクション。最も高いレベルの見出しが 1 つだけなので、帯に分けず 1 つのセクションのままが正しい（tracked-issues §51 (c)）。
+     Synthetic fixture (negative case): one section with its own h2 above stacked h3 items. The highest heading level occurs once, so it must stay one section (tracked-issues §51 (c)). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Inner band h2 h3 list</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .list {
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .list .item {
+        height: 360px;
+        margin-top: 80px;
+        box-sizing: border-box;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Inner band h2 h3 list hero</h1></section>
+    <section class="list" data-eval-label="feature">
+      <h2>Our services</h2>
+      <div class="item">
+        <h3>Analytics</h3>
+        <p>What analytics does for the team, in two lines of plain copy.</p>
+      </div>
+      <div class="item">
+        <h3>Automation</h3>
+        <p>What automation does for the team, in two lines of plain copy.</p>
+      </div>
+      <div class="item">
+        <h3>Integrations</h3>
+        <p>What integrations does for the team, in two lines of plain copy.</p>
+      </div>
+      <div class="item">
+        <h3>Security</h3>
+        <p>What security does for the team, in two lines of plain copy.</p>
+      </div>
+    </section>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

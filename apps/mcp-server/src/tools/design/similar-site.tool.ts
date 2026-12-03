@@ -21,6 +21,7 @@
  * @module tools/design/similar-site.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { z } from "zod";
 import { logger } from "../../utils/logger";
 import { sanitizeErrorMessage } from "../../utils/sanitize-error";
@@ -206,7 +207,9 @@ export const designSimilarSiteToolDefinition = {
     "RRF 3-source fusion（text 40% + vision 30% + fulltext 30%）で総合スコアを算出。" +
     " / Searches for similar website designs in DB given a URL. " +
     "Generates page-level representative vectors via mean pooling of section embeddings " +
-    "(DINOv2 vision + e5-base text) and finds similar sites using pgvector HNSW search.",
+    "(DINOv2 vision + e5-base text) and finds similar sites using pgvector HNSW search." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Similar Site Search",
     readOnlyHint: true,

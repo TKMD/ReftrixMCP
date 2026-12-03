@@ -633,6 +633,9 @@ describe("SectionScreenshotFallbackService", () => {
       expect(result.results).toHaveLength(0);
       expect(result.capturedCount).toBe(0);
       expect(result.skippedCount).toBe(0);
+      // 一時的な失敗: navigated / httpStatus は立たない（呼び出し側は印を書かない）
+      expect(result.navigated).toBeUndefined();
+      expect(result.httpStatus).toBeUndefined();
       // logger.warn がGraceful Degradationメッセージで呼ばれること
       expect(logger.warn).toHaveBeenCalledWith(
         expect.stringContaining("failed (non-fatal)"),
@@ -666,6 +669,37 @@ describe("SectionScreenshotFallbackService", () => {
         expect.stringContaining("HTTP error"),
         expect.objectContaining({ status: 503 })
       );
+      // status は呼び出し側が恒久か一時かを分けられるよう返す / the status is reported
+      expect(result.httpStatus).toBe(503);
+      expect(result.navigated).toBeUndefined();
+    });
+
+    it("HTTP 403 の場合は httpStatus=403 を返す（恒久的な失敗の判定に使う）", async () => {
+      const mockPage = createMockPage({
+        goto: vi.fn().mockResolvedValue({ status: () => 403 }),
+      });
+      mockChromiumLaunch.mockResolvedValue(createMockBrowser(createMockContext(mockPage)));
+
+      const result = await captureSectionScreenshots({
+        url: MOCK_URL,
+        sections: [{ id: MOCK_SECTION_ID_1, startY: 2000, height: 600 }],
+      });
+
+      expect(result.httpStatus).toBe(403);
+      expect(result.navigated).toBeUndefined();
+      expect(result.results).toHaveLength(0);
+    });
+
+    it("ページを開けてセクションの capture まで進んだときは navigated=true", async () => {
+      mockChromiumLaunch.mockResolvedValue(createMockBrowser(createMockContext(createMockPage())));
+
+      const result = await captureSectionScreenshots({
+        url: MOCK_URL,
+        sections: [{ id: MOCK_SECTION_ID_1, startY: 2000, height: 600 }],
+      });
+
+      expect(result.navigated).toBe(true);
+      expect(result.httpStatus).toBeUndefined();
     });
   });
 

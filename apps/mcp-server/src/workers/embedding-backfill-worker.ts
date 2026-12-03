@@ -36,14 +36,16 @@ import { prisma } from "@reftrixmcp/database";
 import { embeddingService as mlEmbeddingService } from "@reftrixmcp/ml";
 import {
   EMBEDDING_BACKFILL_CATEGORIES,
+  EMBEDDING_BACKFILL_LOCK_DURATION_MS,
   EMBEDDING_BACKFILL_QUEUE_NAME,
   EmbeddingBackfillJobDataSchema,
-  addEmbeddingBackfillJobWithGuard,
+  addEmbeddingBackfillRetryJob,
   createEmbeddingBackfillQueue,
   type EmbeddingBackfillJobData,
   type EmbeddingBackfillJobResult,
   type EmbeddingBackfillCategory,
   type EmbeddingBackfillFailureReason,
+  type EmbeddingBackfillJobSkipReason,
 } from "../queues/embedding-backfill-queue";
 // PR-BT-4 H-1 (ADR-0018 Amendment 10 Decision 10.1 + 10.4): analysis-status
 // guard pure decision leaf helper. The DB-mutating CAS transitions live in this
@@ -62,9 +64,14 @@ import {
 import { getRedisConfig, type RedisConfig } from "../config/redis";
 import { logger, isDevelopment } from "../utils/logger";
 import { sanitizeErrorMessage } from "../utils/sanitize-error";
+import { JobFailureError, toJobFailureError } from "../utils/job-failure";
+import { scrubUrlsForLog } from "../utils/url-for-log";
 import { safeParseInt } from "../utils/safe-parse-int";
+import { buildBackfillCompletedStatusData } from "./phases/backfill-status-update";
 import {
   computeRemainingStatusWithPrisma,
+  countNonTerminalMarkedPendingWithPrisma,
+  resolveResidualBackfillStatus,
   verifyCategoryParity,
   type CategoryPendingSnapshot,
 } from "../services/backfill-status.helper";
@@ -98,7 +105,7 @@ import type { EmbeddingPhasePrismaClient } from "./phases/phase-5-embedding";
 const DEFAULT_CONCURRENCY = 1;
 
 /** Default lock duration (10 min — enough for DINOv2 inference) */
-const DEFAULT_LOCK_DURATION = 600_000;
+const DEFAULT_LOCK_DURATION = EMBEDDING_BACKFILL_LOCK_DURATION_MS;
 
 /** Default stalled interval = lockDuration / 4 */
 const DEFAULT_STALLED_INTERVAL = Math.floor(DEFAULT_LOCK_DURATION / 4);
@@ -293,6 +300,100 @@ async function computeRemainingStatus(webPageId: string): Promise<{
 }
 
 /**
+ * category job の後の状態を書く。残りがあり、それがすべて非終端の印（`screenshot_truncated` /
+ * `section_visual_recapture_transient`）付きの行なら 再試行の bucket（`skipped_fork_error`）に入れる（`resolveResidualBackfillStatus`）。
+ * 数え方が失敗したときは今までどおり `in_progress` を書く（reconciliation が拾う）。
+ *
+ * Write the post-job status. When what remains is only rows carrying a non-terminal marker
+ * (`screenshot_truncated` / `section_visual_recapture_transient`) the page goes to the retry bucket (`skipped_fork_error`, see `resolveResidualBackfillStatus`);
+ * if counting them fails the page stays `in_progress` as before (the reconciliation picks it up).
+ */
+export async function writeResidualBackfillStatus(
+  webPageId: string,
+  remainingStatus: "completed" | "in_progress",
+  pendingSnapshot: CategoryPendingSnapshot
+): Promise<"completed" | "in_progress" | "skipped_fork_error"> {
+  const status =
+    remainingStatus === "completed"
+      ? "completed"
+      : await countNonTerminalMarkedPendingWithPrisma(webPageId, prisma).then(
+          (marked) => resolveResidualBackfillStatus(pendingSnapshot, marked),
+          (error: unknown) => {
+            logger.warn("[EmbeddingBackfillWorker] non-terminal marker count failed (non-fatal)", {
+              error: sanitizeErrorMessage(error),
+              webPageId: webPageId.slice(0, AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH) + "...",
+            });
+            return "in_progress" as const;
+          }
+        );
+  if (status !== "skipped_fork_error") {
+    await updateEmbeddingBackfillStatus(webPageId, status);
+    return status;
+  }
+  return (await routeResidualToRetryBucket(webPageId)) ? "skipped_fork_error" : "in_progress";
+}
+
+/**
+ * 残りが `screenshot_truncated` だけのページを再試行の bucket に入れる（読んだ状態に一致するときだけ書く 1 回の CAS 書き込み）。
+ *
+ * - CAS: worker がこの時点で持つ状態（`in_progress`、または同じ run の前の job が書いた
+ *   `skipped_fork_error`）からだけ書く。`failed_with_known_reason` や、並行する再解析が書いた
+ *   `queued` などは上書きしない（書けなければ false を返し、状態は触らない）。
+ * - skip 時刻: 直前が `skipped_fork_error` で時刻があればそれを残し、そうでなければ今を書く。
+ *   skip recovery は skip 時刻のある行しか拾わず（`fetchStaleSkippedPages`）、古い時刻を残すと
+ *   7 日の TTL（retry 上限より先に評価される）で収束前に `failed` に固定されるため。
+ *
+ * Route a page whose only remaining rows are `screenshot_truncated` to the retry bucket in a
+ * single CAS write (read, then an updateMany matching that state): only from the states the worker owns here (`in_progress`, or a
+ * `skipped_fork_error` an earlier job of the same run wrote), never over
+ * `failed_with_known_reason` or a concurrent re-analysis's `queued` (returns false and leaves the
+ * row). The skip time is kept only when the row is already `skipped_fork_error` with one;
+ * otherwise it is set to now, so the skip recovery picks the row up and a stale time never trips
+ * the 7-day TTL (checked before the retry cap) ahead of the convergence.
+ */
+/** worker がこの時点で持つ状態 / States the worker owns at this point */
+const RESIDUAL_ROUTABLE_STATUSES: ReadonlySet<string> = new Set([
+  "in_progress",
+  "skipped_fork_error",
+]);
+
+export async function routeResidualToRetryBucket(webPageId: string): Promise<boolean> {
+  try {
+    // Read the current state, then one Prisma updateMany that matches it exactly (optimistic
+    // CAS: a concurrent writer changes the status or the skip time and the write misses).
+    // Prisma keeps updated_at moving (raw UPDATEs of web_pages are reserved for the screenshot
+    // path, INV-SCREENSHOT-RETENTION-001).
+    const row = await prisma.webPage.findUnique({
+      where: { id: webPageId },
+      select: { embeddingBackfillStatus: true, embeddingBackfillSkippedAt: true },
+    });
+    if (!row || !RESIDUAL_ROUTABLE_STATUSES.has(row.embeddingBackfillStatus)) return false;
+    const keepSkippedAt =
+      row.embeddingBackfillStatus === "skipped_fork_error" ? row.embeddingBackfillSkippedAt : null;
+    const updated = (
+      await prisma.webPage.updateMany({
+        where: {
+          id: webPageId,
+          embeddingBackfillStatus: row.embeddingBackfillStatus,
+          embeddingBackfillSkippedAt: row.embeddingBackfillSkippedAt,
+        },
+        data: {
+          embeddingBackfillStatus: "skipped_fork_error",
+          embeddingBackfillSkippedAt: keepSkippedAt ?? new Date(),
+        },
+      })
+    ).count;
+    return updated > 0;
+  } catch (error) {
+    logger.warn("[EmbeddingBackfillWorker] Failed to route residual page to the retry bucket", {
+      error: sanitizeErrorMessage(error),
+      webPageId: webPageId.slice(0, AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH) + "...",
+    });
+    return false;
+  }
+}
+
+/**
  * Safely update `web_pages.embeddingBackfillStatus`.
  * DB 更新失敗は致命的でないので warn のみ出力して続行する。
  *
@@ -306,9 +407,33 @@ async function updateEmbeddingBackfillStatus(
   status: "in_progress" | "completed" | "failed" | "skipped_fork_error"
 ): Promise<void> {
   try {
+    if (status === "in_progress") {
+      // `in_progress` never overwrites `failed_with_known_reason`: a later
+      // category job of the same page would otherwise hide an earlier failed
+      // job and leave the page `in_progress` with an empty queue until the 1 h
+      // reconciliation. The failure marker stays, and the recovery cycle
+      // re-enqueues the page (it moves the row to `queued` first).
+      // `in_progress` は `failed_with_known_reason` を上書きしない。後続の
+      // category job が先の失敗を隠すと、queue が空のまま in_progress に残る。
+      await prisma.webPage.updateMany({
+        where: { id: webPageId, embeddingBackfillStatus: { not: "failed_with_known_reason" } },
+        data: { embeddingBackfillStatus: status },
+      });
+      return;
+    }
+    // `completed` は前の失敗の失敗理由・失敗時刻を消す（reconciliation の completed
+    // 遷移と同じ）。消さないと、完了したページに古い失敗理由が残る。開始時刻と skip
+    // 時刻は残す（後続 job の状態だけの書き込みが stale 判定に拾われるように）。
+    // `completed` clears the failure reason and time of an earlier failure (as the
+    // reconciliation's completed transition does); otherwise a completed page keeps
+    // a stale failure reason. Start and skip times are kept so a later job's
+    // status-only write stays visible to the stale checks.
     await prisma.webPage.update({
       where: { id: webPageId },
-      data: { embeddingBackfillStatus: status },
+      data:
+        status === "completed"
+          ? buildBackfillCompletedStatusData()
+          : { embeddingBackfillStatus: status },
     });
   } catch (error) {
     logger.warn("[EmbeddingBackfillWorker] Failed to update embeddingBackfillStatus", {
@@ -332,19 +457,19 @@ async function updateEmbeddingBackfillStatus(
  *       `fetchFailedWithKnownReasonRows`) の scan 対象外のため、後から DI 修正
  *       (e.g. motion) で再処理して DB が完全になっても **自動復帰しない**。
  *
- * `failed_with_known_reason` + `stall_timeout` reason に遷移させることで、
+ * `failed_with_known_reason` + 理由（呼び出し側が渡す。job の例外は `job_exception`）に遷移させることで、
  * `BackfillRecoveryReconciliationService` が `auto_recoverable` policy で scan →
  * `re_enqueued` → 全 7 カテゴリ再投入 → DB 完全なら最終的に `completed` 到達、
  * という既存 Plan v3 T3-Backfill recovery 経路に正しく乗せる。
  *
- * **reason 選択根拠**: BullMQ job processor 内の例外は transient な処理失敗
- * (一時的な DI / ネットワーク / OOM 等) を表すため、`auto_recoverable` バケット
- * の `stall_timeout` を汎用 reason として採用する
- * (`classifyFailureReasonPolicy` で auto_recoverable、lifecycle-origin として
- * 単純 re-enqueue される)。
+ * **reason 選択根拠**: BullMQ job processor 内の例外には、2026-11-10 から
+ * 専用の `job_exception`（auto_recoverable、単純 re-enqueue）を使う。以前は
+ * `stall_timeout` を流用していたが、stall 以外の失敗でも運用者を stall の調査に
+ * 誘導していた（tracked-issues/testing.md §45）。
  *
  * defect B fix: unifies the job-exception terminal failure transition to
- * `failed_with_known_reason` + `failure_reason='stall_timeout'` + `failed_at`,
+ * `failed_with_known_reason` + a `failure_reason` (`job_exception` for a job
+ * exception since 2026-11-10; formerly `stall_timeout`) + `failed_at`,
  * instead of plain `failed`. This (1) fills failure metadata (closing the
  * `failure_reason`/`failed_at` NULL observability gap) and (2) routes the row
  * into the recovery service's scan window so it can auto-recover (re_enqueue →
@@ -460,9 +585,11 @@ export async function transitionAnalysisGuardReEnqueue(args: {
     return { kind: "concurrent_skipped" };
   }
 
-  // Re-add the SAME single-category job with bounded delay. Idempotent via the
-  // jobId collision guard. requiresBboxResolution mirrors the skip-recovery
-  // enqueue contract for part_visual.
+  // Re-add the single-category job with bounded delay under a retry jobId: this
+  // runs inside the job being re-run, so the same jobId would hit the running
+  // job itself and queue nothing (tracked-issues/testing.md §43). The CAS above
+  // keeps it to one re-add per run. requiresBboxResolution mirrors the
+  // skip-recovery enqueue contract for part_visual.
   const jobData: Omit<EmbeddingBackfillJobData, "createdAt"> =
     category === "part_visual" && screenshotStoragePath
       ? { webPageId, category, screenshotStoragePath, requiresBboxResolution: true }
@@ -470,7 +597,7 @@ export async function transitionAnalysisGuardReEnqueue(args: {
         ? { webPageId, category, screenshotStoragePath }
         : { webPageId, category };
 
-  await addEmbeddingBackfillJobWithGuard(queue, jobData, {
+  await addEmbeddingBackfillRetryJob(queue, jobData, {
     priority: 10,
     delay: BACKFILL_ANALYSIS_GUARD_DELAY_MS,
   });
@@ -621,7 +748,7 @@ function validateJobData(job: Job<EmbeddingBackfillJobData, EmbeddingBackfillJob
       jobId: job.id,
       error: msg,
     });
-    throw new Error(`[EmbeddingBackfillWorker] Invalid job data: ${msg}`);
+    throw new JobFailureError({ code: "INVALID_JOB_DATA" }, { cause: validationError });
   }
 }
 
@@ -912,7 +1039,7 @@ async function initiateBackfillJob(
    * `bbox_unresolvable` added (Playwright-residual catch-all from
    * `PartVisualProcessor`; mutually exclusive with `bbox_invalid`).
    */
-  skipReason?: "ssrf_blocked_on_backfill" | "parity_check_failed" | "bbox_unresolvable";
+  skipReason?: EmbeddingBackfillJobSkipReason;
 }> {
   const { webPageId, category } = job.data;
 
@@ -974,16 +1101,17 @@ async function initiateBackfillJob(
     pendingSnapshot
   );
 
-  // Non-parity-failure path writes the computed finalStatus as usual.
+  // Non-parity-failure path writes the computed finalStatus (a residual of only
+  // `screenshot_truncated` rows goes to the retry bucket, see writeResidualBackfillStatus).
   // parityFailed path already wrote `skipped_fork_error` in handleTerminalParityGate.
-  if (!parityOutcome.parityFailed) {
-    await updateEmbeddingBackfillStatus(webPageId, remainingStatus);
-  }
+  const finalStatus = parityOutcome.parityFailed
+    ? parityOutcome.finalStatus
+    : await writeResidualBackfillStatus(webPageId, remainingStatus, pendingSnapshot);
 
   await job.updateProgress(PROGRESS_COMPLETE);
   await job.log(
     `[EmbeddingBackfill] Complete: generated=${processorResult.generated}, ` +
-      `failed=${processorResult.failed}, status=${parityOutcome.finalStatus}`
+      `failed=${processorResult.failed}, status=${finalStatus}`
   );
 
   // v0.4.0 PR7e-α (bug⑦ observability): surface ssrf_blocked_on_backfill onto
@@ -1001,18 +1129,68 @@ async function initiateBackfillJob(
     generated: number;
     failed: number;
     finalStatus: "completed" | "in_progress" | "skipped_fork_error";
-    skipReason?: "ssrf_blocked_on_backfill" | "parity_check_failed" | "bbox_unresolvable";
+    skipReason?: EmbeddingBackfillJobSkipReason;
   } = {
     generated: processorResult.generated,
     failed: processorResult.failed,
-    finalStatus: parityOutcome.finalStatus,
+    finalStatus,
   };
-  if (parityOutcome.parityFailed) {
-    ret.skipReason = "parity_check_failed";
-  } else if (processorResult.skipReason !== undefined) {
-    ret.skipReason = processorResult.skipReason;
-  }
+  const skipReason = jobResultSkipReason(
+    parityOutcome.parityFailed,
+    processorResult.skipReason,
+    finalStatus
+  );
+  if (skipReason !== undefined) ret.skipReason = skipReason;
   return ret;
+}
+
+/**
+ * job の結果に載せる skip 理由。parity 失敗 > processor の理由 > 残りが truncated だけ、の順。
+ * Skip reason for the job result: parity failure, then the processor's reason, then a
+ * residual of only `screenshot_truncated` rows routed to the retry bucket.
+ */
+export function jobResultSkipReason(
+  parityFailed: boolean,
+  processorSkipReason: EmbeddingBackfillJobSkipReason | undefined,
+  finalStatus: "completed" | "in_progress" | "skipped_fork_error"
+): EmbeddingBackfillJobSkipReason | undefined {
+  if (parityFailed) return "parity_check_failed";
+  if (processorSkipReason !== undefined) return processorSkipReason;
+  return finalStatus === "skipped_fork_error" ? "residual_screenshot_truncated" : undefined;
+}
+
+/**
+ * True when the attempt now being processed is the job's last one.
+ *
+ * While the processor runs, BullMQ's `attemptsMade` counts the attempts that
+ * already failed (0 on the first run); it is incremented only after the
+ * processor throws, and BullMQ itself retries while `attemptsMade + 1 < attempts`.
+ * The old check `attemptsMade >= attempts` was never true inside the processor,
+ * so with `attempts: 1` a failed category job left the page `in_progress` until
+ * the 1 h reconciliation (2026-11-09).
+ *
+ * processor の実行中、`attemptsMade` はそれまでに失敗した回数（初回は 0）で、
+ * 失敗の後に 1 増える。旧判定 `attemptsMade >= attempts` は processor の中では
+ * 一度も真にならず、`attempts: 1` の job が失敗してもページは `in_progress` の
+ * まま 1 時間の reconciliation まで残っていた。
+ */
+export function isFinalBackfillAttempt(
+  attemptsMade: number,
+  attempts: number | undefined
+): boolean {
+  return attemptsMade + 1 >= (attempts ?? 1);
+}
+
+/**
+ * Strip URL queries / fragments / userinfo from an error's message and stack in
+ * place (keeps the error's class), before BullMQ stores them in the job hash.
+ * BullMQ が job に保存する前に、エラーの message と stack から URL の query などを落とす。
+ */
+function scrubErrorUrlsInPlace(error: unknown): void {
+  if (!(error instanceof Error)) return;
+  error.message = scrubUrlsForLog(error.message) ?? "";
+  const stack = scrubUrlsForLog(error.stack);
+  if (stack !== undefined) error.stack = stack;
 }
 
 /**
@@ -1034,21 +1212,22 @@ async function finalizeBackfillJob(
   // 失敗時のみ: 最終 attempt で failed 遷移
   // Failure path: transition to failed only on the final attempt
   if (error !== null) {
-    // BullMQ の attempts=3 でリトライされるため、failed への更新は最終試行後のみ行う。
-    // attemptsMade は 1-origin, job.opts.attempts は最大試行回数。
-    //
-    // Update to `failed` only on the final attempt — BullMQ will retry up to
-    // `attempts=3` times. attemptsMade is 1-origin; opts.attempts is the cap.
-    const isFinalAttempt = job.attemptsMade >= (job.opts.attempts ?? 1);
+    // Update to a failed state only on the final attempt (see isFinalBackfillAttempt).
+    // 最終 attempt のときだけ失敗状態にする（isFinalBackfillAttempt 参照）。
+    const isFinalAttempt = isFinalBackfillAttempt(job.attemptsMade, job.opts.attempts);
     if (isFinalAttempt) {
       // defect B fix (10-site CPU 検証で発見): plain `failed` ではなく
-      // `failed_with_known_reason` + `failure_reason='stall_timeout'` + `failed_at`
+      // `failed_with_known_reason` + `failure_reason` + `failed_at`
       // に遷移させ、(1) failure metadata NULL の不整合を解消し、(2) recovery service
       // の scan window に乗せて DB 完全時に自動復帰可能にする
       // (`markBackfillFailedWithKnownReason` の JSDoc 参照)。
       // defect B fix: route to `failed_with_known_reason` + metadata instead of
       // plain `failed` so the row is auto-recoverable once the DB becomes complete.
-      await markBackfillFailedWithKnownReason(webPageId, "stall_timeout");
+      // `job_exception`, not `stall_timeout`: any exception on the last attempt
+      // lands here, and a stall label sent operators to the wrong place
+      // (tracked-issues/testing.md §45). Both are auto-recoverable.
+      // 最後の attempt の例外はすべてここに来るため、stall ではなく job_exception。
+      await markBackfillFailedWithKnownReason(webPageId, "job_exception");
     }
   }
 
@@ -1145,11 +1324,7 @@ async function processBackfillJob(
   let caughtError: unknown | null = null;
   // PR-D-9 Wave 4 (C-02 + C-04): added `bbox_unresolvable` per ADR-0018
   // §Decision 1 Supplement S3 (Playwright-residual catch-all).
-  let outcomeSkipReason:
-    | "ssrf_blocked_on_backfill"
-    | "parity_check_failed"
-    | "bbox_unresolvable"
-    | undefined;
+  let outcomeSkipReason: EmbeddingBackfillJobSkipReason | undefined;
 
   try {
     const outcome = await initiateBackfillJob(job);
@@ -1161,18 +1336,29 @@ async function processBackfillJob(
   } catch (error) {
     caughtError = error;
     errorMsg = sanitizeErrorMessage(error);
+    // Server-side log carries the raw message and stack; `errorMsg` (sanitized)
+    // stays for the stored / client-facing reason (security.md).
+    // サーバー側のログは生のメッセージと stack。保存・返却用は sanitize 済み。
     logger.error("[EmbeddingBackfillWorker] Job failed", {
       jobId: job.id,
       webPageId: webPageId.slice(0, AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH) + "...",
       category,
-      error: errorMsg,
+      error: scrubUrlsForLog(error instanceof Error ? error.message : String(error)),
+      stack: scrubUrlsForLog(error instanceof Error ? error.stack : undefined),
     });
   } finally {
     await finalizeBackfillJob(job, caughtError);
   }
 
   if (caughtError !== null) {
-    throw caughtError;
+    // BullMQ stores the thrown message and stack in the job hash (failedReason,
+    // stacktrace; visible in Bull Board), so scrub URLs there too. Mutated in
+    // place to keep the error's class.
+    // BullMQ は投げた message と stack を job に保存するため、そこでも URL を落とす。
+    scrubErrorUrlsInPlace(caughtError);
+    // The raw error stays in `cause`; `failedReason` carries a typed code only (ADR-0060).
+    // 生のエラーは `cause` に残し、`failedReason` は型付き code だけにする。
+    throw toJobFailureError(caughtError);
   }
 
   const processingTimeMs = Date.now() - startTime;
@@ -1229,7 +1415,15 @@ export function createEmbeddingBackfillWorker(
 
   const worker = new Worker<EmbeddingBackfillJobData, EmbeddingBackfillJobResult>(
     EMBEDDING_BACKFILL_QUEUE_NAME,
-    processBackfillJob,
+    // Every failure that leaves the processor is typed (ADR-0060): the raw error stays in `cause`.
+    // processor を出る失敗は全て型付き（生のエラーは `cause` に残る）。
+    async (job) => {
+      try {
+        return await processBackfillJob(job);
+      } catch (error) {
+        throw toJobFailureError(error);
+      }
+    },
     {
       // BullMQ 公式必須: Worker 接続では `maxRetriesPerRequest: null` を強制する
       // (BZPOPMIN blocking command が N 回失敗で中断されるのを防ぐ)。

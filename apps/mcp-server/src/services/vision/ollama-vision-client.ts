@@ -25,6 +25,12 @@ import { VisionAnalysisError } from "./vision.errors.js";
 import { type HardwareInfo } from "./hardware-detector.js";
 import { TimeoutCalculator } from "./timeout-calculator.js";
 import { logger } from "../../utils/logger";
+import { OLLAMA_VISION_MAX_RETRIES, ollamaVisionRetryDelayMs } from "./ollama-retry-policy.js";
+import {
+  isUndiciTimeoutError,
+  OllamaStreamError,
+  readOllamaGenerateStream,
+} from "./ollama-generate-stream.js";
 
 // =============================================================================
 // 定数
@@ -46,17 +52,10 @@ const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MODEL = "llama3.2-vision";
 
 /**
- * 最大リトライ回数
+ * 最大リトライ回数（既定の方針は ollama-retry-policy.ts）
+ * Max retries (the default policy lives in ollama-retry-policy.ts)
  */
-const MAX_RETRIES = 3;
-
-/**
- * リトライ間隔の基準（ミリ秒）
- *
- * GPU VRAM回復のため5秒を基準値とする。
- * 指数バックオフにより 5s → 10s → 20s の間隔でリトライする。
- */
-const RETRY_BASE_DELAY_MS = 5000;
+const MAX_RETRIES = OLLAMA_VISION_MAX_RETRIES;
 
 // =============================================================================
 // 型定義
@@ -89,13 +88,27 @@ export interface OllamaVisionClientConfig {
 }
 
 /**
- * Ollama API レスポンス
+ * Per-call options of the dynamic-timeout calls.
+ * 動的タイムアウトの呼び出しごとのオプション。
  */
-interface OllamaGenerateResponse {
-  response?: string;
-  done?: boolean;
-  total_duration?: number;
-  eval_count?: number;
+export interface VisionCallOptions {
+  /**
+   * Called (fire-and-forget) at the start of every attempt, including retries. The page.analyze
+   * worker records job progress here, so the progress watchdog sees one attempt, not the whole retry
+   * chain (INV-WORKER-PROGRESS-WATCHDOG-001).
+   * 各試行（リトライを含む）の開始時に呼ぶ（fire-and-forget）。page.analyze の worker はここで job の
+   * 進捗を記録し、進捗 watchdog が見るのはリトライの連鎖全体ではなく 1 回の試行になる。
+   */
+  onAttempt?: (() => void) | undefined;
+}
+
+/** Run the per-attempt callback; it must never break the call / 試行ごとの callback を呼ぶ（失敗させない） */
+function notifyAttempt(onAttempt: (() => void) | undefined): void {
+  try {
+    onAttempt?.();
+  } catch {
+    /* fire-and-forget */
+  }
 }
 
 // =============================================================================
@@ -217,13 +230,15 @@ export class OllamaVisionClient {
    * @param image - Base64エンコードされた画像
    * @param prompt - プロンプト文字列
    * @param imageSizeBytes - 画像サイズ（バイト）
+   * @param callOptions - 呼び出しごとのオプション（試行ごとの callback） / per-call options
    * @returns 生成されたテキスト
    * @throws VisionAnalysisError - タイムアウト、接続エラー、無効なレスポンス
    */
   async generateWithImageSize(
     image: string,
     prompt: string,
-    imageSizeBytes: number
+    imageSizeBytes: number,
+    callOptions?: VisionCallOptions
   ): Promise<string> {
     const startTime = Date.now();
 
@@ -233,7 +248,7 @@ export class OllamaVisionClient {
 
       const response = await this.executeWithRetry(async () => {
         return this.callOllamaAPIWithTimeout(image, prompt, dynamicTimeout);
-      });
+      }, callOptions?.onAttempt);
 
       // 成功時のログ
       logger.debug("[OllamaVisionClient] Vision API call success (dynamic timeout)", {
@@ -263,15 +278,17 @@ export class OllamaVisionClient {
    * @param image - Base64エンコードされた画像
    * @param prompt - プロンプト文字列
    * @param imageSizeBytes - 画像サイズ（バイト）
+   * @param callOptions - 呼び出しごとのオプション（試行ごとの callback） / per-call options
    * @returns パースされたJSONオブジェクト
    * @throws VisionAnalysisError - タイムアウト、接続エラー、無効なレスポンス、JSONパースエラー
    */
   async generateJSONWithImageSize<T = unknown>(
     image: string,
     prompt: string,
-    imageSizeBytes: number
+    imageSizeBytes: number,
+    callOptions?: VisionCallOptions
   ): Promise<T> {
-    const response = await this.generateWithImageSize(image, prompt, imageSizeBytes);
+    const response = await this.generateWithImageSize(image, prompt, imageSizeBytes, callOptions);
 
     // JSONを抽出（括弧バランスを追跡して完全なJSONオブジェクトを取得）
     const jsonString = this.extractFirstJSON(response);
@@ -325,94 +342,26 @@ export class OllamaVisionClient {
   // ===========================================================================
 
   /**
-   * Ollama API呼び出し（タイムアウト付き）
+   * Ollama API呼び出し（既定タイムアウト付き）
    */
   private async callOllamaAPI(image: string, prompt: string): Promise<string> {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
-    try {
-      const response = await fetch(`${this.ollamaUrl}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: this.model,
-          prompt,
-          images: [image],
-          stream: false,
-          format: "json",
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        if (response.status === 404) {
-          throw new VisionAnalysisError(
-            `Model ${this.model} not found`,
-            "OLLAMA_UNAVAILABLE",
-            false
-          );
-        }
-        throw new VisionAnalysisError(
-          `Ollama API error: ${response.statusText}`,
-          "OLLAMA_UNAVAILABLE",
-          true
-        );
-      }
-
-      const data = (await response.json()) as OllamaGenerateResponse;
-
-      if (!data.response) {
-        throw new VisionAnalysisError("Empty response from Ollama", "INVALID_RESPONSE", false);
-      }
-
-      return data.response;
-    } catch (error) {
-      if (error instanceof VisionAnalysisError) {
-        throw error;
-      }
-
-      if (error instanceof Error) {
-        if (error.name === "AbortError") {
-          throw new VisionAnalysisError(`Request timeout after ${this.timeout}ms`, "TIMEOUT", true);
-        }
-
-        // 接続エラー
-        const lowerMessage = error.message.toLowerCase();
-        if (
-          lowerMessage.includes("econnrefused") ||
-          lowerMessage.includes("connection refused") ||
-          lowerMessage.includes("fetch failed") ||
-          lowerMessage.includes("network") ||
-          lowerMessage.includes("socket")
-        ) {
-          throw new VisionAnalysisError(
-            "Cannot connect to Ollama service",
-            "OLLAMA_UNAVAILABLE",
-            true
-          );
-        }
-      }
-
-      throw new VisionAnalysisError(
-        `Unknown error: ${error instanceof Error ? error.message : String(error)}`,
-        "OLLAMA_UNAVAILABLE",
-        true
-      );
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    return this.callOllamaAPIWithTimeout(image, prompt, this.timeout);
   }
 
   /**
-   * リトライロジック（指数バックオフ）
+   * リトライロジック（指数バックオフ）。`onAttempt` は各試行の開始時に呼ぶ。
+   * Retry with exponential backoff; `onAttempt` is called at the start of every attempt.
    */
-  private async executeWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+  private async executeWithRetry<T>(
+    fn: () => Promise<T>,
+    onAttempt?: (() => void) | undefined
+  ): Promise<T> {
     let lastError: Error | undefined;
     const effectiveMaxRetries = this.enableRetry ? this.maxRetries : 0;
 
     for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
       try {
+        notifyAttempt(onAttempt);
         return await fn();
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -437,7 +386,7 @@ export class OllamaVisionClient {
         }
 
         // 指数バックオフで待機
-        const delay = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
+        const delay = ollamaVisionRetryDelayMs(attempt);
         logger.debug(
           `[OllamaVisionClient] Retry ${attempt + 1}/${this.maxRetries} after ${delay}ms`
         );
@@ -556,7 +505,13 @@ export class OllamaVisionClient {
   }
 
   /**
-   * Ollama API呼び出し（指定タイムアウト付き）
+   * Ollama API呼び出し（指定タイムアウト付き）。
+   * `stream: true` で受け、NDJSON を連結する。header は生成の開始とともに届くので、undici の
+   * headersTimeout（300 秒）に掛からない。timeout は本文を読み終えるまでを覆う。
+   *
+   * Calls Ollama with the given timeout. Uses `stream: true` and joins the NDJSON chunks, so the
+   * headers arrive when generation starts and undici's 300 s headersTimeout no longer applies; the
+   * timeout covers the whole body read.
    */
   private async callOllamaAPIWithTimeout(
     image: string,
@@ -574,28 +529,17 @@ export class OllamaVisionClient {
           model: this.model,
           prompt,
           images: [image],
-          stream: false,
+          stream: true,
           format: "json",
         }),
         signal: controller.signal,
       });
 
       if (!response.ok) {
-        if (response.status === 404) {
-          throw new VisionAnalysisError(
-            `Model ${this.model} not found`,
-            "OLLAMA_UNAVAILABLE",
-            false
-          );
-        }
-        throw new VisionAnalysisError(
-          `Ollama API error: ${response.statusText}`,
-          "OLLAMA_UNAVAILABLE",
-          true
-        );
+        throw this.httpError(response);
       }
 
-      const data = (await response.json()) as OllamaGenerateResponse;
+      const data = await readOllamaGenerateStream(response);
 
       if (!data.response) {
         throw new VisionAnalysisError("Empty response from Ollama", "INVALID_RESPONSE", false);
@@ -603,39 +547,75 @@ export class OllamaVisionClient {
 
       return data.response;
     } catch (error) {
-      if (error instanceof VisionAnalysisError) {
-        throw error;
-      }
-
-      if (error instanceof Error) {
-        if (error.name === "AbortError") {
-          throw new VisionAnalysisError(`Request timeout after ${timeoutMs}ms`, "TIMEOUT", true);
-        }
-
-        // 接続エラー
-        const lowerMessage = error.message.toLowerCase();
-        if (
-          lowerMessage.includes("econnrefused") ||
-          lowerMessage.includes("connection refused") ||
-          lowerMessage.includes("fetch failed") ||
-          lowerMessage.includes("network") ||
-          lowerMessage.includes("socket")
-        ) {
-          throw new VisionAnalysisError(
-            "Cannot connect to Ollama service",
-            "OLLAMA_UNAVAILABLE",
-            true
-          );
-        }
-      }
-
-      throw new VisionAnalysisError(
-        `Unknown error: ${error instanceof Error ? error.message : String(error)}`,
-        "OLLAMA_UNAVAILABLE",
-        true
-      );
+      throw toVisionAnalysisError(error, timeoutMs);
     } finally {
       clearTimeout(timeoutId);
     }
   }
+
+  /** HTTP エラー応答を VisionAnalysisError にする / Map an HTTP error response */
+  private httpError(response: Response): VisionAnalysisError {
+    if (response.status === 404) {
+      return new VisionAnalysisError(`Model ${this.model} not found`, "OLLAMA_UNAVAILABLE", false);
+    }
+    return new VisionAnalysisError(
+      `Ollama API error: ${response.statusText}`,
+      "OLLAMA_UNAVAILABLE",
+      true
+    );
+  }
+}
+
+const CONNECTION_ERROR_MARKERS = [
+  "econnrefused",
+  "connection refused",
+  "fetch failed",
+  "network",
+  "socket",
+] as const;
+
+/**
+ * Ollama 呼び出しで起きたエラーを VisionAnalysisError にする（従来と同じ対応付け）。
+ * stream の失敗は、壊れた行・上限超えなら INVALID_RESPONSE（リトライしない）、それ以外はリトライ可能。
+ *
+ * Maps an error of an Ollama call to a VisionAnalysisError (same mapping as before). A stream
+ * failure is INVALID_RESPONSE (not retried) for a malformed line or an over-cap stream, otherwise
+ * retryable.
+ */
+function toVisionAnalysisError(error: unknown, timeoutMs: number): VisionAnalysisError {
+  if (error instanceof VisionAnalysisError) {
+    return error;
+  }
+  if (error instanceof OllamaStreamError) {
+    return !error.retryable
+      ? new VisionAnalysisError(error.message, "INVALID_RESPONSE", false)
+      : new VisionAnalysisError(error.message, "OLLAMA_UNAVAILABLE", true);
+  }
+  if (isUndiciTimeoutError(error)) {
+    // 最初の token や次の chunk が 300 秒来ない（undici の headersTimeout / bodyTimeout）
+    // No first token or next chunk for 300 s (undici headersTimeout / bodyTimeout)
+    return new VisionAnalysisError(
+      "Ollama response timed out (no data for 300 s)",
+      "TIMEOUT",
+      true
+    );
+  }
+  if (error instanceof Error) {
+    if (error.name === "AbortError") {
+      return new VisionAnalysisError(`Request timeout after ${timeoutMs}ms`, "TIMEOUT", true);
+    }
+    const lowerMessage = error.message.toLowerCase();
+    if (CONNECTION_ERROR_MARKERS.some((marker) => lowerMessage.includes(marker))) {
+      return new VisionAnalysisError(
+        "Cannot connect to Ollama service",
+        "OLLAMA_UNAVAILABLE",
+        true
+      );
+    }
+  }
+  return new VisionAnalysisError(
+    `Unknown error: ${error instanceof Error ? error.message : String(error)}`,
+    "OLLAMA_UNAVAILABLE",
+    true
+  );
 }

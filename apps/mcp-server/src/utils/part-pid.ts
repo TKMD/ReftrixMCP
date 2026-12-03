@@ -16,6 +16,9 @@
 /** 要素に振る番号の属性名 / Attribute that carries the element number */
 export const PART_PID_ATTR = "data-reftrix-pid";
 
+/** 番号を振る要素数の上限（文書順の先頭から）/ Max numbered elements (document order) */
+export const PART_PID_MAX_ELEMENTS = 20_000;
+
 // page.content() / outerHTML は属性を ` name="value"` で直列化する。番号は数字だけ。
 // 断片が属性の途中で切り詰められた（閉じ引用符が無い）場合も外す。
 // page.content() / outerHTML serialize the attribute as ` name="value"`; values are digits only.

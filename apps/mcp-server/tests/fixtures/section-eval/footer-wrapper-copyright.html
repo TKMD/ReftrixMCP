@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- 合成 fixture: 「©」を含むページ全体の wrapper（footer は wrapper の最後の子）。
+     Synthetic fixture: a whole-page wrapper whose text includes "©" (the footer is its last child). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Wrapper with copyright</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      .site-wrapper {
+        min-height: 100vh;
+      }
+      .top-bar {
+        height: 72px;
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        padding: 0 32px;
+      }
+      .kv {
+        height: 720px;
+        padding: 160px 32px;
+        box-sizing: border-box;
+        background: #503;
+        color: #fff;
+      }
+      .members {
+        height: 820px;
+        padding: 80px 32px;
+        box-sizing: border-box;
+      }
+      .members ul {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 24px;
+        list-style: none;
+        padding: 0;
+      }
+      .members li {
+        height: 280px;
+        background: #eee;
+      }
+      .bottom {
+        height: 220px;
+        padding: 32px;
+        box-sizing: border-box;
+        background: #000;
+        color: #999;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="site-wrapper bottom-wrapper">
+      <div class="top-bar" data-eval-label="navigation">
+        <a href="/">Logo</a><a href="/a">News</a><a href="/b">Team</a><a href="/c">Join</a>
+      </div>
+      <div class="kv" data-eval-label="hero">
+        <h1>We are a small studio</h1>
+        <p>Based in Tokyo.</p>
+      </div>
+      <div class="members" data-eval-label="team">
+        <h2>Team</h2>
+        <ul>
+          <li>Aki, Director</li>
+          <li>Ben, Designer</li>
+          <li>Chi, Engineer</li>
+          <li>Dai, Producer</li>
+        </ul>
+      </div>
+      <div class="bottom" data-eval-label="footer">
+        <p>Contact: hello@example.com</p>
+        <small>&copy; 2026 Example Studio. All rights reserved.</small>
+      </div>
+    </div>
+  </body>
+</html>

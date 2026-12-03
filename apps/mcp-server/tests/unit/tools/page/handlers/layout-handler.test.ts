@@ -4,182 +4,29 @@
 /**
  * layout-handler テスト
  *
- * Vision統合によるセクション検出強化のテスト
+ * Vision統合によるセクション検出強化のテスト（実装の関数を直接テストする）
  * - mergeVisionDetectedSections関数の動作検証
- * - HTML検出とVision検出の統合
- * - 重複除去と信頼度ブースト
+ * - 重複時の信頼度ブーストと unknown の置き換え
+ * - 実測の y を持たない Vision 境界は新規セクションとして追加しない（ADR-0056）
+ *
+ * Tests the real mergeVisionDetectedSections: overlap boost, unknown replacement, and no new
+ * sections from Vision boundaries without a measured y (ADR-0056).
  *
  * @module tests/unit/tools/page/handlers/layout-handler
  */
 
 import { describe, it, expect } from "vitest";
+import {
+  mergeVisionDetectedSections,
+  type MutableSection,
+} from "../../../../../src/tools/page/handlers/vision-section-merge";
+import type { SectionBoundariesData as AdapterBoundaries } from "../../../../../src/services/vision-adapter";
 
-// =========================================
-// mergeVisionDetectedSections 関数のテスト用型定義
-// =========================================
+type BoundaryInput = AdapterBoundaries["sections"][number];
 
-/**
- * MutableSection型（layout-handler.tsから抽出）
- */
-interface MutableSection {
-  id: string;
-  type: string;
-  positionIndex: number;
-  heading?: string;
-  confidence: number;
-  htmlSnippet?: string;
-  position?: { startY: number; endY: number; height: number };
-  visionFeatures?: {
-    success: boolean;
-    features: Array<{
-      type: string;
-      confidence: number;
-      description?: string;
-    }>;
-    textRepresentation?: string;
-    error?: string;
-    processingTimeMs: number;
-    modelName: string;
-    sectionBounds?: {
-      startY: number;
-      endY: number;
-      height: number;
-    };
-  };
-}
-
-/**
- * SectionBoundariesData型（vision-adapterから抽出）
- */
-interface SectionBoundaryInfo {
-  type: string;
-  startY: number;
-  endY: number;
-  confidence: number;
-}
-
-interface SectionBoundariesData {
-  sections?: SectionBoundaryInfo[];
-  totalHeight?: number;
-}
-
-// =========================================
-// mergeVisionDetectedSections の再実装（テスト用）
-// =========================================
-
-/**
- * Vision検出セクション境界をHTML検出結果と統合
- * layout-handler.tsの実装と同じロジック
- */
-function mergeVisionDetectedSections(
-  htmlSections: MutableSection[],
-  visionBoundaries: SectionBoundariesData | undefined
-): MutableSection[] {
-  if (!visionBoundaries || !visionBoundaries.sections || visionBoundaries.sections.length === 0) {
-    return htmlSections;
-  }
-
-  const mergedSections: MutableSection[] = [...htmlSections];
-  let addedVisionSections = 0;
-
-  for (const visionSection of visionBoundaries.sections) {
-    const visionStartY = visionSection.startY;
-    const visionEndY = visionSection.endY;
-    const visionHeight = visionEndY - visionStartY;
-
-    if (visionHeight <= 0) {
-      continue;
-    }
-
-    // 既存セクションとの重複チェック
-    let hasOverlap = false;
-    let bestOverlapIndex = -1;
-    let bestOverlapRatio = 0;
-
-    for (let i = 0; i < mergedSections.length; i++) {
-      const htmlSection = mergedSections[i];
-      if (!htmlSection?.position) {
-        continue;
-      }
-
-      const htmlStartY = htmlSection.position.startY;
-      const htmlEndY = htmlSection.position.endY;
-
-      // 重複領域を計算
-      const overlapStartY = Math.max(visionStartY, htmlStartY);
-      const overlapEndY = Math.min(visionEndY, htmlEndY);
-      const overlapHeight = Math.max(0, overlapEndY - overlapStartY);
-
-      // 重複率を計算（両方向で確認）
-      const overlapRatioVision = overlapHeight / visionHeight;
-      const overlapRatioHtml = overlapHeight / (htmlEndY - htmlStartY);
-      const maxOverlapRatio = Math.max(overlapRatioVision, overlapRatioHtml);
-
-      if (maxOverlapRatio > 0.5) {
-        hasOverlap = true;
-        if (maxOverlapRatio > bestOverlapRatio) {
-          bestOverlapRatio = maxOverlapRatio;
-          bestOverlapIndex = i;
-        }
-      }
-    }
-
-    if (hasOverlap && bestOverlapIndex >= 0) {
-      // 既存セクションと重複: 信頼度をブースト
-      const existingSection = mergedSections[bestOverlapIndex];
-      if (existingSection) {
-        // Vision検出で確認されたので信頼度を上げる（最大15%ブースト）
-        const boostAmount = Math.min(0.15, visionSection.confidence * 0.2);
-        existingSection.confidence = Math.min(1, existingSection.confidence + boostAmount);
-
-        // セクションタイプがunknownの場合はVisionの結果で更新
-        if (existingSection.type === "unknown" && visionSection.type !== "unknown") {
-          existingSection.type = visionSection.type;
-        }
-      }
-    } else {
-      // 新規Vision専用セクションとして追加
-      const newSection: MutableSection = {
-        id: `vision-${addedVisionSections}`,
-        type: visionSection.type || "unknown",
-        positionIndex: mergedSections.length,
-        confidence: visionSection.confidence * 0.85, // Vision検出は若干低めに設定
-        position: {
-          startY: visionStartY,
-          endY: visionEndY,
-          height: visionHeight,
-        },
-        visionFeatures: {
-          success: true,
-          features: [
-            {
-              type: "section_boundaries",
-              confidence: visionSection.confidence,
-              description: `Vision-detected ${visionSection.type} section`,
-            },
-          ],
-          processingTimeMs: 0,
-          modelName: "llama3.2-vision",
-        },
-      };
-
-      mergedSections.push(newSection);
-      addedVisionSections++;
-    }
-  }
-
-  // 位置インデックスを再計算（Y座標順にソート）
-  mergedSections.sort((a, b) => {
-    const aStartY = a.position?.startY ?? 0;
-    const bStartY = b.position?.startY ?? 0;
-    return aStartY - bStartY;
-  });
-
-  mergedSections.forEach((section, index) => {
-    section.positionIndex = index;
-  });
-
-  return mergedSections;
+/** テスト用の境界データ（`type` は省略可）/ Boundary data for tests */
+function boundaries(sections: BoundaryInput[]): AdapterBoundaries {
+  return { type: "section_boundaries", sections };
 }
 
 // =========================================
@@ -219,19 +66,29 @@ describe("layout-handler", () => {
           },
         ];
 
-        const result = mergeVisionDetectedSections(htmlSections, { sections: [] });
+        const result = mergeVisionDetectedSections(htmlSections, boundaries([]));
         expect(result).toEqual(htmlSections);
       });
 
-      it("should handle empty htmlSections with vision boundaries", () => {
+      it("adds nothing to empty htmlSections from an unmeasured vision boundary", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9 },
+        ]);
+
+        const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
+        expect(result.length).toBe(0);
+      });
+
+      it("adds a measured vision boundary to empty htmlSections", () => {
+        const htmlSections: MutableSection[] = [];
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(1);
-        expect(result[0].type).toBe("hero");
+        expect(result[0]!.type).toBe("hero");
       });
     });
 
@@ -239,7 +96,7 @@ describe("layout-handler", () => {
     // 2. Vision専用セクション追加テスト
     // =========================================
     describe("Vision-Only Section Addition", () => {
-      it("should add vision-detected section when no overlap with HTML sections", () => {
+      it("does not add an unmeasured vision section when no overlap (ADR-0056)", () => {
         const htmlSections: MutableSection[] = [
           {
             id: "section-1",
@@ -250,47 +107,66 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "feature", startY: 600, endY: 1100, confidence: 0.85 }],
-        };
+        // 現行の Vision adapter の y は index × 300 の推定値 / current adapters return index × 300
+        const visionBoundaries = boundaries([
+          { type: "feature", startY: 600, endY: 1100, confidence: 0.85 },
+        ]);
+
+        const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
+        expect(result.length).toBe(1);
+        expect(result[0]!.id).toBe("section-1");
+      });
+
+      it("adds a measured vision section when no overlap with HTML sections", () => {
+        const htmlSections: MutableSection[] = [
+          {
+            id: "section-1",
+            type: "hero",
+            positionIndex: 0,
+            confidence: 0.8,
+            position: { startY: 0, endY: 500, height: 500 },
+          },
+        ];
+
+        const visionBoundaries = boundaries([
+          { type: "feature", startY: 600, endY: 1100, confidence: 0.85, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(2);
-        expect(result[1].type).toBe("feature");
-        expect(result[1].position?.startY).toBe(600);
+        expect(result[1]!.type).toBe("feature");
+        expect(result[1]!.position?.startY).toBe(600);
       });
 
       it("should apply 0.85 confidence multiplier to vision-detected sections", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 1.0 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 1.0, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].confidence).toBe(0.85); // 1.0 * 0.85
+        expect(result[0]!.confidence).toBe(0.85); // 1.0 * 0.85
       });
 
       it("should add visionFeatures to vision-detected sections", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "cta", startY: 0, endY: 300, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "cta", startY: 0, endY: 300, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].visionFeatures).toBeDefined();
-        expect(result[0].visionFeatures?.success).toBe(true);
-        expect(result[0].visionFeatures?.modelName).toBe("llama3.2-vision");
+        expect(result[0]!.visionFeatures).toBeDefined();
+        expect(result[0]!.visionFeatures?.success).toBe(true);
+        expect(result[0]!.visionFeatures?.modelName).toBe("llama3.2-vision");
       });
 
       it("should add multiple vision-detected sections", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            { type: "hero", startY: 0, endY: 500, confidence: 0.9 },
-            { type: "feature", startY: 500, endY: 1000, confidence: 0.85 },
-            { type: "cta", startY: 1000, endY: 1300, confidence: 0.88 },
-          ],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+          { type: "feature", startY: 500, endY: 1000, confidence: 0.85, measured: true },
+          { type: "cta", startY: 1000, endY: 1300, confidence: 0.88, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(3);
@@ -312,13 +188,13 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 50, endY: 450, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 50, endY: 450, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(1); // Should not add new section
-        expect(result[0].confidence).toBeGreaterThan(0.7); // Confidence boosted
+        expect(result[0]!.confidence).toBeGreaterThan(0.7); // Confidence boosted
       });
 
       it("should cap confidence boost at 0.15", () => {
@@ -332,14 +208,14 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 1.0 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 1.0, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         // Boost = min(0.15, 1.0 * 0.2) = 0.15
         // New confidence = min(1, 0.9 + 0.15) = 1.0
-        expect(result[0].confidence).toBeLessThanOrEqual(1);
+        expect(result[0]!.confidence).toBeLessThanOrEqual(1);
       });
 
       it("should update unknown type to vision-detected type on overlap", () => {
@@ -353,12 +229,12 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].type).toBe("hero"); // Type updated from 'unknown' to 'hero'
+        expect(result[0]!.type).toBe("hero"); // Type updated from 'unknown' to 'hero'
       });
 
       it("should NOT update non-unknown type on overlap", () => {
@@ -372,15 +248,15 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].type).toBe("feature"); // Type preserved
+        expect(result[0]!.type).toBe("feature"); // Type preserved
       });
 
-      it("should add new section when overlap is <=50%", () => {
+      it("does not add an unmeasured section when overlap is <=50%", () => {
         const htmlSections: MutableSection[] = [
           {
             id: "section-1",
@@ -391,15 +267,36 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            // Only 200px overlap (40% of vision section, 40% of HTML section)
-            { type: "feature", startY: 300, endY: 800, confidence: 0.85 },
-          ],
-        };
+        const visionBoundaries = boundaries([
+          // Only 200px overlap (40% of vision section, 40% of HTML section)
+          { type: "feature", startY: 300, endY: 800, confidence: 0.85 },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result.length).toBe(2); // New section added
+        expect(result.length).toBe(1); // No section without a measured y
+      });
+
+      // TDA L-2: 推定の y（index × 300）で実測の位置と重ねない
+      // TDA L-2: an estimated y (index × 300) is never compared against measured positions
+      it("does not boost or replace the type from an unmeasured overlapping boundary", () => {
+        const htmlSections: MutableSection[] = [
+          {
+            id: "section-1",
+            type: "unknown",
+            positionIndex: 0,
+            confidence: 0.5,
+            position: { startY: 0, endY: 500, height: 500 },
+          },
+        ];
+
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9 },
+        ]);
+
+        const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
+        expect(result).toHaveLength(1);
+        expect(result[0]!.type).toBe("unknown");
+        expect(result[0]!.confidence).toBe(0.5);
       });
     });
 
@@ -418,13 +315,13 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].position?.startY).toBe(0); // hero comes first
-        expect(result[1].position?.startY).toBe(1000); // footer comes second
+        expect(result[0]!.position?.startY).toBe(0); // hero comes first
+        expect(result[1]!.position?.startY).toBe(1000); // footer comes second
       });
 
       it("should update positionIndex after sorting", () => {
@@ -438,13 +335,13 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "hero", startY: 0, endY: 500, confidence: 0.9 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 0, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].positionIndex).toBe(0);
-        expect(result[1].positionIndex).toBe(1);
+        expect(result[0]!.positionIndex).toBe(0);
+        expect(result[1]!.positionIndex).toBe(1);
       });
 
       it("should handle sections without position info", () => {
@@ -458,14 +355,14 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "feature", startY: 500, endY: 1000, confidence: 0.85 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "feature", startY: 500, endY: 1000, confidence: 0.85, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(2);
         // Section without position treated as startY: 0
-        expect(result[0].positionIndex).toBe(0);
+        expect(result[0]!.positionIndex).toBe(0);
       });
     });
 
@@ -475,12 +372,10 @@ describe("layout-handler", () => {
     describe("Edge Cases", () => {
       it("should skip vision sections with zero or negative height", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            { type: "hero", startY: 100, endY: 100, confidence: 0.9 }, // Zero height
-            { type: "feature", startY: 500, endY: 400, confidence: 0.85 }, // Negative height
-          ],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 100, endY: 100, confidence: 0.9 }, // Zero height
+          { type: "feature", startY: 500, endY: 400, confidence: 0.85 }, // Negative height
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         expect(result.length).toBe(0);
@@ -488,22 +383,22 @@ describe("layout-handler", () => {
 
       it("should handle vision section with unknown type", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "unknown", startY: 0, endY: 500, confidence: 0.7 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "unknown", startY: 0, endY: 500, confidence: 0.7, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].type).toBe("unknown");
+        expect(result[0]!.type).toBe("unknown");
       });
 
       it("should handle vision section with empty type", () => {
         const htmlSections: MutableSection[] = [];
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [{ type: "", startY: 0, endY: 500, confidence: 0.7 }],
-        };
+        const visionBoundaries = boundaries([
+          { type: "", startY: 0, endY: 500, confidence: 0.7, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
-        expect(result[0].type).toBe("unknown"); // Falls back to 'unknown'
+        expect(result[0]!.type).toBe("unknown"); // Falls back to 'unknown'
       });
 
       it("should prefer best overlap when multiple HTML sections overlap", () => {
@@ -524,12 +419,10 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            // Overlaps both: 200px with section-1, 300px with section-2
-            { type: "hero", startY: 200, endY: 500, confidence: 0.9 },
-          ],
-        };
+        const visionBoundaries = boundaries([
+          // Overlaps both: 200px with section-1, 300px with section-2
+          { type: "hero", startY: 200, endY: 500, confidence: 0.9, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
         // Should boost section-2 (better overlap) and update its type
@@ -568,16 +461,14 @@ describe("layout-handler", () => {
           },
         ];
 
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            { type: "navigation", startY: 0, endY: 80, confidence: 0.9 },
-            { type: "hero", startY: 80, endY: 580, confidence: 0.88 },
-            { type: "feature", startY: 600, endY: 1200, confidence: 0.85 },
-            { type: "testimonial", startY: 1200, endY: 1600, confidence: 0.82 },
-            { type: "cta", startY: 1600, endY: 1900, confidence: 0.87 },
-            { type: "footer", startY: 2000, endY: 2200, confidence: 0.92 },
-          ],
-        };
+        const visionBoundaries = boundaries([
+          { type: "navigation", startY: 0, endY: 80, confidence: 0.9, measured: true },
+          { type: "hero", startY: 80, endY: 580, confidence: 0.88, measured: true },
+          { type: "feature", startY: 600, endY: 1200, confidence: 0.85 },
+          { type: "testimonial", startY: 1200, endY: 1600, confidence: 0.82 },
+          { type: "cta", startY: 1600, endY: 1900, confidence: 0.87 },
+          { type: "footer", startY: 2000, endY: 2200, confidence: 0.92, measured: true },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
 
@@ -589,20 +480,20 @@ describe("layout-handler", () => {
         const hero = result.find((s) => s.id === "unknown-1");
         expect(hero?.type).toBe("hero");
 
-        // Feature, testimonial, cta added
-        expect(result.some((s) => s.type === "feature")).toBe(true);
-        expect(result.some((s) => s.type === "testimonial")).toBe(true);
-        expect(result.some((s) => s.type === "cta")).toBe(true);
+        // Feature, testimonial, cta have no measured y and are not added (ADR-0056)
+        expect(result.some((s) => s.type === "feature")).toBe(false);
+        expect(result.some((s) => s.type === "testimonial")).toBe(false);
+        expect(result.some((s) => s.type === "cta")).toBe(false);
 
         // Footer boosted
         const footer = result.find((s) => s.id === "footer-1");
         expect(footer?.confidence).toBeGreaterThan(0.9);
 
-        // Total sections increased
-        expect(result.length).toBeGreaterThan(3);
+        // Only the HTML sections remain
+        expect(result.length).toBe(3);
       });
 
-      it("should double section count when Vision detects sections missed by HTML", () => {
+      it("does not add sections Vision found without a measured y", () => {
         // Simulate scenario where HTML only detects 2 sections
         const htmlSections: MutableSection[] = [
           {
@@ -622,20 +513,18 @@ describe("layout-handler", () => {
         ];
 
         // Vision detects 4 additional sections
-        const visionBoundaries: SectionBoundariesData = {
-          sections: [
-            { type: "hero", startY: 100, endY: 600, confidence: 0.9 },
-            { type: "feature", startY: 600, endY: 1200, confidence: 0.85 },
-            { type: "testimonial", startY: 1200, endY: 1600, confidence: 0.82 },
-            { type: "cta", startY: 1600, endY: 2000, confidence: 0.88 },
-          ],
-        };
+        const visionBoundaries = boundaries([
+          { type: "hero", startY: 100, endY: 600, confidence: 0.9 },
+          { type: "feature", startY: 600, endY: 1200, confidence: 0.85 },
+          { type: "testimonial", startY: 1200, endY: 1600, confidence: 0.82 },
+          { type: "cta", startY: 1600, endY: 2000, confidence: 0.88 },
+        ]);
 
         const result = mergeVisionDetectedSections(htmlSections, visionBoundaries);
 
-        // Original 2 + Vision 4 = 6 sections (more than doubled)
-        expect(result.length).toBeGreaterThanOrEqual(4); // At least doubled
-        expect(result.length).toBe(6);
+        // 推定の y しか無い Vision 境界は追加しない / Vision boundaries with estimated y are not added
+        expect(result.length).toBe(2);
+        expect(result.map((s) => s.id)).toEqual(["nav-1", "footer-1"]);
       });
     });
   });

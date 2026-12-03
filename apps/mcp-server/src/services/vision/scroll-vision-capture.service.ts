@@ -18,6 +18,7 @@
  * @module services/vision/scroll-vision-capture.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { validateExternalUrl } from "../../utils/url-validator.js";
@@ -284,17 +285,12 @@ export async function captureScrollPositions(
     } else {
       browser = await launchChromium({
         headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-        ],
+        args: ["--disable-dev-shm-usage", "--disable-gpu"],
       });
     }
 
     // 新しいコンテキスト作成
-    context = await browser.newContext({
+    context = await newLeasedContext(browser, {
       viewport,
       userAgent: browserUserAgent(browser),
       javaScriptEnabled: true,

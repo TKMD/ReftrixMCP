@@ -30,7 +30,7 @@ describeSlackPayloadContract({
   jobId: "notify",
   title: "Reftrix CI",
   commitFence: "`",
-  commitSource:
-    "${{ github.event.head_commit.message || github.event.pull_request.title || 'N/A' }}",
+  // CO-R2-63: the free text reaches the payload step only after the sanitize step
+  commitSource: "${{ steps.sanitize.outputs.sanitized }}",
   fieldCount: 9,
 });

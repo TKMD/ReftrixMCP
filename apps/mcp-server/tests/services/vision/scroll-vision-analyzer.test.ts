@@ -44,8 +44,10 @@ vi.mock("../../../src/utils/logger.js", () => ({
 
 import {
   analyzeScrollCaptures,
+  SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT,
   type ScrollVisionResult,
 } from "../../../src/services/vision/scroll-vision.analyzer.js";
+import { VisionAnalysisError } from "../../../src/services/vision/vision.errors.js";
 import type { ScrollCapture } from "../../../src/services/vision/scroll-vision-capture.service.js";
 
 // =============================================================================
@@ -203,7 +205,8 @@ describe("analyzeScrollCaptures", () => {
       // LlamaVisionAdapter.analyzeJSON は Buffer を直接受け取る
       expect(mockAnalyzeJSON).toHaveBeenCalledWith(
         screenshotData,
-        expect.stringContaining("scroll position")
+        expect.stringContaining("scroll position"),
+        { onAttempt: undefined }
       );
     });
 
@@ -214,8 +217,21 @@ describe("analyzeScrollCaptures", () => {
 
       expect(mockAnalyzeJSON).toHaveBeenCalledWith(
         expect.any(Buffer),
-        expect.stringContaining("1234px")
+        expect.stringContaining("1234px"),
+        { onAttempt: undefined }
       );
+    });
+
+    it("passes onAttempt to every capture's Vision call (per-attempt job progress)", async () => {
+      const onAttempt = vi.fn();
+      const captures: ScrollCapture[] = [createTestCapture(), createTestCapture()];
+
+      await analyzeScrollCaptures(captures, { onAttempt });
+
+      expect(mockAnalyzeJSON).toHaveBeenCalledTimes(2);
+      for (const call of mockAnalyzeJSON.mock.calls) {
+        expect(call[2]).toEqual({ onAttempt });
+      }
     });
   });
 
@@ -581,5 +597,108 @@ describe("analyzeScrollCaptures", () => {
       // isAvailableは呼ばれるが、analyzeJSONは呼ばれない
       expect(mockAnalyzeJSON).not.toHaveBeenCalled();
     });
+  });
+});
+
+// =============================================================================
+// 連続タイムアウトでの打ち切り / Circuit breaker on consecutive timeouts
+// =============================================================================
+
+describe("analyzeScrollCaptures circuit breaker", () => {
+  const timeoutError = (): VisionAnalysisError =>
+    new VisionAnalysisError("Request timeout after 600000ms", "TIMEOUT", true);
+  const captures = (n: number): ScrollCapture[] =>
+    Array.from({ length: n }, (_, i) => createTestCapture({ scrollY: i * 500, sectionIndex: i }));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockIsAvailable.mockResolvedValue(true);
+    mockAnalyzeJSON.mockReset();
+  });
+
+  it("uses a limit of 2 consecutive timeouts", () => {
+    expect(SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT).toBe(2);
+  });
+
+  it("skips the remaining captures after 2 consecutive timeouts and keeps earlier results", async () => {
+    mockAnalyzeJSON
+      .mockResolvedValueOnce(createAdapterResult())
+      .mockRejectedValueOnce(timeoutError())
+      .mockRejectedValueOnce(timeoutError())
+      .mockResolvedValue(createAdapterResult());
+    const onProgress = vi.fn();
+
+    const result = await analyzeScrollCaptures(captures(6), { onProgress });
+
+    expect(mockAnalyzeJSON).toHaveBeenCalledTimes(3);
+    expect(result.analyzedCount).toBe(1);
+    expect(result.captureCount).toBe(6);
+    expect(onProgress).toHaveBeenNthCalledWith(3, 3, 6);
+  });
+
+  it("reports the stop in the result and moves progress to the end", async () => {
+    mockAnalyzeJSON
+      .mockResolvedValueOnce(createAdapterResult())
+      .mockRejectedValueOnce(timeoutError())
+      .mockRejectedValueOnce(timeoutError());
+    const onProgress = vi.fn();
+
+    const result = await analyzeScrollCaptures(captures(6), { onProgress });
+
+    expect(result.stoppedEarly).toEqual({ reason: "consecutive_timeouts", skippedCaptures: 3 });
+    expect(onProgress).toHaveBeenLastCalledWith(6, 6);
+  });
+
+  it("leaves stoppedEarly unset when every capture is analysed", async () => {
+    mockAnalyzeJSON.mockResolvedValue(createAdapterResult());
+    const onProgress = vi.fn();
+
+    const result = await analyzeScrollCaptures(captures(3), { onProgress });
+
+    expect(result.stoppedEarly).toBeUndefined();
+    expect(onProgress).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves stoppedEarly unset when the last captures time out (nothing left to skip)", async () => {
+    mockAnalyzeJSON.mockRejectedValue(timeoutError());
+
+    const result = await analyzeScrollCaptures(captures(2));
+
+    expect(result.stoppedEarly).toBeUndefined();
+  });
+
+  it("stops after 2 captures when every capture times out", async () => {
+    mockAnalyzeJSON.mockRejectedValue(timeoutError());
+
+    const result = await analyzeScrollCaptures(captures(20));
+
+    expect(mockAnalyzeJSON).toHaveBeenCalledTimes(2);
+    expect(result.analyzedCount).toBe(0);
+    expect(result.stoppedEarly).toEqual({ reason: "consecutive_timeouts", skippedCaptures: 18 });
+  });
+
+  it("does not trip on non-timeout failures", async () => {
+    mockAnalyzeJSON.mockRejectedValue(
+      new VisionAnalysisError("Ollama API error: Internal Server Error", "OLLAMA_UNAVAILABLE", true)
+    );
+
+    await analyzeScrollCaptures(captures(4));
+
+    expect(mockAnalyzeJSON).toHaveBeenCalledTimes(4);
+  });
+
+  it("resets the count when a capture in between succeeds or fails otherwise", async () => {
+    mockAnalyzeJSON
+      .mockRejectedValueOnce(timeoutError())
+      .mockResolvedValueOnce(createAdapterResult())
+      .mockRejectedValueOnce(timeoutError())
+      .mockRejectedValueOnce(new Error("Response does not contain valid JSON"))
+      .mockRejectedValueOnce(timeoutError())
+      .mockResolvedValue(createAdapterResult());
+
+    const result = await analyzeScrollCaptures(captures(6));
+
+    expect(mockAnalyzeJSON).toHaveBeenCalledTimes(6);
+    expect(result.analyzedCount).toBe(2);
   });
 });

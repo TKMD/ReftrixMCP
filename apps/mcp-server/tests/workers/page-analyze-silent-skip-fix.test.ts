@@ -320,7 +320,13 @@ describe("PR2: page-analyze-worker silent-skip fix", () => {
       const match = workerSource.match(/async function updateEmbeddingBackfillStatus[\s\S]*?\n\}/);
       expect(match).not.toBeNull();
       expect(match![0]).toMatch(/prisma\.webPage\.update/);
-      expect(match![0]).toMatch(/embeddingBackfillStatus:\s*status/);
+      // The data object comes from buildNewRunBackfillStatusData (new-run retry reset).
+      expect(match![0]).toMatch(/buildNewRunBackfillStatusData\(status,/);
+      const helperSource = fs.readFileSync(
+        path.resolve(__dirname, "../../src/workers/phases/backfill-status-update.ts"),
+        "utf-8"
+      );
+      expect(helperSource).toMatch(/embeddingBackfillStatus:\s*status/);
     });
 
     it("DB 更新失敗が非致命的で warn ログのみ出力すること / DB failure is non-fatal (warn only)", () => {

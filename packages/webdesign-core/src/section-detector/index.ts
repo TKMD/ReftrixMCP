@@ -23,6 +23,9 @@ import type {
   PositionInfo,
   ButtonType,
   SectionClassificationRule,
+  SectionDetectOptions,
+  SectionMeasuredGeometry,
+  MeasuredRect,
 } from "../types/section.types";
 import {
   ARIA_LANDMARK_ROLES,
@@ -33,6 +36,23 @@ import {
 // CSS identifier escape SSOT (W6 Issue A PR-2 / F-M-01, SEC `019ef01e`).
 // id/class token を selector に埋める際の唯一の escape 実装。inline 再実装禁止。
 import { escapeCssIdentifier } from "@reftrixmcp/core";
+import { joinFooterNeighbours } from "./footer-join";
+import {
+  DEFAULT_MEASURED_VIEWPORT,
+  NON_SECTION_TAGS,
+  bandSplitTargets,
+  bandSelector,
+  collectVisualBlocks,
+  isSectionSized,
+  measuredViewport,
+  rectOf,
+  resolveNestedCandidates,
+  splitInnerBands,
+  type InnerBand,
+} from "./candidates";
+import { GALLERY_NAMED_MIN_CONFIDENCE, namesGallery } from "./gallery-name";
+import { sectionLabelHeading } from "./section-label";
+import { classTokens, lookupHeading, lookupTokens, withoutHookClasses } from "./vocabulary";
 
 // Type alias for Cheerio elements
 type CheerioElement = cheerio.Cheerio<DomElement>;
@@ -49,8 +69,10 @@ const CLASSIFICATION_RULES: SectionClassificationRule[] = [
   {
     name: "hero-class",
     targetType: "hero",
-    classPatterns: [/hero/i, /banner/i, /jumbotron/i, /masthead/i],
-    idPatterns: [/hero/i, /banner/i],
+    // ADR-0056 Amendment 2: "banner" は hero と即断しない（日本語サイトのバナー枠はリンクの帯）
+    // "banner" no longer means hero by itself (banner tiles are link bands on many sites)
+    classPatterns: [/hero/i, /jumbotron/i, /masthead/i],
+    idPatterns: [/hero/i],
     baseConfidence: 0.85,
   },
   {
@@ -76,7 +98,9 @@ const CLASSIFICATION_RULES: SectionClassificationRule[] = [
   {
     name: "navigation-class",
     targetType: "navigation",
-    classPatterns: [/nav/i, /menu/i, /navigation/i, /navbar/i, /header/i],
+    // ADR-0056 Amendment 2: /header/i を外した（p-card__header・section-header は navigation ではない）
+    // /header/i removed (p-card__header, section-header are not navigation)
+    classPatterns: [/nav/i, /menu/i, /navigation/i, /navbar/i],
     baseConfidence: 0.8,
   },
   // Feature detection rules (P1-1: ID属性強化)
@@ -780,32 +804,42 @@ function classifySectionType(
   _$: CheerioAPI,
   content: SectionContent,
   position: PositionInfo,
-  options: Required<SectionDetectorOptions>
+  options: Required<SectionDetectorOptions>,
+  allowed: (type: SectionType) => boolean,
+  labelHeading: string
 ): { type: SectionType; confidence: number } {
   const tagName = ($el.prop("tagName") || "").toLowerCase();
   const id = $el.attr("id") || "";
-  const classList = $el.attr("class") || "";
+  // 状態・振る舞いのクラス（`logo_change_trigger` など）は部分一致の規則にも使わない（Amendment 9）
+  // Hook classes (e.g. `logo_change_trigger`) are not matched by the substring rules either (Amendment 9)
+  const classList = withoutHookClasses($el.attr("class") || "");
   const role = $el.attr("role") || "";
 
-  let bestType: SectionType = "unknown";
+  let bestType = "unknown" as SectionType;
   let bestConfidence = 0;
+  // 許されない型（位置の条件を満たさない hero / footer / navigation など）は採らない
+  // Disallowed types (hero / footer / navigation failing their position rules) are never taken
+  const propose = (type: SectionType, confidence: number): void => {
+    if (allowed(type)) {
+      bestType = type;
+      bestConfidence = confidence;
+    }
+  };
 
   // Special case: role="banner" + hero class patterns → hero (not navigation)
   // WAI-ARIA banner role is often used with hero sections in modern web design
-  const heroClassPatterns = [/hero/i, /banner/i, /jumbotron/i, /masthead/i];
+  const heroClassPatterns = [/hero/i, /jumbotron/i, /masthead/i];
   const hasHeroClass = heroClassPatterns.some((p) => p.test(classList));
   const hasHeroId = /hero/i.test(id);
 
   if (role === "banner" && (hasHeroClass || hasHeroId)) {
     // Hero class + banner role = hero section with high confidence
-    bestType = "hero";
-    bestConfidence = 0.92;
+    propose("hero", 0.92);
   } else if (options.detectLandmarks && role) {
     // Check ARIA landmarks (standard behavior)
     const mapping = SECTION_TYPE_MAPPINGS[role];
     if (mapping && mapping.confidence > bestConfidence) {
-      bestType = mapping.sectionType;
-      bestConfidence = mapping.confidence;
+      propose(mapping.sectionType, mapping.confidence);
     }
   }
 
@@ -813,8 +847,7 @@ function classifySectionType(
   if (options.detectSemanticTags) {
     const mapping = SECTION_TYPE_MAPPINGS[tagName];
     if (mapping && mapping.confidence > bestConfidence) {
-      bestType = mapping.sectionType;
-      bestConfidence = mapping.confidence;
+      propose(mapping.sectionType, mapping.confidence);
     }
   }
 
@@ -919,8 +952,7 @@ function classifySectionType(
 
     // Update best match
     if (ruleMatches && ruleConfidence > bestConfidence) {
-      bestType = rule.targetType;
-      bestConfidence = Math.min(ruleConfidence, 1);
+      propose(rule.targetType, Math.min(ruleConfidence, 1));
     }
   }
 
@@ -933,8 +965,7 @@ function classifySectionType(
   ) {
     // Copyright text is a strong indicator of footer, override other types
     if (bestType === "unknown" || bestConfidence < 0.8) {
-      bestType = "footer";
-      bestConfidence = Math.max(bestConfidence, 0.75);
+      propose("footer", Math.max(bestConfidence, 0.75));
     }
   }
 
@@ -945,15 +976,13 @@ function classifySectionType(
       'input[type="email"], textarea, input[name*="email"], input[name*="message"]'
     ).length;
     if (contactIndicators > 0) {
-      bestType = "contact";
-      bestConfidence = Math.max(bestConfidence, 0.75);
+      propose("contact", Math.max(bestConfidence, 0.75));
     }
   }
 
   // Special case: Blockquote indicates testimonial
   if ($el.find("blockquote").length > 0 && bestType === "unknown") {
-    bestType = "testimonial";
-    bestConfidence = Math.max(bestConfidence, 0.7);
+    propose("testimonial", Math.max(bestConfidence, 0.7));
   }
 
   // =========================================
@@ -963,26 +992,8 @@ function classifySectionType(
   // This is important because pricing sections often have multiple price cards
   const sectionText = $el.text();
 
-  // Comprehensive price pattern detection (supports $, ¥, 円, /月, /mo, etc.)
-  const pricePatterns = [
-    /\$[\d,]+/, // $99, $1,000
-    /¥[\d,]+/, // ¥9,800
-    /￥[\d,]+/, // ￥9,800 (fullwidth)
-    /[\d,]+円/, // 9,800円
-    /\/月/, // /月 (Japanese monthly)
-    /\/mo(nth)?/i, // /mo, /month
-    /\/年/, // /年 (Japanese yearly)
-    /\/year/i, // /year
-    /per\s*(月|month|年|year)/i, // per month, per 月
-    /月額/, // 月額 (monthly fee)
-    /年額/, // 年額 (yearly fee)
-  ];
-
-  const hasPriceContent = pricePatterns.some((p) => p.test(sectionText));
-  const priceMatchCount = pricePatterns.reduce((count, p) => {
-    const matches = sectionText.match(new RegExp(p.source, "gi"));
-    return count + (matches ? matches.length : 0);
-  }, 0);
+  const hasPriceContent = PRICE_PATTERNS.some((p) => p.test(sectionText));
+  const priceMatchCount = countPriceMentions(sectionText);
 
   // Pricing detection: Multiple price mentions + grid structure = pricing section
   if (hasPriceContent && priceMatchCount >= 2) {
@@ -992,14 +1003,12 @@ function classifySectionType(
     if (hasChildGrid || hasPricingClass) {
       // Strong pricing indicators: price content + grid layout
       if (bestConfidence < 0.78) {
-        bestType = "pricing";
-        bestConfidence = 0.78;
+        propose("pricing", 0.78);
       }
     } else if (priceMatchCount >= 3) {
       // Multiple price mentions without grid = likely pricing
       if (bestConfidence < 0.72) {
-        bestType = "pricing";
-        bestConfidence = 0.72;
+        propose("pricing", 0.72);
       }
     }
   }
@@ -1026,13 +1035,11 @@ function classifySectionType(
       // 3+ heading+paragraph combinations suggest a feature section
       if (childHeadings >= 3 && childParagraphs >= 3) {
         if (bestConfidence < 0.7) {
-          bestType = "feature";
-          bestConfidence = 0.7;
+          propose("feature", 0.7);
         }
       } else if (hasFeaturePattern && childHeadings >= 2) {
         if (bestConfidence < 0.7) {
-          bestType = "feature";
-          bestConfidence = 0.7;
+          propose("feature", 0.7);
         }
       }
     }
@@ -1050,8 +1057,7 @@ function classifySectionType(
 
     // Lowered threshold: 2+ h3/h4 with corresponding paragraphs = likely feature cards
     if ((h3Count >= 2 || h4Count >= 2) && pCount >= 2 && bestType === "unknown") {
-      bestType = "feature";
-      bestConfidence = Math.max(bestConfidence, 0.6);
+      propose("feature", Math.max(bestConfidence, 0.6));
     }
   }
 
@@ -1060,8 +1066,9 @@ function classifySectionType(
   // =========================================
   // When type is still unknown, analyze heading text for section type hints
   if (bestType === "unknown" || bestConfidence < 0.55) {
-    const headingTexts = content.headings.map((h) => h.text.toLowerCase());
-    const allHeadingText = headingTexts.join(" ");
+    // 題名として読める見出しだけを見る（全見出しの語を寄せ集めると記事の題名が当たる、Amendment 9）
+    // Only the heading that names the section (pooling every heading hits article titles; Amendment 9)
+    const allHeadingText = labelHeading.toLowerCase();
 
     // Map heading text keywords to section types
     const HEADING_TYPE_MAP: Array<{ patterns: RegExp; type: SectionType; confidence: number }> = [
@@ -1140,8 +1147,7 @@ function classifySectionType(
 
     for (const mapping of HEADING_TYPE_MAP) {
       if (mapping.patterns.test(allHeadingText) && mapping.confidence > bestConfidence) {
-        bestType = mapping.type;
-        bestConfidence = mapping.confidence;
+        propose(mapping.type, mapping.confidence);
         break;
       }
     }
@@ -1152,9 +1158,11 @@ function classifySectionType(
   // =========================================
   // Parse hyphenated class names for semantic hints (e.g., "about-section", "team-grid")
   if (bestType === "unknown" || bestConfidence < 0.6) {
-    const allClassesAndId = (classList + " " + id).toLowerCase();
-    // Tokenize: split by spaces, hyphens, underscores, dots
-    const tokens = allClassesAndId.split(/[\s\-_./]+/).filter((t) => t.length > 2);
+    // トークンは新しい語の表と同じ分け方にする（状態・振る舞いのクラスは語にしない。`logo_change_trigger`
+    // を partners にしない、ADR-0056 Amendment 9）
+    // Tokenised like the word table (state / behaviour hook classes are not words, so
+    // `logo_change_trigger` is not partners; ADR-0056 Amendment 9)
+    const tokens = classTokens(classList, id).filter((t) => t.length > 2);
 
     const SEMANTIC_TOKEN_MAP: Array<{ tokens: RegExp; type: SectionType; confidence: number }> = [
       { tokens: /^(hero|banner|masthead|jumbotron)$/i, type: "hero", confidence: 0.7 },
@@ -1180,14 +1188,13 @@ function classifySectionType(
       },
       { tokens: /^(subscribe|newsletter|follow|updates?)$/i, type: "subscribe", confidence: 0.68 },
       { tokens: /^(faq|questions?|accordion|help)$/i, type: "faq", confidence: 0.68 },
-      { tokens: /^(nav|navigation|menu|navbar|header)$/i, type: "navigation", confidence: 0.65 },
+      { tokens: /^(nav|navigation|menu|navbar)$/i, type: "navigation", confidence: 0.65 },
     ];
 
     for (const token of tokens) {
       for (const mapping of SEMANTIC_TOKEN_MAP) {
         if (mapping.tokens.test(token) && mapping.confidence > bestConfidence) {
-          bestType = mapping.type;
-          bestConfidence = mapping.confidence;
+          propose(mapping.type, mapping.confidence);
           break;
         }
       }
@@ -1205,8 +1212,7 @@ function classifySectionType(
 
     // Many links in list structure → likely navigation or footer
     if (linkCount >= 5 && ulOlCount >= 1) {
-      bestType = "navigation";
-      bestConfidence = 0.55;
+      propose("navigation", 0.55);
     }
   }
 
@@ -1259,8 +1265,7 @@ function classifySectionType(
       const h4Count = $el.find("h4").length;
 
       if (h3Count >= 2 || h4Count >= 2) {
-        bestType = "feature";
-        bestConfidence = 0.65;
+        propose("feature", 0.65);
       }
     }
 
@@ -1270,13 +1275,897 @@ function classifySectionType(
       const hasButton = content.buttons.length > 0;
 
       if (hasCTABackground && hasButton) {
-        bestType = "cta";
-        bestConfidence = 0.68;
+        propose("cta", 0.68);
       }
     }
   }
 
   return { type: bestType, confidence: bestConfidence };
+}
+
+// =========================================
+// Measured geometry helpers
+// =========================================
+
+/**
+ * 根要素の番号属性を読む（0 以上 7 桁以内の整数のみ）。
+ * Reads the root element's number attribute (non-negative integer, at most 7 digits).
+ */
+function readElementPid(
+  $el: CheerioAnyElement,
+  measuredGeometry: SectionMeasuredGeometry | undefined
+): number | undefined {
+  if (!measuredGeometry) return undefined;
+  const v = $el.attr(measuredGeometry.pidAttribute);
+  if (v === undefined || !/^\d{1,7}$/.test(v)) return undefined;
+  return Number(v);
+}
+
+/**
+ * 要素数から見積もるセクションの高さ（実測が無いときだけ使う）。
+ * Count-based section height estimate, used only without a measurement.
+ */
+function estimateSectionHeight(content: SectionContent): number {
+  return Math.max(
+    50,
+    content.headings.length * 40 +
+      content.paragraphs.length * 60 +
+      content.images.length * 200 +
+      content.buttons.length * 40
+  );
+}
+
+/**
+ * セクションの位置を決める。実測の矩形があればそれを使い、無ければ直前のセクションの
+ * 終わり（`cursorY`）から推定の高さで並べる。実測を渡したときは `measured` を必ず付ける。
+ * Resolves a section position: the measured rect when present, otherwise the estimate placed
+ * after the previous section (`cursorY`). With measured geometry `measured` is always set.
+ */
+function resolveSectionPosition(
+  content: SectionContent,
+  cursorY: number,
+  measuredGeometry: SectionMeasuredGeometry | undefined,
+  pid: number | undefined
+): PositionInfo {
+  const rect = measuredGeometry && pid !== undefined ? measuredGeometry.rects.get(pid) : undefined;
+  if (
+    rect &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.height) &&
+    rect.y >= 0 &&
+    rect.height > 0
+  ) {
+    return { startY: rect.y, endY: rect.y + rect.height, height: rect.height, measured: true };
+  }
+  const height = estimateSectionHeight(content);
+  const position: PositionInfo = { startY: cursorY, endY: cursorY + height, height };
+  if (measuredGeometry) {
+    position.measured = false;
+  }
+  return position;
+}
+
+/**
+ * 要素情報を作る（番号は実測と結合できるときだけ）。
+ * Builds the element info (the pid only when it can join a measurement).
+ */
+function buildElementInfo(
+  tagName: string,
+  selector: string,
+  classes: string[],
+  id: string | undefined,
+  pid: number | undefined,
+  band?: InnerBand
+): ElementInfo {
+  const element: ElementInfo = { tagName, selector, classes, id };
+  if (pid !== undefined) {
+    element.pid = pid;
+  }
+  if (band) {
+    // 帯は根の番号を引き継ぎ、selector は根の selector + 帯の番号（ADR-0056 Amendment 6）
+    // A band keeps the root pid; its selector is the root selector plus the band number
+    element.selector = bandSelector(selector, band.index);
+    element.band = { index: band.index, of: band.of };
+  }
+  return element;
+}
+
+/**
+ * セクションを作る単位。通常は候補の要素 1 つで、帯に分けたブロックは帯ごとに 1 つ（根の要素＋帯）。
+ * 内容・分類・snippet は `$content` から取る。通常は根の要素そのもので、帯は帯の子ノードの複製を
+ * 入れた包み。要素の素性（タグ・id・クラス・番号・selector）は常に根のもの。
+ * A unit to build one section from: normally one candidate element; a block split into bands
+ * yields one unit per band (the root element plus the band). Content, classification and snippet
+ * come from `$content`: the root element itself, or for a band a wrapper holding clones of the
+ * band's child nodes. The element identity (tag, id, classes, pid, selector) is always the root's.
+ */
+interface SectionUnit {
+  $root: CheerioAnyElement;
+  $content: CheerioAnyElement;
+  /** インラインスタイル（帯は持たない）/ Inline style (a band has none) */
+  styleAttr: string | undefined;
+  band?: InnerBand;
+}
+
+/**
+ * 帯の子ノードの複製を 1 つの包み（属性なしの div）に入れる。元の DOM は動かさない（番号属性は
+ * 複製に残る）。
+ * Puts clones of a band's child nodes into one attribute-less div wrapper; the original DOM is
+ * untouched (pid attributes stay on the clones).
+ */
+function wrapBandNodes($: CheerioAPI, nodes: readonly unknown[]): CheerioAnyElement {
+  const $wrap = $("<div></div>");
+  for (const node of nodes) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    $wrap.append($(node as any).clone());
+  }
+  return $wrap;
+}
+
+/**
+ * 帯に分ける対象（視覚的なブロック、またはそれを含む最も近い生き残った候補）のうち、帯に分けられる
+ * ものを帯の単位に展開する（実測があるときだけ）。
+ * Expands the band-split targets (a visual block, or the nearest surviving candidate containing
+ * it) that split into bands into one unit per band (measured geometry only).
+ */
+function expandBandUnits(
+  elements: readonly CheerioAnyElement[],
+  targetNodes: ReadonlySet<unknown>,
+  $: CheerioAPI,
+  geometry: SectionMeasuredGeometry | undefined
+): SectionUnit[] {
+  const units: SectionUnit[] = [];
+  for (const $el of elements) {
+    const node = $el.get(0);
+    const bands =
+      geometry && node !== undefined && targetNodes.has(node)
+        ? splitInnerBands($el, $, geometry)
+        : null;
+    if (!bands) {
+      units.push({ $root: $el, $content: $el, styleAttr: $el.attr("style") });
+      continue;
+    }
+    for (const band of bands) {
+      units.push({
+        $root: $el,
+        $content: wrapBandNodes($, band.nodes),
+        styleAttr: undefined,
+        band,
+      });
+    }
+  }
+  return units;
+}
+
+/**
+ * 単位の位置: 帯は帯の実測、それ以外は根の実測か推定。
+ * Position of a unit: a band's measurement; otherwise the root's measurement or the estimate.
+ */
+function unitPosition(
+  unit: SectionUnit,
+  content: SectionContent,
+  cursorY: number,
+  measuredGeometry: SectionMeasuredGeometry | undefined,
+  pid: number | undefined
+): PositionInfo {
+  return unit.band
+    ? bandPosition(unit.band)
+    : resolveSectionPosition(content, cursorY, measuredGeometry, pid);
+}
+
+/** 帯の位置（実測の根の x・幅は帯の矩形に使う）/ Position of a band */
+function bandPosition(info: InnerBand): PositionInfo {
+  return {
+    startY: info.startY,
+    endY: info.endY,
+    height: info.endY - info.startY,
+    measured: true,
+  };
+}
+
+/**
+ * 実測があるときは見た目の順（y）に並べ替える（同じ y は DOM 順のまま、sort は安定）。
+ * With measured geometry orders by rendered y (ties keep DOM order; the sort is stable).
+ */
+function orderByMeasuredY(
+  sections: DetectedSection[],
+  measuredGeometry: SectionMeasuredGeometry | undefined
+): void {
+  if (measuredGeometry) {
+    sections.sort((a, b) => a.position.startY - b.position.startY);
+  }
+}
+
+/**
+ * estimatedTop の分母。実測があれば文書の高さ（セクションの終わりより短ければそちら）。
+ * Denominator for estimatedTop: the measured document height (or the furthest section end).
+ */
+function pageHeightFor(
+  measuredGeometry: SectionMeasuredGeometry | undefined,
+  furthestEndY: number
+): number {
+  const documentHeight = measuredGeometry?.documentHeight;
+  if (documentHeight !== undefined && Number.isFinite(documentHeight) && documentHeight > 0) {
+    return Math.max(documentHeight, furthestEndY);
+  }
+  return furthestEndY > 0 ? furthestEndY : 1; // ゼロ除算防止 / avoid division by zero
+}
+
+// =========================================
+// Candidate selection and classification in context (ADR-0056 Amendment 2)
+// =========================================
+
+/**
+ * 候補にするクラス・id・data 属性のパターン。汎用の語（block / container / wrapper / module /
+ * component、`[data-component]` / `[data-block]`）は ADR-0056 Amendment 2 で外した。
+ * Class / id / data-attribute candidate patterns. Generic words (block / container / wrapper /
+ * module / component, `[data-component]` / `[data-block]`) were removed in ADR-0056 Amendment 2.
+ */
+const SECTION_CLASS_PATTERNS: readonly string[] = [
+  '[class*="section"]',
+  '[class*="hero"]',
+  '[class*="feature"]',
+  '[class*="cta"]',
+  '[class*="call-to-action"]',
+  '[class*="testimonial"]',
+  '[class*="pricing"]',
+  '[class*="about"]',
+  '[class*="contact"]',
+  '[class*="gallery"]',
+  '[class*="footer"]',
+  '[class*="bottom"]',
+  '[class*="banner"]',
+  '[class*="nav"]',
+  '[class*="review"]',
+  '[class*="portfolio"]',
+  '[id*="hero"]',
+  '[id*="feature"]',
+  '[id*="pricing"]',
+  '[id*="contact"]',
+  '[id*="about"]',
+  '[id*="gallery"]',
+  "[data-section]",
+  'div[class*="-section"]',
+  'div[class*="_section"]',
+];
+
+/** header を navigation とみなすリンク数の下限 / Min links for a header to be navigation */
+export const NAV_MIN_LINKS = 3;
+
+/** hero の最小の高さ（ビューポートの高さの割合）/ Min hero height (share of viewport height) */
+export const HERO_MIN_HEIGHT_RATIO = 0.4;
+
+/**
+ * カルーセル（スライダー）の hero の最小の高さ（ビューポートの高さの割合）。key visual を低い
+ * カルーセルで見せるページ向け（ADR-0056 Amendment 4）。
+ * Min height (share of viewport height) of a carousel hero, for pages whose key visual is a short
+ * carousel (ADR-0056 Amendment 4).
+ */
+export const HERO_CAROUSEL_MIN_HEIGHT_RATIO = 0.2;
+
+/** カルーセルを示すクラス語 / Class words marking a carousel */
+const CAROUSEL_TOKENS = /^(carousel|slider|slideshow|swiper|slick|splide|glide|flickity)$/;
+
+/** 子孫のカルーセルの印を数える高さ（セクションの高さの割合）/ Min descendant height share */
+export const CAROUSEL_MIN_SECTION_SHARE = 0.8;
+
+/** カルーセルの判定で見る子孫の数の上限 / Max descendants inspected for carousel markers */
+const CAROUSEL_SCAN_LIMIT = 200;
+
+/**
+ * クラス語・著作権表示から footer とみなす帯の開始（文書の高さの割合）。`<footer>` は位置に依らない。
+ * Start of the band (share of document height) where class words / copyright mean footer;
+ * a `<footer>` element counts anywhere.
+ */
+export const FOOTER_ZONE_START_RATIO = 0.8;
+
+/**
+ * 最上端の帯とみなす開始位置・高さの上限（ビューポートの高さの割合）。
+ * Max start and height (share of viewport height) of a top bar.
+ */
+export const NAV_TOP_BAR_MAX_START_RATIO = 0.05;
+export const NAV_TOP_BAR_MAX_HEIGHT_RATIO = 0.25;
+
+/** 同じ帯とみなす navigation の間隔（px）/ Gap (px) under which navigation bars are merged */
+export const NAV_BAND_GAP_PX = 8;
+
+/** オーバーレイを示す語（hero にしない）/ Overlay words (never hero) */
+const OVERLAY_TOKENS = /^(cookie|cookies|consent|gdpr|modal|dialog|popup|overlay|drawer|loader)$/;
+
+/** navigation を示す語 / Navigation words */
+const NAVIGATION_TOKENS = /^(nav|navi|navigation|navbar|gnav|globalnav|menu|header)$/;
+
+/** header / nav 要素・role・クラス語で navigation らしいか / Navigation-like by tag, role or words */
+function isNavigationLike($el: CheerioAnyElement): boolean {
+  const tag = String($el.prop("tagName") ?? "").toLowerCase();
+  const role = String($el.attr("role") ?? "").toLowerCase();
+  if (tag === "header" || tag === "nav" || role === "banner" || role === "navigation") return true;
+  return classTokens($el.attr("class") ?? "", $el.attr("id") ?? "").some((t) =>
+    NAVIGATION_TOKENS.test(t)
+  );
+}
+
+/** 要素の中のリンク数 / Number of links in an element */
+function countLinks($el: CheerioAnyElement, _$: CheerioAPI): number {
+  return $el.find("a").length;
+}
+
+/** 文書順に並べる / Sorts by document order */
+function sortByDocumentOrder(elements: CheerioAnyElement[], $: CheerioAPI): CheerioAnyElement[] {
+  const set = new Map<DomElement, CheerioAnyElement>();
+  for (const $el of elements) {
+    const node = $el.get(0) as DomElement | undefined;
+    if (node) set.set(node, $el);
+  }
+  const ordered: CheerioAnyElement[] = [];
+  $("*").each((_, el) => {
+    const $el = set.get(el as DomElement);
+    if ($el) ordered.push($el);
+  });
+  return ordered;
+}
+
+/** 中身が無いか（見出し・段落・画像・リンク・ボタンが無い）/ Has no content */
+function isEmptyContent(content: SectionContent): boolean {
+  return (
+    content.headings.length === 0 &&
+    content.paragraphs.length === 0 &&
+    content.images.length === 0 &&
+    content.links.length === 0 &&
+    content.buttons.length === 0
+  );
+}
+
+/**
+ * 実測のあるページで番号の無い候補を、文書順で前の実測の終わりから、次の実測の始まりまでの間に
+ * 置く。中身が無い、または間に余地が無ければ null（捨てる）。
+ * On a measured page, places an unnumbered candidate after the previous measured band in document
+ * order and before the next one; null (dropped) when it is empty or there is no room.
+ */
+function placeBetweenMeasured(
+  bands: ReadonlyArray<MeasuredRect | undefined>,
+  index: number,
+  content: SectionContent
+): PositionInfo | null {
+  if (isEmptyContent(content)) return null;
+  let startY = 0;
+  for (let i = index - 1; i >= 0; i--) {
+    const b = bands[i];
+    if (b) {
+      startY = b.y + b.height;
+      break;
+    }
+  }
+  let limit = Number.POSITIVE_INFINITY;
+  for (let i = index + 1; i < bands.length; i++) {
+    const b = bands[i];
+    if (b) {
+      limit = b.y;
+      break;
+    }
+  }
+  const height = Math.min(estimateSectionHeight(content), limit - startY);
+  if (!Number.isFinite(height) || height <= 0) return null;
+  return { startY, endY: startY + height, height, measured: false };
+}
+
+/** 分類の文脈 / Classification context */
+interface ClassificationContext {
+  /** 実測があるか / Whether geometry was measured */
+  measured: boolean;
+  viewportHeight: number;
+  /** 文書の高さ（実測が無ければ 0）/ Document height (0 without a measurement) */
+  documentHeight: number;
+  linkCount: number;
+}
+
+/**
+ * セクションの型を決める。手掛かりの順は (1) タグ・role、(2) 位置（hero は呼び出し側が実測の
+ * 位置で選ぶ）、(3) クラス・id の語、(4) 最初の見出しの語、(5) 内容の手掛かり（従来の規則）。
+ * - header / role=banner は最上部のビューポート内でリンクが 3 つ以上（または中に nav がある）
+ *   ときだけ navigation。他の navigation の語も最上部のビューポート内だけ。
+ * - クラス語・著作権表示の footer は文書の下 20% だけ（`<footer>` は位置に依らない）。
+ * - 実測のあるセクションは語で hero にならない（`selectMeasuredHeroAndFooter` が位置で選ぶ）。
+ * `disallow` の型は使わない（hero / footer の単一化で次の型を得るのに使う）。
+ *
+ * Decides the section type. Cue order: (1) tag / role, (2) position (the caller picks the hero
+ * from measured positions), (3) class / id words, (4) words of the first heading, (5) content
+ * cues (the legacy rules). A header / role=banner is navigation only inside the top viewport with
+ * at least three links (or a nav inside); other navigation words also need the top viewport.
+ * Footer by class words or copyright only in the bottom 20% (a `<footer>` counts anywhere). A
+ * measured section never becomes hero by words. Types in `disallow` are skipped (used to get the
+ * next type for the single-hero / single-footer rules).
+ */
+type Classification = { type: SectionType; confidence: number };
+
+/** 要素の属性を小文字の文字列で読む / Reads an attribute as a lower-case string */
+function attrText($el: CheerioAnyElement, name: string): string {
+  return String($el.attr(name) ?? "");
+}
+
+/** 分類に使う要素の事実 / Element facts used by the classifier */
+interface ClassificationFacts {
+  tagName: string;
+  role: string;
+  classList: string;
+  id: string;
+  tokens: string[];
+  headerLike: boolean;
+  inTopViewport: boolean;
+  navigationAllowed: boolean;
+  headerIsNavigation: boolean;
+  inFooterZone: boolean;
+}
+
+/** 文書の下 20% で始まるか（実測が無ければ常に真）/ Starts in the bottom 20% (always without geometry) */
+function startsInFooterZone(position: PositionInfo, context: ClassificationContext): boolean {
+  if (!context.measured || context.documentHeight <= 0) return true;
+  return position.startY >= context.documentHeight * FOOTER_ZONE_START_RATIO;
+}
+
+function gatherFacts(
+  $el: CheerioAnyElement,
+  position: PositionInfo,
+  context: ClassificationContext
+): ClassificationFacts {
+  const tagName = String($el.prop("tagName") ?? "").toLowerCase();
+  const role = attrText($el, "role").toLowerCase();
+  const classList = attrText($el, "class");
+  const id = attrText($el, "id");
+  const tokens = classTokens(classList, id);
+  const inTopViewport = position.startY < context.viewportHeight;
+  // navigation は最上部のビューポート内でリンクがあるときだけ（header はさらに 3 つ以上か中に nav）
+  // navigation only inside the top viewport with links (a header needs three or a nav inside)
+  const navigationAllowed = inTopViewport && context.linkCount > 0;
+  const holdsNav =
+    context.linkCount >= NAV_MIN_LINKS || $el.find('nav, [role="navigation"]').length > 0;
+  return {
+    tagName,
+    role,
+    classList,
+    id,
+    tokens,
+    headerLike: tagName === "header" || role === "banner" || tokens.includes("header"),
+    inTopViewport,
+    navigationAllowed,
+    headerIsNavigation: navigationAllowed && holdsNav,
+    inFooterZone: startsInFooterZone(position, context),
+  };
+}
+
+/** 位置の条件で使える型か / Whether a type passes its position rule */
+function makeAllowed(
+  facts: ClassificationFacts,
+  position: PositionInfo,
+  disallow: ReadonlySet<SectionType>
+): (type: SectionType) => boolean {
+  return (type: SectionType): boolean => {
+    if (disallow.has(type)) return false;
+    // 実測のあるセクションの hero は位置で決める（語では決めない）
+    // A measured section becomes hero by position only, never by words
+    if (type === "hero") return position.measured !== true && facts.inTopViewport;
+    if (type === "navigation") {
+      return facts.headerLike ? facts.headerIsNavigation : facts.navigationAllowed;
+    }
+    if (type === "footer") return facts.inFooterZone;
+    return true;
+  };
+}
+
+/** (1) タグ・role / tag and role */
+function classifyByTagOrRole(
+  facts: ClassificationFacts,
+  allowed: (type: SectionType) => boolean,
+  disallow: ReadonlySet<SectionType>
+): Classification | undefined {
+  return classifyLandmark(facts, disallow) ?? classifyBannerOrHeader(facts, allowed, disallow);
+}
+
+/** footer / nav のタグ・role / footer and nav tags or roles */
+function classifyLandmark(
+  facts: ClassificationFacts,
+  disallow: ReadonlySet<SectionType>
+): Classification | undefined {
+  const { tagName, role } = facts;
+  if (!disallow.has("footer") && (tagName === "footer" || role === "contentinfo")) {
+    return { type: "footer", confidence: 0.95 };
+  }
+  if (!disallow.has("navigation") && (tagName === "nav" || role === "navigation")) {
+    return { type: "navigation", confidence: 0.95 };
+  }
+  return undefined;
+}
+
+/** role=banner の hero と header の navigation / role=banner hero and header navigation */
+function classifyBannerOrHeader(
+  facts: ClassificationFacts,
+  allowed: (type: SectionType) => boolean,
+  disallow: ReadonlySet<SectionType>
+): Classification | undefined {
+  const heroWords = /hero|jumbotron|masthead/i.test(facts.classList) || /hero/i.test(facts.id);
+  if (facts.role === "banner" && heroWords && allowed("hero")) {
+    return { type: "hero", confidence: 0.92 };
+  }
+  if (facts.headerLike && !disallow.has("navigation") && facts.headerIsNavigation) {
+    // header は最上部でリンクが 3 つ以上、または中に nav があるときだけ navigation
+    // A header is navigation only at the top with three or more links, or a nav inside
+    return { type: "navigation", confidence: facts.tagName === "header" ? 0.9 : 0.8 };
+  }
+  return undefined;
+}
+
+/**
+ * (2) 実測の位置: ページ最上端の低い帯でリンクが 3 つ以上なら navigation（hero は呼び出し側）。
+ * Measured position: a short band at the very top with three or more links is navigation.
+ */
+function classifyTopBar(
+  position: PositionInfo,
+  context: ClassificationContext,
+  allowed: (type: SectionType) => boolean
+): Classification | undefined {
+  if (!context.measured || position.measured !== true || !allowed("navigation")) return undefined;
+  const atTop = position.startY <= context.viewportHeight * NAV_TOP_BAR_MAX_START_RATIO;
+  const short = position.height <= context.viewportHeight * NAV_TOP_BAR_MAX_HEIGHT_RATIO;
+  return atTop && short && context.linkCount >= NAV_MIN_LINKS
+    ? { type: "navigation", confidence: 0.8 }
+    : undefined;
+}
+
+/** 価格の表記（$, ¥, 円, /月, /mo など）/ Price notations ($, ¥, 円, /月, /mo, ...) */
+const PRICE_PATTERNS: readonly RegExp[] = [
+  /\$[\d,]+/, // $99, $1,000
+  /¥[\d,]+/, // ¥9,800
+  /￥[\d,]+/, // ￥9,800 (fullwidth)
+  /[\d,]+円/, // 9,800円
+  /\/月/, // /月 (Japanese monthly)
+  /\/mo(nth)?/i, // /mo, /month
+  /\/年/, // /年 (Japanese yearly)
+  /\/year/i, // /year
+  /per\s*(月|month|年|year)/i, // per month, per 月
+  /月額/, // 月額 (monthly fee)
+  /年額/, // 年額 (yearly fee)
+];
+
+/** 価格の表記の数 / Number of price mentions */
+function countPriceMentions(text: string): number {
+  return PRICE_PATTERNS.reduce((count, p) => {
+    const matches = text.match(new RegExp(p.source, "gi"));
+    return count + (matches ? matches.length : 0);
+  }, 0);
+}
+
+/** 日付の一覧の規則を当てない価格の表記の数 / Price mentions that rule out a dated list */
+const DATED_LIST_MAX_PRICE_MENTIONS = 1;
+
+/** 一覧とみなす日付付きの項目の下限 / Min dated items for a list to be stories */
+export const DATED_LIST_MIN_ITEMS = 3;
+
+/** 年月日の日付（2026.11.01、2026/11/1、2026-11-01、2026年11月1日）/ Year-month-day dates */
+const DATE_PATTERN = /(?:19|20)\d{2}\s*[./年-]\s*\d{1,2}\s*[./月-]\s*\d{1,2}/g;
+
+/** 年月日の `<time datetime>`（2026-11-01 で始まる）/ A year-month-day `<time datetime>` */
+const DATETIME_DATE_PATTERN = /^\s*\d{4}-\d{2}-\d{2}/;
+
+/** 年月日を含むか（g なしの判定用）/ Whether a string holds a year-month-day date */
+const HAS_DATE = new RegExp(DATE_PATTERN.source);
+
+/** 日付を数える文字数の上限 / Max text length scanned for dates */
+const DATE_SCAN_MAX_CHARS = 50_000;
+
+/**
+ * (4.5) 日付付きの一覧: 語で決まらず、日付（年月日の文字列か、`datetime` 属性か中の文字列が年月日の
+ * `<time>`）とリンクがそれぞれ 3 つ以上あれば stories（ニュース・記事・イベントの一覧。ADR-0056
+ * Amendment 4）。価格の表記が 2 つ以上ある要素（発売日付きの商品一覧など）には当てない。
+ * (4.5) Dated list: when no word decides, three or more dates (year-month-day text, or `<time>`
+ * whose `datetime` or text is year-month-day) and three or more links make stories (news, article
+ * and event lists; ADR-0056 Amendment 4). Not applied with two or more price mentions (product
+ * lists with release dates).
+ */
+function classifyDatedList(
+  $el: CheerioAnyElement,
+  content: SectionContent,
+  allowed: (type: SectionType) => boolean
+): Classification | undefined {
+  if (!allowed("stories") || content.links.length < DATED_LIST_MIN_ITEMS) return undefined;
+  const text = $el.text().slice(0, DATE_SCAN_MAX_CHARS);
+  if (countPriceMentions(text) > DATED_LIST_MAX_PRICE_MENTIONS) return undefined;
+  const timeEls = $el.find("time");
+  let times = 0;
+  for (let i = 0; i < timeEls.length; i += 1) {
+    const $time = timeEls.eq(i);
+    if (DATETIME_DATE_PATTERN.test(attrText($time, "datetime")) || HAS_DATE.test($time.text())) {
+      times += 1;
+    }
+  }
+  const dates = text.match(DATE_PATTERN)?.length ?? 0;
+  return Math.max(times, dates) >= DATED_LIST_MIN_ITEMS
+    ? { type: "stories", confidence: 0.7 }
+    : undefined;
+}
+
+/**
+ * (3)(4) クラス・id の語、セクションの題名として読める最初の見出しの語（記事の題名・カードの見出し・
+ * 文の形の見出しは使わない、ADR-0056 Amendment 9）
+ * Class and id words, then the words of the first heading when it reads as the section title (not an
+ * article title, card heading or sentence; ADR-0056 Amendment 9)
+ */
+function classifyByWords(
+  facts: ClassificationFacts,
+  labelHeading: string | undefined,
+  allowed: (type: SectionType) => boolean
+): Classification | undefined {
+  const tokenType = lookupTokens(facts.tokens, allowed);
+  if (tokenType) return { type: tokenType, confidence: 0.85 };
+  const headingType = lookupHeading(labelHeading, allowed);
+  if (headingType) return { type: headingType, confidence: 0.75 };
+  return undefined;
+}
+
+/** 画像の数だけで決めた gallery を feature とみなすときの信頼度 / Confidence of a count-only gallery read as feature */
+const COUNTED_GALLERY_FEATURE_CONFIDENCE = 0.7;
+
+/**
+ * 画像の数だけで決めた gallery（語・クラスで名乗っていない弱い gallery）は feature にする。画像が
+ * 多いことは gallery の根拠にならない（development の 20 サイトで、画像の数だけの gallery 13 件の
+ * うちラベルが gallery だったのは 1 件。残りはサービスの紹介・連携先のロゴ・UI の見本・受賞の
+ * バッジ・資料の一覧など。ADR-0056 Amendment 10。Amendment 9 の「画像ごとに文字のラベルがある
+ * ときだけ」という条件は外した）。
+ * A gallery decided by the image count alone (not named by words or classes) becomes feature: many
+ * images are no evidence of a gallery (on the 20 development sites one of 13 count-only galleries
+ * was labelled gallery; the rest were service blocks, integration logos, UI mock-ups, award badges,
+ * document lists and the like; ADR-0056 Amendment 10 drops Amendment 9's "only when each image
+ * carries a text label").
+ */
+function reviseCountedGallery(
+  decided: Classification,
+  facts: ClassificationFacts,
+  labelHeading: string | undefined,
+  allowed: (type: SectionType) => boolean
+): Classification {
+  if (decided.type !== "gallery" || decided.confidence >= GALLERY_NAMED_MIN_CONFIDENCE) {
+    return decided;
+  }
+  if (!allowed("feature") || namesGallery(facts.tokens, labelHeading)) return decided;
+  return { type: "feature", confidence: COUNTED_GALLERY_FEATURE_CONFIDENCE };
+}
+
+function classifyInContext(
+  $el: CheerioAnyElement,
+  $: CheerioAPI,
+  content: SectionContent,
+  position: PositionInfo,
+  options: Required<SectionDetectorOptions>,
+  context: ClassificationContext,
+  disallow: ReadonlySet<SectionType>
+): Classification {
+  const facts = gatherFacts($el, position, context);
+  const allowed = makeAllowed(facts, position, disallow);
+  const labelHeading = sectionLabelHeading($, $el);
+  const decided =
+    classifyByTagOrRole(facts, allowed, disallow) ??
+    classifyTopBar(position, context, allowed) ??
+    classifyByWords(facts, labelHeading, allowed) ??
+    classifyDatedList($el, content, allowed) ??
+    // (5) 内容の手掛かり / content cues
+    classifySectionType($el, $, content, position, options, allowed, labelHeading ?? "");
+  return reviseCountedGallery(decided, facts, labelHeading, allowed);
+}
+
+/**
+ * 実測で hero になれるか: 上端が最初のビューポート内、高さがビューポートの 40% 以上（カルーセルは
+ * 20% 以上）、固定配置
+ * （fixed）でなく（sticky は文書の流れに残るので可）、ダイアログ・cookie などのオーバーレイでない。
+ * Hero-eligible on measured geometry: starts inside the first viewport, at least 40% of the
+ * viewport tall (20% for a carousel), not fixed (sticky is allowed: it stays in the flow), and not an overlay
+ * (dialog, cookie consent, ...).
+ */
+function isHeroEligible(
+  $el: CheerioAnyElement,
+  position: PositionInfo,
+  viewportHeight: number,
+  measuredGeometry: SectionMeasuredGeometry
+): boolean {
+  if (position.measured !== true) return false;
+  if (position.startY >= viewportHeight) return false;
+  const tallEnough =
+    position.height >= viewportHeight * HERO_MIN_HEIGHT_RATIO ||
+    (position.height >= viewportHeight * HERO_CAROUSEL_MIN_HEIGHT_RATIO &&
+      isCarousel($el, position.height, measuredGeometry));
+  if (!tallEnough) return false;
+  return rectOf($el, measuredGeometry)?.positioning !== "fixed" && !isOverlay($el);
+}
+
+/**
+ * カルーセルか: 自身か子孫（先頭から 200 要素まで）に `aria-roledescription="carousel"` か
+ * カルーセルのクラス語（carousel / slider / swiper など）がある。子孫の印は、その子孫の実測の高さが
+ * セクションの 8 割以上のときだけ数える（セクションの中の小さなロゴのスライダーは数えない）。
+ * Whether the element is a carousel: it or one of its first 200 descendants carries
+ * `aria-roledescription="carousel"` or a carousel class word (carousel, slider, swiper, ...). A
+ * descendant counts only when its measured height is at least 80% of the section (a small logo
+ * slider inside a section does not).
+ */
+function isCarousel(
+  $el: CheerioAnyElement,
+  sectionHeight: number,
+  measuredGeometry: SectionMeasuredGeometry
+): boolean {
+  const marks = ($node: CheerioAnyElement): boolean =>
+    attrText($node, "aria-roledescription").toLowerCase() === "carousel" ||
+    classTokens(attrText($node, "class"), attrText($node, "id")).some((t) =>
+      CAROUSEL_TOKENS.test(t)
+    );
+  if (marks($el)) return true;
+  const descendants = $el.find("*").slice(0, CAROUSEL_SCAN_LIMIT);
+  for (let i = 0; i < descendants.length; i += 1) {
+    const $node = descendants.eq(i);
+    if (!marks($node)) continue;
+    const height = rectOf($node, measuredGeometry)?.height ?? 0;
+    if (height >= sectionHeight * CAROUSEL_MIN_SECTION_SHARE) return true;
+  }
+  return false;
+}
+
+/** ダイアログ・cookie などのオーバーレイか / Whether the element is an overlay */
+function isOverlay($el: CheerioAnyElement): boolean {
+  const role = attrText($el, "role").toLowerCase();
+  if (role === "dialog" || role === "alertdialog") return true;
+  if (attrText($el, "aria-modal").toLowerCase() === "true") return true;
+  return classTokens(attrText($el, "class"), attrText($el, "id")).some((t) =>
+    OVERLAY_TOKENS.test(t)
+  );
+}
+
+/**
+ * 実測の位置で hero と footer を 1 つに決める。hero は hero になれるセクション（navigation・
+ * footer を除く）のうち最も上のもの。footer が複数あれば `<footer>`（role=contentinfo）を、
+ * 無ければ最も下のものを残し、他は次の型にする。
+ * Picks the single hero and footer from measured positions. The hero is the topmost
+ * hero-eligible section (not navigation / footer). With several footers the `<footer>` (role
+ * contentinfo), otherwise the lowest one, is kept; the others get their next type.
+ */
+function selectMeasuredHeroAndFooter(
+  sections: DetectedSection[],
+  heroEligibility: ReadonlyMap<DetectedSection, boolean>,
+  alternatives: ReadonlyMap<DetectedSection, () => SectionType>
+): DetectedSection[] {
+  // 位置で決まらなければ、測れなかったセクションの語による hero のうち最も上のもの
+  // Without a positional hero, the topmost word-based hero of an unmeasured section
+  const hero =
+    pickPositionalHero(sections, heroEligibility) ?? sections.find((s) => s.type === "hero");
+  const footer = pickFooter(sections);
+
+  return sections.map((s) => {
+    if (s === hero) {
+      return { ...s, type: "hero", confidence: Math.max(s.confidence, 0.9) };
+    }
+    if ((s.type === "hero" || s.type === "footer") && s !== footer) {
+      const next = alternatives.get(s)?.() ?? "unknown";
+      return { ...s, type: next, confidence: Math.max(0.1, s.confidence - 0.1) };
+    }
+    return s;
+  });
+}
+
+/** hero になれるセクションのうち最も上（同じなら高い方）/ Topmost hero-eligible section */
+function pickPositionalHero(
+  sections: readonly DetectedSection[],
+  heroEligibility: ReadonlyMap<DetectedSection, boolean>
+): DetectedSection | undefined {
+  const eligible = sections.filter(
+    (s) => heroEligibility.get(s) === true && s.type !== "navigation" && s.type !== "footer"
+  );
+  return eligible.reduce<DetectedSection | undefined>((best, s) => {
+    if (!best) return s;
+    const higher = s.position.startY < best.position.startY;
+    const sameTopTaller =
+      s.position.startY === best.position.startY && s.position.height > best.position.height;
+    return higher || sameTopTaller ? s : best;
+  }, undefined);
+}
+
+/** 残す footer: `<footer>` を優先し、その中で最も下 / The footer to keep */
+function pickFooter(sections: readonly DetectedSection[]): DetectedSection | undefined {
+  const footers = sections.filter((s) => s.type === "footer");
+  const tagFooters = footers.filter((s) => s.element.tagName === "footer");
+  const pool = tagFooters.length > 0 ? tagFooters : footers;
+  return pool.reduce<DetectedSection | undefined>(
+    (best, s) => (!best || s.position.startY > best.position.startY ? s : best),
+    undefined
+  );
+}
+
+/**
+ * 同じ帯（重なる、または 8px 以内で接する）に続く navigation を 1 つにまとめる（位置は和）。
+ * Merges consecutive navigation sections in the same band (overlapping or within 8px).
+ */
+function mergeNavigationBands(sections: DetectedSection[]): DetectedSection[] {
+  const out: DetectedSection[] = [];
+  for (const s of sections) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.type === "navigation" &&
+      s.type === "navigation" &&
+      s.position.startY <= prev.position.endY + NAV_BAND_GAP_PX
+    ) {
+      const endY = Math.max(prev.position.endY, s.position.endY);
+      out[out.length - 1] = {
+        ...prev,
+        position: { ...prev.position, endY, height: endY - prev.position.startY },
+      };
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
+}
+
+/**
+ * 実測のあるページの仕上げ: hero・footer を 1 つに決め、同じ帯の navigation をまとめ、footer の隣の
+ * 帯を footer にまとめる（ADR-0056 Amendment 2 / 11）。
+ * Finishing a measured page: pick the single hero and footer, merge navigation in one band, and
+ * join the bands next to the footer into it (ADR-0056 Amendments 2 and 11).
+ */
+function finishMeasuredSections(
+  sections: DetectedSection[],
+  heroEligibility: ReadonlyMap<DetectedSection, boolean>,
+  alternatives: ReadonlyMap<DetectedSection, () => SectionType>,
+  viewportHeight: number
+): DetectedSection[] {
+  const picked = selectMeasuredHeroAndFooter(sections, heroEligibility, alternatives);
+  return joinFooterNeighbours(mergeNavigationBands(picked), viewportHeight);
+}
+
+/** DOM 要素で重複を除き、セクションにならないタグを外す / De-duplicates and drops non-section tags */
+function uniqueSectionElements(elements: CheerioAnyElement[]): CheerioAnyElement[] {
+  const seen = new Set<DomElement>();
+  const unique: CheerioAnyElement[] = [];
+  for (const $el of elements) {
+    const el = $el.get(0) as DomElement | undefined;
+    const tagName = String($el.prop("tagName") ?? "").toLowerCase();
+    if (el && !seen.has(el) && !NON_SECTION_TAGS.has(tagName)) {
+      seen.add(el);
+      unique.push($el);
+    }
+  }
+  return unique;
+}
+
+/**
+ * DigitalSilk / dst-* のブロックが 2 つ以上あれば、それと header / nav / footer だけを候補にする。
+ * With two or more DigitalSilk dst-* blocks, only those plus header / nav / footer are candidates.
+ */
+function preferDstBlocks(uniqueElements: CheerioAnyElement[]): CheerioAnyElement[] {
+  // DigitalSilk / dst-* blocks heuristic:
+  // If the page contains multiple dst-wrapper/banner blocks, prefer them as section candidates
+  const dstCandidates = uniqueElements.filter(($el) => {
+    const classes = ($el.attr("class") || "").toLowerCase();
+    return (
+      classes.includes("dst-wrapper") ||
+      classes.includes("dst-banner") ||
+      classes.includes("ds-blocks-dst-wrapper")
+    );
+  });
+
+  if (dstCandidates.length >= 2) {
+    const structural = uniqueElements.filter(($el) => {
+      const tagName = ($el.prop("tagName") || "").toLowerCase();
+      return tagName === "header" || tagName === "nav" || tagName === "footer";
+    });
+
+    // Merge and de-duplicate by element reference
+    const dstSeen = new Set<DomElement>();
+    const merged: CheerioAnyElement[] = [];
+    for (const $el of [...dstCandidates, ...structural]) {
+      const el = $el.get(0);
+      if (el && !dstSeen.has(el)) {
+        dstSeen.add(el);
+        merged.push($el);
+      }
+    }
+    return merged;
+  }
+  return uniqueElements;
 }
 
 // =========================================
@@ -1316,271 +2205,167 @@ export class SectionDetector {
   }
 
   /**
-   * 透過的コンテナ要素（子要素を除去しない親タグ）
-   * これらのタグは構造的コンテナであり、意味のあるセクションではないため、
-   * 子セクションの除去基準として使用しない
+   * 候補を集める（ランドマーク・セマンティックタグ・意味のあるクラス語、実測があれば視覚的な
+   * ブロック）。汎用のクラス語（block / container / wrapper / module / component）は使わない
+   * （ADR-0056 Amendment 2）。
+   * Collects candidates: landmarks, semantic tags, meaningful class words and, with measured
+   * geometry, visual blocks. Generic class words are not used (ADR-0056 Amendment 2).
    */
-  private static readonly TRANSPARENT_CONTAINER_TAGS = new Set([
-    "main", // メインコンテンツコンテナ
-    "article", // 記事コンテナ（内部にセクションを持つ）
-    "div", // 汎用コンテナ（クラス名で判断）
-  ]);
-
-  /**
-   * 要素が透過的コンテナ（子要素を除去しない親）かどうかを判定
-   *
-   * @param $el - 判定する要素
-   * @returns 透過的コンテナの場合true
-   */
-  private isTransparentContainer($el: CheerioAnyElement): boolean {
-    const tagName = ($el.prop("tagName") || "").toLowerCase();
-
-    // 透過的コンテナタグの場合
-    if (SectionDetector.TRANSPARENT_CONTAINER_TAGS.has(tagName)) {
-      // div の場合はクラス名で判断
-      if (tagName === "div") {
-        const classes = ($el.attr("class") || "").toLowerCase();
-        // 意味のあるセクションクラスを持つ場合は透過的ではない
-        const sectionKeywords = [
-          "hero",
-          "feature",
-          "cta",
-          "testimonial",
-          "pricing",
-          "about",
-          "contact",
-          "gallery",
-          "banner",
-          "review",
-          "portfolio",
-        ];
-        for (const keyword of sectionKeywords) {
-          if (classes.includes(keyword)) {
-            return false; // 意味のあるセクション
-          }
-        }
-        // 汎用的なdivは透過的コンテナ
-        return true;
-      }
-      // main, article は常に透過的コンテナ
-      return true;
+  private collectCandidates(
+    $: CheerioAPI,
+    measuredGeometry: SectionMeasuredGeometry | undefined
+  ): { elements: CheerioAnyElement[]; blockNodes: Set<unknown> } {
+    const selectors: string[] = [
+      ...(this.options.detectLandmarks ? ARIA_LANDMARK_ROLES.map((r) => `[role="${r}"]`) : []),
+      ...(this.options.detectSemanticTags ? [...SEMANTIC_TAGS] : []),
+      ...(this.options.detectVisualSections ? SECTION_CLASS_PATTERNS : []),
+    ];
+    const sectionElements: CheerioAnyElement[] = [];
+    for (const selector of selectors) {
+      $(selector).each((_, el) => {
+        sectionElements.push($(el));
+      });
     }
-
-    return false;
+    // 実測の視覚的なブロック / measured visual blocks
+    const blockNodes = new Set<unknown>();
+    if (this.options.detectVisualSections && measuredGeometry) {
+      const blocks = collectVisualBlocks($, measuredGeometry);
+      for (const block of blocks) blockNodes.add(block.get(0));
+      sectionElements.push(...blocks);
+    }
+    return { elements: uniqueSectionElements(sectionElements), blockNodes };
   }
 
   /**
-   * ネストされた子要素を除外し、トップレベル要素のみを返す
-   *
-   * 透過的コンテナ（main, article, 汎用div）内の要素はネストとみなさず保持する。
-   * これにより、<main>内の<section class="hero">などが正しく検出される。
-   *
-   * @param elements - 検出された全要素
-   * @param $ - CheerioAPI
-   * @returns トップレベル要素のみ
+   * 実測があるとき、描画されていない候補（大きさ 0）・小さい候補・固定配置の候補（上端の
+   * navigation を除く）を外す。測れなかった候補（番号・実測なし）は残し、後で文書順に置く。
+   * With measured geometry, drops candidates that are not rendered (zero size), too small, or
+   * fixed (except a top navigation bar). Unmeasured candidates stay and are placed later.
    */
-  private removeNestedElements(elements: CheerioAnyElement[], $: CheerioAPI): CheerioAnyElement[] {
-    const result: CheerioAnyElement[] = [];
-    const domElements = elements.map(($el) => $el.get(0));
-
-    for (let i = 0; i < elements.length; i++) {
-      const current = domElements[i];
-      const currentElement = elements[i];
-      if (!current || !currentElement) continue;
-
-      let isNested = false;
-
-      for (let j = 0; j < elements.length; j++) {
-        if (i === j) continue;
-        const other = domElements[j];
-        const otherElement = elements[j];
-        if (!other || !otherElement) continue;
-
-        // other が current の祖先かチェック（other に current が含まれている場合、current はネスト）
-        if ($.contains(other, current)) {
-          // 親要素が透過的コンテナの場合はネストとみなさない
-          if (this.isTransparentContainer(otherElement)) {
-            continue; // 透過的コンテナはスキップ
-          }
-          isNested = true;
-          break;
-        }
+  private filterMeasuredCandidates(
+    candidates: CheerioAnyElement[],
+    $: CheerioAPI,
+    measuredGeometry: SectionMeasuredGeometry | undefined
+  ): CheerioAnyElement[] {
+    if (!measuredGeometry) return candidates;
+    const viewport = measuredViewport(measuredGeometry);
+    return candidates.filter(($el) => {
+      const rect = rectOf($el, measuredGeometry);
+      if (rect === undefined) return true; // 測れなかった: 文書順で置く / not measured: placed later
+      if (rect === null) return false; // 描画されていない / not rendered
+      if (!isSectionSized(rect, viewport.width)) return false;
+      if (rect.positioning === "fixed") {
+        // 上端の低い帯（ビューポートの 25% 以下）のナビゲーションだけ。全画面のメニューは外す
+        // Only a short top bar (≤ 25% of the viewport) survives; full-screen menus are dropped
+        const shortBar = rect.height <= viewport.height * NAV_TOP_BAR_MAX_HEIGHT_RATIO;
+        return (
+          shortBar &&
+          rect.y < viewport.height &&
+          isNavigationLike($el) &&
+          countLinks($el, $) >= NAV_MIN_LINKS
+        );
       }
-
-      if (!isNested) {
-        result.push(currentElement);
-      }
-    }
-
-    return result;
+      return true;
+    });
   }
 
   /**
    * HTMLからセクションを検出
    */
-  async detect(html: string): Promise<DetectedSection[]> {
+  async detect(html: string, detectOptions: SectionDetectOptions = {}): Promise<DetectedSection[]> {
+    const measuredGeometry = detectOptions.measuredGeometry;
+    const viewport = measuredGeometry
+      ? measuredViewport(measuredGeometry)
+      : { ...DEFAULT_MEASURED_VIEWPORT };
     const $ = cheerio.load(html);
     const sections: DetectedSection[] = [];
     let positionY = 0;
 
-    // Collect all potential section elements
-    const sectionElements: CheerioAnyElement[] = [];
+    const collected = this.collectCandidates($, measuredGeometry);
+    let uniqueElements = this.filterMeasuredCandidates(collected.elements, $, measuredGeometry);
 
-    // 1. WAI-ARIA landmarks
-    if (this.options.detectLandmarks) {
-      for (const role of ARIA_LANDMARK_ROLES) {
-        $(`[role="${role}"]`).each((_, el) => {
-          sectionElements.push($(el));
-        });
-      }
-    }
+    uniqueElements = preferDstBlocks(uniqueElements);
 
-    // 2. HTML5 semantic tags
-    if (this.options.detectSemanticTags) {
-      for (const tag of SEMANTIC_TAGS) {
-        $(tag).each((_, el) => {
-          sectionElements.push($(el));
-        });
-      }
-    }
-
-    // 3. Section-like class patterns (visual sections)
-    // Phase 2: セレクタパターンを拡張（+10パターン）
-    if (this.options.detectVisualSections) {
-      const sectionPatterns = [
-        // 既存パターン
-        '[class*="section"]',
-        '[class*="hero"]',
-        '[class*="feature"]',
-        '[class*="cta"]',
-        '[class*="call-to-action"]',
-        '[class*="testimonial"]',
-        '[class*="pricing"]',
-        '[class*="about"]',
-        '[class*="contact"]',
-        '[class*="gallery"]',
-        '[class*="footer"]',
-        '[class*="bottom"]',
-        '[class*="banner"]',
-        '[class*="nav"]',
-        '[class*="review"]',
-        '[class*="portfolio"]',
-        '[id*="hero"]',
-        '[id*="feature"]',
-        '[id*="pricing"]',
-        '[id*="contact"]',
-        '[id*="about"]',
-        '[id*="gallery"]',
-        // Phase 2追加: 汎用コンテナパターン
-        '[class*="block"]',
-        '[class*="container"]',
-        '[class*="wrapper"]',
-        '[class*="component"]',
-        '[class*="module"]',
-        // Phase 2追加: data-*属性パターン
-        "[data-section]",
-        "[data-component]",
-        "[data-block]",
-        // Phase 2追加: BEMパターン（xxx-section, xxx_section）
-        'div[class*="-section"]',
-        'div[class*="_section"]',
-      ];
-
-      for (const pattern of sectionPatterns) {
-        $(pattern).each((_, el) => {
-          sectionElements.push($(el));
-        });
-      }
-    }
-
-    // De-duplicate based on actual DOM elements
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const seen = new Set<any>();
-    let uniqueElements: CheerioAnyElement[] = [];
-
-    for (const $el of sectionElements) {
-      const el = $el.get(0);
-      if (el && !seen.has(el)) {
-        seen.add(el);
-        uniqueElements.push($el);
-      }
-    }
-
-    // DigitalSilk / dst-* blocks heuristic:
-    // If the page contains multiple dst-wrapper/banner blocks, prefer them as section candidates
-    const dstCandidates = uniqueElements.filter(($el) => {
-      const classes = ($el.attr("class") || "").toLowerCase();
-      return (
-        classes.includes("dst-wrapper") ||
-        classes.includes("dst-banner") ||
-        classes.includes("ds-blocks-dst-wrapper")
-      );
-    });
-
-    if (dstCandidates.length >= 2) {
-      const structural = uniqueElements.filter(($el) => {
-        const tagName = ($el.prop("tagName") || "").toLowerCase();
-        return tagName === "header" || tagName === "nav" || tagName === "footer";
-      });
-
-      // Merge and de-duplicate by element reference
-      const dstSeen = new Set<DomElement>();
-      const merged: CheerioAnyElement[] = [];
-      for (const $el of [...dstCandidates, ...structural]) {
-        const el = $el.get(0);
-        if (el && !dstSeen.has(el)) {
-          dstSeen.add(el);
-          merged.push($el);
-        }
-      }
-      uniqueElements = merged;
-    }
-
-    // Phase 4: ネストされた子要素を除外し、トップレベル要素のみを保持
+    // ADR-0056 Amendment 2: 他の候補を 2 つ以上含む要素は落とし、それ以外は外側を残す
+    // Drop an element containing two or more other candidates; otherwise keep the outer one
     const topLevelElements =
       this.options.removeNestedSections !== false
-        ? this.removeNestedElements(uniqueElements, $)
-        : uniqueElements;
+        ? resolveNestedCandidates(uniqueElements, $, measuredGeometry)
+        : sortByDocumentOrder(uniqueElements, $);
 
-    // Sort by document order (approximate using index)
-    topLevelElements.sort((a, b) => {
-      const indexA = $("*").index(a);
-      const indexB = $("*").index(b);
-      return indexA - indexB;
-    });
+    // ADR-0056 Amendment 6: 1.5 ビューポート以上の視覚的なブロックは、背景色の変化か見出し行で帯に分ける
+    // Blocks at least 1.5 viewports tall split into bands at background changes or heading rows
+    const units = expandBandUnits(
+      topLevelElements,
+      bandSplitTargets(topLevelElements, collected.blockNodes),
+      $,
+      measuredGeometry
+    );
+
+    // 実測のある候補の帯（文書順）。番号の無い候補はこの間に置く
+    // Measured bands in document order; unnumbered candidates are placed between them
+    const measuredBands: Array<MeasuredRect | undefined> = measuredGeometry
+      ? units.map((unit) => {
+          const rect = rectOf(unit.$root, measuredGeometry) ?? undefined;
+          if (!unit.band || !rect) return rect;
+          const { startY, endY } = unit.band;
+          return { ...rect, y: startY, height: endY - startY };
+        })
+      : [];
+
+    const alternatives = new Map<DetectedSection, () => SectionType>();
+    const heroEligibility = new Map<DetectedSection, boolean>();
 
     // Process each section element
-    for (const $el of topLevelElements) {
-      const tagName = ($el.prop("tagName") || "").toLowerCase();
-      const id = $el.attr("id") || undefined;
-      const classList = ($el.attr("class") || "").split(/\s+/).filter(Boolean);
-      const styleAttr = $el.attr("style");
+    for (const [index, unit] of units.entries()) {
+      const { $root, styleAttr } = unit;
+      // 帯は内容・分類・snippet を、帯の子ノードの包みから取る（要素の素性は根のもの）
+      // A band takes content, classification and snippet from its wrapper (identity stays the root's)
+      const $el = unit.$content;
+      const tagName = ($root.prop("tagName") || "").toLowerCase();
+      const id = $root.attr("id") || undefined;
+      const classList = ($root.attr("class") || "").split(/\s+/).filter(Boolean);
 
       // Extract content
       const content = extractContent($el, $);
 
-      // Calculate position (simulated - actual would need browser)
-      const estimatedHeight = Math.max(
-        50,
-        content.headings.length * 40 +
-          content.paragraphs.length * 60 +
-          content.images.length * 200 +
-          content.buttons.length * 40
-      );
-
-      const position: PositionInfo = {
-        startY: positionY,
-        endY: positionY + estimatedHeight,
-        height: estimatedHeight,
-      };
-
-      positionY += estimatedHeight;
+      // 位置: 実測（Phase 0）があればそれ、無ければ要素数からの推定
+      // Position: the measured rect (Phase 0) when present, otherwise the count-based estimate
+      const pid = readElementPid($root, measuredGeometry);
+      let position: PositionInfo;
+      if (measuredGeometry && measuredBands[index] === undefined) {
+        // ADR-0056 Amendment 2: 番号の無い候補は文書順で前後の実測の間に置く（空なら捨てる）
+        // Unnumbered candidates go between their measured neighbours in document order
+        const placed = placeBetweenMeasured(measuredBands, index, content);
+        if (!placed) continue;
+        position = placed;
+        // 続く番号の無い候補が同じ位置に重ならないよう、置いた帯を記録する（TDA L-1）
+        // Record the placed band so the next unnumbered candidate goes after it (TDA L-1)
+        measuredBands[index] = { x: 0, y: placed.startY, width: 0, height: placed.height };
+      } else {
+        position = unitPosition(unit, content, positionY, measuredGeometry, pid);
+      }
+      positionY = Math.max(positionY, position.endY);
 
       // Extract styles
       const style = extractStyles(styleAttr);
 
       // Classify section
-      const { type, confidence } = classifySectionType($el, $, content, position, this.options);
+      const context: ClassificationContext = {
+        measured: measuredGeometry !== undefined,
+        viewportHeight: viewport.height,
+        documentHeight: measuredGeometry?.documentHeight ?? 0,
+        linkCount: content.links.length,
+      };
+      const { type, confidence } = classifyInContext(
+        $el,
+        $,
+        content,
+        position,
+        this.options,
+        context,
+        new Set()
+      );
 
       // Phase 2: フィルター条件を緩和
       // ビジュアル要素（画像、背景色、ボタン、リンク）がある場合は保存
@@ -1595,22 +2380,26 @@ export class SectionDetector {
 
       // Skip only elements that are truly empty/generic
       // unknown + 低信頼度 + 見出しなし + ビジュアル要素なし の場合のみスキップ
+      // (measured blocks are visible boxes: kept even when they hold only a background)
       if (
         type === "unknown" &&
         confidence < 0.2 &&
         content.headings.length === 0 &&
-        !hasVisualContent
+        !hasVisualContent &&
+        !(measuredGeometry && position.measured === true)
       ) {
         continue;
       }
 
       // Create element info
-      const element: ElementInfo = {
+      const element = buildElementInfo(
         tagName,
-        selector: generateSelector($el, tagName, id, classList),
-        classes: classList,
+        generateSelector($root, tagName, id, classList),
+        classList,
         id,
-      };
+        pid,
+        unit.band
+      );
 
       // Extract HTML snippet
       const htmlSnippet = extractHtmlSnippet($el, $);
@@ -1631,18 +2420,47 @@ export class SectionDetector {
         section.htmlSnippet = htmlSnippet;
       }
 
+      // hero / footer / navigation に使えないときの次の型（単一化・統合で使う）
+      // The next type when hero / footer / navigation cannot be used (single-hero/footer rules)
+      alternatives.set(
+        section,
+        () =>
+          classifyInContext(
+            $el,
+            $,
+            content,
+            position,
+            this.options,
+            context,
+            new Set<SectionType>(["hero", "footer", "navigation"])
+          ).type
+      );
+
+      if (measuredGeometry) {
+        heroEligibility.set(
+          section,
+          isHeroEligible($el, position, viewport.height, measuredGeometry)
+        );
+      }
+
       sections.push(section);
     }
 
+    orderByMeasuredY(sections, measuredGeometry);
+
     // Phase 4: 全セクションのestimatedTopを計算（ページ内相対位置 0-100%）
-    const totalHeight = positionY > 0 ? positionY : 1; // ゼロ除算防止
+    const totalHeight = pageHeightFor(measuredGeometry, positionY);
     for (const section of sections) {
       section.position.estimatedTop = Math.min(100, (section.position.startY / totalHeight) * 100);
     }
 
-    // Phase 4: hero/footer単一検出強制
     let result = sections;
-    if (this.options.enforceSingleHeroFooter) {
+    if (measuredGeometry) {
+      // ADR-0056 Amendment 2: 実測の位置で hero・footer を 1 つに決め、同じ帯の navigation をまとめる
+      // Measured positions pick the single hero and footer; navigation in one band is merged
+      result = finishMeasuredSections(result, heroEligibility, alternatives, viewport.height);
+    } else if (this.options.enforceSingleHeroFooter) {
+      // Phase 4: hero/footer単一検出強制
       result = this.enforceSingleHeroFooterRule(result);
     }
 

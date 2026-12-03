@@ -18,7 +18,9 @@
  */
 
 import type { Page } from "playwright";
+import { z } from "zod";
 import { createLogger, isDevelopment } from "../../utils/logger";
+import { LIVE_MOTION_RECORD_KEY } from "../motion/live-motion-capture";
 
 // =====================================================
 // Types and Interfaces
@@ -122,25 +124,21 @@ const DETECTION_SCRIPT = `(() => {
     result.canvasCount = canvases.length;
     result.hasCanvas = canvases.length > 0;
 
-    // 2. Check for WebGL context
-    if (result.hasCanvas) {
-      for (const canvas of canvases) {
-        try {
-          const gl2 = canvas.getContext('webgl2');
-          if (gl2) {
-            result.hasWebGL = true;
-            result.webglVersion = 2;
-            break;
-          }
-          const gl1 = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-          if (gl1) {
-            result.hasWebGL = true;
-            result.webglVersion = 1;
-            break;
-          }
-        } catch {
-          // Context acquisition failed, continue checking other canvases
-        }
+    // 2. WebGL context: live-motion hook の記録を読む。canvas に getContext を呼ぶと、まだ context の
+    //    無い canvas に context を作ってしまい、ページが後で別の種類を取れなくなるため呼ばない
+    //    （ADR-0057）。hook が無ければ WebGL は不明（false）。DOM 外の context も数える。
+    //    Read the live-motion hook record. Calling getContext on a canvas would create a context
+    //    on one that has none and break the page's later request for another type (ADR-0057).
+    //    Without the hook WebGL is unknown (false). Off-DOM contexts count too.
+    const lm = window['${LIVE_MOTION_RECORD_KEY}'];
+    if (lm && typeof lm.webglContexts === 'function') {
+      const wc = lm.webglContexts();
+      if (wc && wc.webgl2 > 0) {
+        result.hasWebGL = true;
+        result.webglVersion = 2;
+      } else if (wc && wc.webgl > 0) {
+        result.hasWebGL = true;
+        result.webglVersion = 1;
       }
     }
 
@@ -230,8 +228,58 @@ const DETECTION_SCRIPT = `(() => {
   }
 
   result.detectionTimeMs = performance.now() - startTime;
-  return result;
+
+  // 結果は JSON 文字列（プリミティブ）で返す。オブジェクトを返すと、ページが Object.prototype.then
+  // を定義しているとき、Playwright が結果の解決にページ側の then を使い、偽の結果を返せる
+  // （tracked-issues testing.md §52 の SEC M-1 の続き）。JSON.stringify は toJSON を呼ぶので使わず、
+  // 文字列連結で組み立てる。Node 側が形を検証する。
+  // Return the result as a JSON string (a primitive). Returning an object lets a page that defines
+  // Object.prototype.then make Playwright resolve the result through the page's then and return a
+  // forged one (continuation of SEC M-1 of tracked-issues testing.md §52). JSON.stringify is not
+  // used because it calls toJSON; the string is built by concatenation and Node validates the shape.
+  const num = (v) => (typeof v === 'number' && v - v === 0 ? v : 0);
+  let libs = '';
+  const libList = result.detectedLibraries;
+  for (let i = 0; i < libList.length; i++) {
+    libs += (i === 0 ? '' : ',') + '"' + libList[i] + '"';
+  }
+  return (
+    '{"hasWebGL":' + (result.hasWebGL === true ? 'true' : 'false') +
+    ',"hasCanvas":' + (result.hasCanvas === true ? 'true' : 'false') +
+    ',"canvasCount":' + num(result.canvasCount) +
+    ',"detectedLibraries":[' + libs + ']' +
+    ',"webglVersion":' + (result.webglVersion === 2 ? '2' : result.webglVersion === 1 ? '1' : 'null') +
+    ',"isHeavySite":' + (result.isHeavySite === true ? 'true' : 'false') +
+    ',"recommendedWaitStrategy":"' + result.recommendedWaitStrategy + '"' +
+    ',"recommendedTimeout":' + num(result.recommendedTimeout) +
+    ',"detectionTimeMs":' + num(result.detectionTimeMs) +
+    '}'
+  );
 })()`;
+
+/** 検出結果の形 / Shape of the detection result */
+const detectionResultSchema = z.object({
+  hasWebGL: z.boolean(),
+  hasCanvas: z.boolean(),
+  canvasCount: z.number().int().min(0).max(1_000_000),
+  detectedLibraries: z.array(z.string().max(32)).max(32),
+  webglVersion: z.union([z.literal(1), z.literal(2), z.null()]),
+  isHeavySite: z.boolean(),
+  recommendedWaitStrategy: z.enum(["standard", "webgl-extended", "networkidle"]),
+  recommendedTimeout: z.number().min(0).max(600_000),
+  detectionTimeMs: z.number().min(0),
+});
+
+/**
+ * ページが返した JSON 文字列を検証する。文字列でない・解析できない・形が合わないときは投げる
+ * （`detect` が安全な既定値に戻す）。
+ * Validates the JSON string the page returned; throws when it is not a string, unparsable or the
+ * wrong shape (`detect` then falls back to the safe defaults).
+ */
+export function parseDetectionResult(raw: unknown): WebGLDetectionResult {
+  if (typeof raw !== "string") throw new Error("Detection result is not a string");
+  return detectionResultSchema.parse(JSON.parse(raw));
+}
 
 // =====================================================
 // Service Class
@@ -273,15 +321,16 @@ export class WebGLDetectorService {
       }
 
       // Execute detection script in browser context
-      const result = (await Promise.race([
-        page.evaluate(DETECTION_SCRIPT) as Promise<WebGLDetectionResult>,
+      const raw = await Promise.race([
+        page.evaluate(DETECTION_SCRIPT) as Promise<unknown>,
         new Promise<never>((_, reject) =>
           setTimeout(
             () => reject(new Error("Detection timeout")),
             WEBGL_DETECTION_DEFAULTS.detectionTimeout
           )
         ),
-      ])) as WebGLDetectionResult;
+      ]);
+      const result = parseDetectionResult(raw);
 
       if (isDevelopment()) {
         logger.debug("[WebGLDetector] Detection completed", {

@@ -17,6 +17,7 @@
 
 import type { Page, CDPSession } from "playwright";
 import { logger, isDevelopment } from "../../utils/logger";
+import { LIVE_MOTION_RECORD_KEY } from "./live-motion-capture";
 
 // =====================================================
 // 型定義
@@ -793,7 +794,7 @@ export class JSAnimationDetectorService {
     const startTime = Date.now();
 
     try {
-      const result = await page.evaluate(() => {
+      const result = await page.evaluate((recordKey: string) => {
         // windowの型拡張（Three.js関連）
         const win = window as unknown as {
           THREE?: {
@@ -884,9 +885,18 @@ export class JSAnimationDetectorService {
 
         canvases.forEach((canvas, index) => {
           try {
-            const gl =
-              (canvas.getContext("webgl") as WebGLRenderingContext | null) ||
-              (canvas.getContext("webgl2") as WebGL2RenderingContext | null);
+            // live-motion hook の記録にある種類でだけ呼ぶ（同じ種類なら既存の context が返り、新しく
+            // 作らない。ADR-0057）/ Call only with the recorded type: the same type returns the
+            // existing context and never creates one (ADR-0057)
+            const contextOf = Object((window as unknown as Record<string, unknown>)[recordKey])
+              .contextOf as unknown;
+            const type = String(typeof contextOf === "function" ? contextOf(canvas) : null);
+            const gl = /^webgl2?$/.test(type)
+              ? (canvas.getContext(type as "webgl") as
+                  | WebGLRenderingContext
+                  | WebGL2RenderingContext
+                  | null)
+              : null;
 
             if (!gl) return;
             webglContextCount++;
@@ -1177,7 +1187,7 @@ export class JSAnimationDetectorService {
         }
 
         return details;
-      });
+      }, LIVE_MOTION_RECORD_KEY);
 
       // 処理時間を計測
       const processingTimeMs = Date.now() - startTime;
@@ -1204,7 +1214,7 @@ export class JSAnimationDetectorService {
    */
   private async detectLibraries(page: Page): Promise<LibraryDetectionResult> {
     try {
-      const result = await page.evaluate(() => {
+      const result = await page.evaluate((recordKey: string) => {
         // windowの型拡張
         const win = window as unknown as {
           gsap?: {
@@ -1263,8 +1273,14 @@ export class JSAnimationDetectorService {
           const canvases = document.querySelectorAll("canvas");
           canvases.forEach((canvas) => {
             try {
-              const gl = canvas.getContext("webgl") || canvas.getContext("webgl2");
-              if (gl) {
+              // live-motion hook の記録で数える（getContext は呼ばない、ADR-0057）
+              // Count from the live-motion hook record (no getContext call, ADR-0057)
+              const record = (window as unknown as Record<string, unknown>)[recordKey] as
+                | { contextOf?: (el: Element) => string | null }
+                | undefined;
+              const type =
+                record && typeof record.contextOf === "function" ? record.contextOf(canvas) : null;
+              if (type === "webgl" || type === "webgl2") {
                 threeScenes++;
               }
             } catch {
@@ -1315,7 +1331,7 @@ export class JSAnimationDetectorService {
             animations: lottieAnimations,
           },
         };
-      });
+      }, LIVE_MOTION_RECORD_KEY);
 
       // Three.js詳細情報を取得（Three.jsが検出された場合のみ）
       let threeDetails: ThreeJSDetails | undefined;

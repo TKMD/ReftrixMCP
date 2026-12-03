@@ -1,0 +1,92 @@
+<!doctype html>
+<!-- 合成 fixture（否定例）: 2 行 × 3 列のカード格子が 1 つのセクションを成す。カードは背景色が違うが横に並び、見出し（h3）も同じ高さに並ぶので、帯に分けず 1 つのセクションのままが正しい（tracked-issues §51 (c)）。
+     Synthetic fixture (negative case): a 2 x 3 card grid makes one section. The cards differ in background but sit side by side and their h3 headings share a row, so it must stay one section (tracked-issues §51 (c)). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Inner band card grid</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 24px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .grid .card {
+        height: 760px;
+        padding: 40px;
+        box-sizing: border-box;
+        border-radius: 8px;
+      }
+      .grid .c0 {
+        background: #fff;
+        border: 1px solid #ccd;
+      }
+      .grid .c1 {
+        background: #e9f1fb;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Inner band card grid hero</h1></section>
+    <section class="grid" data-eval-label="feature">
+      <div class="card c0">
+        <h3>Boards</h3>
+        <p>A short line about boards.</p>
+      </div>
+      <div class="card c1">
+        <h3>Timelines</h3>
+        <p>A short line about timelines.</p>
+      </div>
+      <div class="card c0">
+        <h3>Reports</h3>
+        <p>A short line about reports.</p>
+      </div>
+      <div class="card c1">
+        <h3>Comments</h3>
+        <p>A short line about comments.</p>
+      </div>
+      <div class="card c0">
+        <h3>Reviews</h3>
+        <p>A short line about reviews.</p>
+      </div>
+      <div class="card c1">
+        <h3>Roles</h3>
+        <p>A short line about roles.</p>
+      </div>
+    </section>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

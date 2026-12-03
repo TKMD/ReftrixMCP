@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type * as VramUtilsModule from "../../src/services/vision/vram-utils";
 
 // モックオブジェクトを外部で定義してテストからアクセス可能にする
 const mockPage: {
@@ -67,6 +68,14 @@ vi.mock("playwright", () => ({
   chromium: {
     launch: mockLaunch,
   },
+}));
+
+// 共有ブラウザは空き VRAM で起動引数を決める（ADR-0058 Amendment 2）。host の GPU に依らず今の引数（--disable-gpu）に固定する
+vi.mock("../../src/services/vision/vram-utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof VramUtilsModule>()),
+  queryVramDetailed: vi.fn().mockResolvedValue({ status: "error", reason: "command_failed" }),
+  queryVramByGpu: vi.fn().mockResolvedValue({ status: "error", reason: "command_failed" }),
+  queryVram: vi.fn().mockResolvedValue(null),
 }));
 
 // loggerモック
@@ -190,18 +199,21 @@ describe("PageIngestAdapter GPU有効化", () => {
     it("セキュリティ: 通常サイトでは--no-sandboxが削除されている", async () => {
       await pageIngestAdapter.ingest({ url: "https://example.com" });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--no-sandbox");
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--no-sandbox");
     });
 
-    it("通常サイトでは--gpu-sandbox-start-earlyが設定される", async () => {
+    it("通常サイトでは--gpu-sandbox-start-earlyが設定されない（sandbox の下で GL を壊す）", async () => {
       await pageIngestAdapter.ingest({ url: "https://example.com" });
 
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--gpu-sandbox-start-early"]),
-        })
-      );
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--gpu-sandbox-start-early");
+    });
+
+    it("通常サイトの起動で chromiumSandbox: true が渡される（INV-SEC-CHROMIUM-SANDBOX-003）", async () => {
+      await pageIngestAdapter.ingest({ url: "https://example.com" });
+
+      expect(mockLaunch.mock.calls[0]?.[0]?.chromiumSandbox).toBe(true);
     });
 
     it("通常サイトでは--disable-dev-shm-usageが設定される", async () => {
@@ -214,14 +226,10 @@ describe("PageIngestAdapter GPU有効化", () => {
       );
     });
 
-    it("通常サイトでは--disable-setuid-sandboxが設定される", async () => {
+    it("通常サイトでは効果のない --disable-setuid-sandbox を渡さない", async () => {
       await pageIngestAdapter.ingest({ url: "https://example.com" });
 
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--disable-setuid-sandbox"]),
-        })
-      );
+      expect(mockLaunch.mock.calls[0]?.[0]?.args ?? []).not.toContain("--disable-setuid-sandbox");
     });
   });
 
@@ -248,8 +256,8 @@ describe("PageIngestAdapter GPU有効化", () => {
         enableGPU: true,
       });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--disable-gpu");
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--disable-gpu");
     });
 
     it("enableGPU: trueで--enable-gpu-rasterizationが設定される", async () => {
@@ -265,30 +273,25 @@ describe("PageIngestAdapter GPU有効化", () => {
       );
     });
 
-    it("enableGPU: trueで--ignore-gpu-blocklistが設定される", async () => {
+    it("enableGPU: trueで--ignore-gpu-blocklistが設定されない（ブラウザが危険と判断した GPU を強制しない）", async () => {
       await pageIngestAdapter.ingest({
         url: "https://linear.app",
         enableGPU: true,
       });
 
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--ignore-gpu-blocklist"]),
-        })
-      );
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--ignore-gpu-blocklist");
     });
 
-    it("enableGPU: trueで--gpu-sandbox-start-earlyが設定される", async () => {
+    it("enableGPU: trueで--gpu-sandbox-start-earlyが設定されない（sandbox の下で GL を壊す）", async () => {
       await pageIngestAdapter.ingest({
         url: "https://linear.app",
         enableGPU: true,
       });
 
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--gpu-sandbox-start-early"]),
-        })
-      );
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--gpu-sandbox-start-early");
+      expect(launchCall?.chromiumSandbox).toBe(true);
     });
 
     it("セキュリティ: enableGPU: trueでも--no-sandboxが設定されない", async () => {
@@ -297,8 +300,8 @@ describe("PageIngestAdapter GPU有効化", () => {
         enableGPU: true,
       });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--no-sandbox");
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--no-sandbox");
     });
 
     it("enableGPU: trueで--disable-dev-shm-usageが設定される", async () => {
@@ -314,17 +317,13 @@ describe("PageIngestAdapter GPU有効化", () => {
       );
     });
 
-    it("enableGPU: trueで--disable-setuid-sandboxが設定される", async () => {
+    it("enableGPU: true でも効果のない --disable-setuid-sandbox を渡さない", async () => {
       await pageIngestAdapter.ingest({
         url: "https://linear.app",
         enableGPU: true,
       });
 
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--disable-setuid-sandbox"]),
-        })
-      );
+      expect(mockLaunch.mock.calls[0]?.[0]?.args ?? []).not.toContain("--disable-setuid-sandbox");
     });
   });
 
@@ -406,8 +405,8 @@ describe("PageIngestAdapter GPU有効化", () => {
         disableWebGL: true,
       });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--use-angle=gl");
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--use-angle=gl");
     });
   });
 
@@ -422,11 +421,11 @@ describe("PageIngestAdapter GPU有効化", () => {
         disableWebGL: true,
       });
 
-      const launchCall = mockLaunch.mock.calls[0][0];
+      const launchCall = mockLaunch.mock.calls[0]?.[0];
       // disableWebGLが優先されるため--disable-gpuが設定される
-      expect(launchCall.args).toContain("--disable-gpu");
+      expect(launchCall?.args).toContain("--disable-gpu");
       // --use-angle=glは設定されない
-      expect(launchCall.args).not.toContain("--use-angle=gl");
+      expect(launchCall?.args).not.toContain("--use-angle=gl");
     });
   });
 
@@ -463,8 +462,8 @@ describe("PageIngestAdapter GPU有効化", () => {
     it("全ての設定で--no-sandboxが含まれないこと", async () => {
       // 通常
       await pageIngestAdapter.ingest({ url: "https://example.com" });
-      let launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--no-sandbox");
+      let launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--no-sandbox");
 
       // モジュールリセット
       vi.clearAllMocks();
@@ -477,18 +476,16 @@ describe("PageIngestAdapter GPU有効化", () => {
         url: "https://example.com",
         enableGPU: true,
       });
-      launchCall = mockLaunch.mock.calls[0][0];
-      expect(launchCall.args).not.toContain("--no-sandbox");
+      launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--no-sandbox");
     });
 
-    it("全ての設定で--gpu-sandbox-start-earlyが含まれること", async () => {
+    it("全ての設定で--gpu-sandbox-start-earlyが含まれず chromiumSandbox: true であること", async () => {
       // 通常
       await pageIngestAdapter.ingest({ url: "https://example.com" });
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--gpu-sandbox-start-early"]),
-        })
-      );
+      let launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--gpu-sandbox-start-early");
+      expect(launchCall?.chromiumSandbox).toBe(true);
 
       // モジュールリセット
       vi.clearAllMocks();
@@ -501,11 +498,9 @@ describe("PageIngestAdapter GPU有効化", () => {
         url: "https://example.com",
         enableGPU: true,
       });
-      expect(mockLaunch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          args: expect.arrayContaining(["--gpu-sandbox-start-early"]),
-        })
-      );
+      launchCall = mockLaunch.mock.calls[0]?.[0];
+      expect(launchCall?.args).not.toContain("--gpu-sandbox-start-early");
+      expect(launchCall?.chromiumSandbox).toBe(true);
     });
   });
 });

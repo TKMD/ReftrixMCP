@@ -8,6 +8,7 @@
  * @module services/responsive/multi-viewport-capture.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import { type Browser, type Page, type BrowserContext } from "playwright";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -162,7 +163,10 @@ export class MultiViewportCaptureService {
 
     try {
       // コンテキストを作成（ビューポートサイズ・UA・モバイルの端末エミュレーション）
-      context = await browser.newContext(SharedBrowserManager.getContextOptions(viewport, browser));
+      context = await newLeasedContext(
+        browser,
+        SharedBrowserManager.getContextOptions(viewport, browser)
+      );
 
       page = await context.newPage();
       page.setDefaultTimeout(options.timeout);
@@ -799,7 +803,7 @@ export class MultiViewportCaptureService {
     let page: Page | null = null;
 
     try {
-      context = await browser.newContext({
+      context = await newLeasedContext(browser, {
         viewport: { width, height: 800 },
         userAgent: browserUserAgent(browser),
       });

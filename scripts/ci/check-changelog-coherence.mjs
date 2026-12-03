@@ -314,20 +314,28 @@ export function parseHeading(line) {
 /** @param {string} line */
 export const isKnownRemainders = (line) => /known remainders|既知の残り/i.test(line);
 
+/** Dated wording checked on the whole line, inline code included. */
 const DATED_COMMITMENT = [
   /T\+\d+d/,
   /\d{4}-Q[1-4]/,
   /\(tracked\b/,
-  /deadline/i,
-  /期限/,
   /\d{4}-\d{2}-\d{2}\s*まで/,
   /\bresolution \d{4}-\d{2}-\d{2}/i,
   /\bdue \d{4}-\d{2}-\d{2}/i,
   /\buntil \d{4}-\d{2}-\d{2}/i,
   /\bby \d{4}-\d{2}-\d{2}/i,
 ];
+/**
+ * Bare words checked outside inline code only: identifiers such as
+ * `INV-MOTION-PHASE-DEADLINE-001` or a `deadlineAt` field are not commitments.
+ */
+const DATED_WORDS = [/deadline/i, /期限/];
 /** @param {string} line */
-export const isDatedCommitment = (line) => DATED_COMMITMENT.some((re) => re.test(line));
+export const isDatedCommitment = (line) => {
+  if (DATED_COMMITMENT.some((re) => re.test(line))) return true;
+  const prose = line.replace(/`[^`]*`/g, "");
+  return DATED_WORDS.some((re) => re.test(prose));
+};
 
 /** One-line excerpt: control characters removed, cut at EXCERPT_MAX. @param {string} s */
 const excerpt = (s) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, EXCERPT_MAX);

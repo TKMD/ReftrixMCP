@@ -50,6 +50,8 @@ import {
   extractWarning,
 } from "./result-builder";
 
+import { sanitizedPageMeta } from "../../../utils/page-meta-text";
+
 // Narrative Handler
 import { handleNarrativeAnalysis } from "./narrative-handler";
 import type { NarrativeHandlerInput, NarrativeHandlerResult } from "./types";
@@ -297,7 +299,9 @@ export async function handleDatabasePersistence(
 
   const saveResult = await saveToDatabase(prisma, {
     url: normalizeUrlForStorage(normalizedUrl),
-    title: metadata.title,
+    // ページが返した値は Node 側で整形して保存する（タグ・制御文字除去、長さ上限）
+    // Page-returned values are sanitized in Node before saving (tags / controls removed, capped)
+    ...sanitizedPageMeta(metadata),
     htmlContent: sanitizedHtml,
     screenshot: fetchedScreenshot,
     sourceType: validated.sourceType ?? "user_provided",
@@ -688,8 +692,10 @@ export async function handleNarrativePhase(
     if (layoutServiceResult?.sections) {
       narrativeInput.existingAnalysis.sections = layoutServiceResult.sections;
     }
-    if (layoutServiceResult?.visionFeatures) {
-      narrativeInput.existingAnalysis.visualFeatures = layoutServiceResult.visionFeatures;
+    // visualFeatures（スクリーンショットから決定論的に抽出した色・テーマ）。visionFeatures ではない
+    // visualFeatures (deterministic colours / theme from the screenshot), not `visionFeatures`
+    if (layoutServiceResult?.visualFeatures) {
+      narrativeInput.existingAnalysis.visualFeatures = layoutServiceResult.visualFeatures;
     }
   }
 

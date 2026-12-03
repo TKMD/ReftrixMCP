@@ -21,7 +21,7 @@
 import robotsParser from "robots-parser";
 import { logger } from "../utils/logger";
 import { ROBOTS_TXT } from "../constants";
-import type { RobotsTxtCheckResult } from "../types";
+import type { RobotsFetchErrorDetail, RobotsTxtCheckResult } from "../types";
 import { checkEgressHost, getEgressDispatcher } from "../net/egress";
 
 // =============================================================================
@@ -35,6 +35,22 @@ interface CachedRobotsTxt {
   cachedAt: number;
   /** Whether fetch was successful */
   fetchSuccess: boolean;
+}
+
+/**
+ * robots.txt を取得できなかったこと (原因つき)。キャッシュはしない。
+ * robots.txt could not be fetched (with the cause); never cached.
+ */
+interface RobotsFetchFailure {
+  failed: true;
+  detail: RobotsFetchErrorDetail;
+}
+
+/** 取得結果: 本文 ("" = 制限なし) か失敗 / Fetch outcome: the body ("" = no restrictions) or a failure */
+type RobotsFetchOutcome = string | RobotsFetchFailure;
+
+function fetchFailure(detail: RobotsFetchErrorDetail): RobotsFetchFailure {
+  return { failed: true, detail };
 }
 
 // =============================================================================
@@ -100,12 +116,25 @@ export class RobotsTxtService {
     }
 
     // robots.txtを取得
-    const robotsTxtContent = await this.fetchRobotsTxt(domain);
+    const outcome = await this.fetchRobotsTxt(domain);
+
+    // 取得失敗 → コンサバティブ deny。原因を detail に載せる (失敗はキャッシュしない)
+    // Fetch failure → conservative deny with the cause in detail (failures are not cached)
+    if (typeof outcome !== "string") {
+      this.setCache(domain, null);
+      return {
+        allowed: false,
+        domain,
+        cached: false,
+        reason: "fetch_error",
+        detail: outcome.detail,
+      };
+    }
 
     // キャッシュに保存
-    this.setCache(domain, robotsTxtContent);
+    this.setCache(domain, outcome);
 
-    return this.checkWithRobotsTxt(url, domain, robotsTxtContent, token, false);
+    return this.checkWithRobotsTxt(url, domain, outcome, token, false);
   }
 
   /**
@@ -224,15 +253,15 @@ export class RobotsTxtService {
    *
    * フォールバック:
    * - 404: "" → allow（robots.txtなし = 制限なし）
-   * - 5xx/timeout: null → deny（コンサバティブ）
+   * - 5xx/timeout 等: 失敗 (原因つき) → deny（コンサバティブ）
    */
-  private async fetchRobotsTxt(domain: string): Promise<string | null> {
+  private async fetchRobotsTxt(domain: string): Promise<RobotsFetchOutcome> {
     const robotsUrl = `${domain}/robots.txt`;
 
     // SSRF保護: ドメインのホスト名を検証
     if (this.isBlockedDomain(robotsUrl)) {
       logger.warn("[RobotsTxtService] SSRF blocked for robots.txt fetch", { domain });
-      return null;
+      return fetchFailure("ssrf_blocked");
     }
 
     try {
@@ -240,133 +269,24 @@ export class RobotsTxtService {
       const timeoutId = setTimeout(() => controller.abort(), ROBOTS_TXT.FETCH_TIMEOUT_MS);
 
       try {
-        // 名前解決後の全アドレスが公開であること (INV-SEC-SSRF-EGRESS-GUARD-001)
-        // Every resolved address must be public
+        // 名前解決後の全アドレスが公開であること (INV-SEC-SSRF-EGRESS-GUARD-001)。名前を解決できない
+        // ときも同じ ssrf_blocked にする (分けると内部の名前の有無を探れる oracle になる)
+        // Every resolved address must be public; an unresolvable name is the same ssrf_blocked
+        // (splitting them would be an internal-name oracle)
         if (!(await checkEgressHost(new URL(robotsUrl).hostname)).allowed) {
           logger.warn("[RobotsTxtService] SSRF blocked: host resolves to a non-public address", {
             domain,
           });
-          return null;
+          return fetchFailure("ssrf_blocked");
         }
         // リダイレクト先のSSRFバイパスを防ぐため manual mode
-        let response = await fetch(robotsUrl, {
-          method: "GET",
-          signal: controller.signal,
-          headers: {
-            "User-Agent": ROBOTS_TXT.USER_AGENT,
-            Accept: "text/plain",
-          },
-          redirect: "manual",
-          // 接続時の名前解決も検査し固定する (rebinding 対策) / pinned connection-time lookup
-          ...({ dispatcher: getEgressDispatcher() } as RequestInit),
-        });
-
-        // リダイレクト処理（最大3回、リダイレクト先もSSRF検証）
-        let redirectCount = 0;
-        const MAX_REDIRECTS = 3;
-        while (redirectCount < MAX_REDIRECTS && response.status >= 300 && response.status < 400) {
-          const location = response.headers.get("location");
-          if (!location) {
-            break;
-          }
-
-          // リダイレクト先のURLを解決
-          const redirectUrl = new URL(location, robotsUrl).href;
-
-          // リダイレクト先のSSRF検証
-          if (this.isBlockedDomain(redirectUrl)) {
-            logger.warn("[RobotsTxtService] SSRF blocked redirect target", { domain, redirectUrl });
-            return null;
-          }
-
-          if (!(await checkEgressHost(new URL(redirectUrl).hostname)).allowed) {
-            logger.warn("[RobotsTxtService] SSRF blocked redirect target (resolved address)", {
-              domain,
-            });
-            return null;
-          }
-
-          response = await fetch(redirectUrl, {
-            method: "GET",
-            signal: controller.signal,
-            headers: {
-              "User-Agent": ROBOTS_TXT.USER_AGENT,
-              Accept: "text/plain",
-            },
-            redirect: "manual",
-            // 接続時の名前解決も検査し固定する (rebinding 対策) / pinned connection-time lookup
-            ...({ dispatcher: getEgressDispatcher() } as RequestInit),
-          });
-          redirectCount++;
-        }
+        const first = await this.fetchManual(robotsUrl, controller.signal);
+        const response = await this.followRedirects(first, robotsUrl, domain, controller.signal);
+        if (response === null) return fetchFailure("ssrf_blocked");
 
         // タイムアウトは本文を読み終えるまで生かす (finally で解除、SEC M-2 / CWE-770)
         // Keep the timeout alive until the body is read (cleared in finally).
-
-        // 404: robots.txt doesn't exist → allow everything
-        if (response.status === 404) {
-          logger.info("[RobotsTxtService] No robots.txt found (404)", { domain });
-          return "";
-        }
-
-        // 4xx (non-404): treat as no restrictions
-        if (response.status >= 400 && response.status < 500) {
-          logger.warn("[RobotsTxtService] robots.txt returned client error", {
-            domain,
-            status: response.status,
-          });
-          return "";
-        }
-
-        // 5xx: server error → conservative deny
-        if (response.status >= 500) {
-          logger.warn("[RobotsTxtService] robots.txt returned server error", {
-            domain,
-            status: response.status,
-          });
-          return null;
-        }
-
-        // Content-Type チェック（textでない場合は無視）
-        const contentType = response.headers.get("content-type") ?? "";
-        if (contentType && !contentType.includes("text/")) {
-          logger.warn("[RobotsTxtService] robots.txt returned non-text content", {
-            domain,
-            contentType,
-          });
-          return "";
-        }
-
-        // サイズチェック
-        const contentLength = response.headers.get("content-length");
-        if (contentLength && parseInt(contentLength, 10) > ROBOTS_TXT.MAX_FILE_SIZE) {
-          logger.warn("[RobotsTxtService] robots.txt too large, treating as deny", {
-            domain,
-            size: contentLength,
-          });
-          return null;
-        }
-
-        // 本文は上限まで読んだら止める (Content-Length が無い・偽の場合も、SEC M-2 / CWE-770)
-        // Stop reading at the cap, even without or with a false Content-Length.
-        const text = await readBodyWithCap(response, ROBOTS_TXT.MAX_FILE_SIZE);
-        if (text === null) {
-          logger.warn("[RobotsTxtService] robots.txt body too large, treating as deny", {
-            domain,
-          });
-          return null;
-        }
-
-        // 実際のサイズ再チェック（Content-Lengthがない場合）
-        if (text.length > ROBOTS_TXT.MAX_FILE_SIZE) {
-          logger.warn("[RobotsTxtService] robots.txt body too large, treating as deny", {
-            domain,
-            size: text.length,
-          });
-          return null;
-        }
-
-        return text;
+        return await this.readRobotsBody(response, domain);
       } finally {
         clearTimeout(timeoutId);
       }
@@ -376,16 +296,163 @@ export class RobotsTxtService {
       // AbortError = timeout
       if (error instanceof Error && error.name === "AbortError") {
         logger.warn("[RobotsTxtService] robots.txt fetch timed out", { domain });
-      } else {
-        logger.warn("[RobotsTxtService] Failed to fetch robots.txt", {
-          domain,
-          error: errorMessage,
-        });
+        return fetchFailure("timeout");
+      }
+      const cause = describeCause(error);
+      // 接続時の名前解決で拒否 (DNS rebinding 等) も SSRF として報告する / a connect-time egress refusal is SSRF
+      if (cause === "EGRESS_BLOCKED") {
+        logger.warn("[RobotsTxtService] SSRF blocked at connect time", { domain });
+        return fetchFailure("ssrf_blocked");
+      }
+      // 生のエラーはサーバーログだけに残す (detail は固定の分類) / raw error stays in the server log
+      logger.warn("[RobotsTxtService] Failed to fetch robots.txt", {
+        domain,
+        error: errorMessage,
+        cause,
+      });
+
+      // フェッチ失敗 (接続・TLS・ヘッダ上限超え等) → コンサバティブ deny
+      return fetchFailure("transport");
+    }
+  }
+
+  /** manual redirect + 固定 dispatcher で 1 回 GET する / One GET with manual redirects and the pinned dispatcher */
+  private fetchManual(url: string, signal: AbortSignal): Promise<Response> {
+    return fetch(url, {
+      method: "GET",
+      signal,
+      headers: {
+        "User-Agent": ROBOTS_TXT.USER_AGENT,
+        Accept: "text/plain",
+      },
+      redirect: "manual",
+      // 接続時の名前解決も検査し固定する (rebinding 対策) / pinned connection-time lookup
+      ...({ dispatcher: getEgressDispatcher() } as RequestInit),
+    });
+  }
+
+  /**
+   * リダイレクト処理（最大3回、リダイレクト先もSSRF検証）。
+   * SSRF で拒否したら null、それ以外は最後の応答を返す。
+   * Follow up to 3 redirects, SSRF-checking each target. Null when a target is blocked.
+   */
+  private async followRedirects(
+    initial: Response,
+    robotsUrl: string,
+    domain: string,
+    signal: AbortSignal
+  ): Promise<Response | null> {
+    let response = initial;
+    let redirectCount = 0;
+    const MAX_REDIRECTS = 3;
+    while (redirectCount < MAX_REDIRECTS && response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) {
+        break;
       }
 
-      // フェッチ失敗 → コンサバティブ deny
-      return null;
+      // リダイレクト先のURLを解決
+      const redirectUrl = new URL(location, robotsUrl).href;
+
+      // リダイレクト先のSSRF検証
+      if (this.isBlockedDomain(redirectUrl)) {
+        logger.warn("[RobotsTxtService] SSRF blocked redirect target", { domain, redirectUrl });
+        return null;
+      }
+
+      if (!(await checkEgressHost(new URL(redirectUrl).hostname)).allowed) {
+        logger.warn("[RobotsTxtService] SSRF blocked redirect target (resolved address)", {
+          domain,
+        });
+        return null;
+      }
+
+      response = await this.fetchManual(redirectUrl, signal);
+      redirectCount++;
     }
+    return response;
+  }
+
+  /**
+   * ステータス・Content-Type・Content-Length から早期に結果が決まるなら返す (undefined = 本文を読む)。
+   * Early verdict from status / content type / length ("" = no restrictions, null = deny,
+   * undefined = read the body).
+   */
+  private checkRobotsHeaders(response: Response, domain: string): RobotsFetchOutcome | undefined {
+    // 404: robots.txt doesn't exist → allow everything
+    if (response.status === 404) {
+      logger.info("[RobotsTxtService] No robots.txt found (404)", { domain });
+      return "";
+    }
+
+    // 4xx (non-404): treat as no restrictions
+    if (response.status >= 400 && response.status < 500) {
+      logger.warn("[RobotsTxtService] robots.txt returned client error", {
+        domain,
+        status: response.status,
+      });
+      return "";
+    }
+
+    // 5xx: server error → conservative deny
+    if (response.status >= 500) {
+      logger.warn("[RobotsTxtService] robots.txt returned server error", {
+        domain,
+        status: response.status,
+      });
+      return fetchFailure("server_error");
+    }
+
+    // Content-Type チェック（textでない場合は無視）
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType && !contentType.includes("text/")) {
+      logger.warn("[RobotsTxtService] robots.txt returned non-text content", {
+        domain,
+        contentType,
+      });
+      return "";
+    }
+
+    // サイズチェック
+    const contentLength = response.headers.get("content-length");
+    if (contentLength && parseInt(contentLength, 10) > ROBOTS_TXT.MAX_FILE_SIZE) {
+      logger.warn("[RobotsTxtService] robots.txt too large, treating as deny", {
+        domain,
+        size: contentLength,
+      });
+      return fetchFailure("too_large");
+    }
+    return undefined;
+  }
+
+  /**
+   * ステータス・Content-Type・サイズを確認して本文を返す。
+   * Check status, content type and size, then return the body ("" = no restrictions, null = deny).
+   */
+  private async readRobotsBody(response: Response, domain: string): Promise<RobotsFetchOutcome> {
+    const early = this.checkRobotsHeaders(response, domain);
+    if (early !== undefined) return early;
+
+    // 本文は上限まで読んだら止める (Content-Length が無い・偽の場合も、SEC M-2 / CWE-770)
+    // Stop reading at the cap, even without or with a false Content-Length.
+    const text = await readBodyWithCap(response, ROBOTS_TXT.MAX_FILE_SIZE);
+    if (text === null) {
+      logger.warn("[RobotsTxtService] robots.txt body too large, treating as deny", {
+        domain,
+      });
+      return fetchFailure("too_large");
+    }
+
+    // 実際のサイズ再チェック（Content-Lengthがない場合）
+    if (text.length > ROBOTS_TXT.MAX_FILE_SIZE) {
+      logger.warn("[RobotsTxtService] robots.txt body too large, treating as deny", {
+        domain,
+        size: text.length,
+      });
+      return fetchFailure("too_large");
+    }
+
+    return text;
   }
 
   // ===========================================================================
@@ -462,20 +529,10 @@ export class RobotsTxtService {
   private checkWithRobotsTxt(
     url: string,
     domain: string,
-    robotsTxtContent: string | null,
+    robotsTxtContent: string,
     productToken: string,
     cached: boolean
   ): RobotsTxtCheckResult {
-    // フェッチ失敗（null） → コンサバティブ deny
-    if (robotsTxtContent === null) {
-      return {
-        allowed: false,
-        domain,
-        cached,
-        reason: "fetch_error",
-      };
-    }
-
     // 空文字列（404等） → 制限なし
     if (robotsTxtContent === "") {
       return {
@@ -577,6 +634,18 @@ export function resetRobotsTxtService(): void {
  * 本文を最大 `maxBytes` まで読む。超えたら読み取りを止めて null を返す (SEC M-2、CWE-770)。
  * Reads the body up to `maxBytes`; past it, cancels the read and returns null.
  */
+/**
+ * fetch の失敗の cause (undici のエラーコード等) をログ用に短く表す。client には出さない。
+ * Short description of a fetch failure's cause (e.g. the undici error code) for the server log only.
+ */
+function describeCause(error: unknown): string | undefined {
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  if (!cause || typeof cause !== "object") return undefined;
+  const { code, name } = cause as { code?: unknown; name?: unknown };
+  if (typeof code === "string") return code;
+  return typeof name === "string" ? name : undefined;
+}
+
 async function readBodyWithCap(response: Response, maxBytes: number): Promise<string | null> {
   // 本文のストリームが無い応答 (テストの mock 等) は text() に任せ、呼び出し側のサイズ確認で止める
   // Without a body stream (e.g. test mocks), fall back to text(); the caller still checks the size.

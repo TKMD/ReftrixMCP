@@ -41,7 +41,9 @@ function createMockPage(evaluateResult: Partial<WebGLDetectionResult> = {}): Pag
   };
 
   return {
-    evaluate: vi.fn().mockResolvedValue(defaultResult),
+    // ページは JSON 文字列を返す（オブジェクトだと Object.prototype.then に影響される）
+    // The page returns a JSON string (an object would be exposed to Object.prototype.then)
+    evaluate: vi.fn().mockResolvedValue(JSON.stringify(defaultResult)),
   } as unknown as Page;
 }
 
@@ -340,6 +342,19 @@ describe("WebGLDetectorService", () => {
         expect(result.hasWebGL).toBe(false);
         expect(result.hasCanvas).toBe(false);
         expect(result.detectedLibraries).toEqual([]);
+        expect(result.recommendedWaitStrategy).toBe("standard");
+      });
+
+      it.each([
+        ["an object", { hasWebGL: true }],
+        ["unparsable text", "{not json"],
+        ["a result of the wrong shape", JSON.stringify({ hasWebGL: "yes" })],
+        ["an out-of-range value", JSON.stringify({ canvasCount: -1 })],
+      ])("falls back to the safe defaults when the page returns %s", async (_label, value) => {
+        const mockPage = { evaluate: vi.fn().mockResolvedValue(value) } as unknown as Page;
+        const result = await service.detect(mockPage);
+        expect(result.hasWebGL).toBe(false);
+        expect(result.canvasCount).toBe(0);
         expect(result.recommendedWaitStrategy).toBe("standard");
       });
 

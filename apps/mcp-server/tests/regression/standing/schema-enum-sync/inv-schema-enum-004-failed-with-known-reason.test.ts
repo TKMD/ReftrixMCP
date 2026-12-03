@@ -31,6 +31,7 @@ import { describe, it, expect } from "vitest";
 
 import { FAILED_KNOWN_REASONS } from "@reftrixmcp/core";
 
+import { clientFailureFromReason } from "../../../../src/utils/sanitize-error";
 import { FailedKnownReasonSchema } from "../../../../src/schemas/failed-known-reason.schema";
 import { assertInvName } from "../_setup/inv-assert";
 import { setDifference } from "./_extractors";
@@ -120,7 +121,23 @@ describe("INV-SCHEMA-ENUM-004 EXTENSION — FailedKnownReason 4-layer sync", () 
     it("INV-SCHEMA-ENUM-004: get-job-status.tool.ts applies sanitizeAnalysisErrorForClient before surfacing failedReason / SEC H-01 client-facing sanitiser application", () => {
       assertInvName(expect.getState().currentTestName ?? "", "INV-SCHEMA-ENUM-004");
       const content = readFileSync(GET_JOB_STATUS_TOOL_FILE, "utf-8");
-      expect(content).toMatch(/sanitizeAnalysisErrorForClient/);
+      // ADR-0060 Amendment 1: the tool takes its text from the typed failure (clientFailureFromStatus ->
+      // decodeJobFailure -> renderJobFailureForClient). BullMQ's failedReason never carries a T4 enum (the
+      // failure path writes it to the DB), and the legacy reader that mapped one was removed, so a T4 string
+      // there is INTERNAL_ERROR (no phase number). The T4 -> analysis_pipeline_interrupted mapping stays on
+      // the DB-enum paths (audit.query / data.export) via sanitizeAnalysisErrorForClient.
+      expect(content).toMatch(/clientFailureFromStatus/);
+      const sanitizer = readFileSync(SANITIZE_ERROR_FILE, "utf-8");
+      expect(sanitizer).toMatch(/const T4_REASON_PREFIX = "worker_restart_during_inflight_phase_"/);
+      const fn =
+        /export function sanitizeAnalysisErrorForClient[\s\S]*?\n}\n/.exec(sanitizer)?.[0] ?? "";
+      expect(fn).toMatch(/T4_REASON_PREFIX/);
+      expect(fn).toMatch(/"analysis_pipeline_interrupted"/);
+      expect(sanitizer).not.toMatch(/function decodeLegacyJobFailure/);
+      expect(clientFailureFromReason("worker_restart_during_inflight_phase_3")).toEqual({
+        text: "An internal error occurred",
+        code: "INTERNAL_ERROR",
+      });
     });
 
     it("INV-SCHEMA-ENUM-004: sanitizeAnalysisErrorForClient maps worker_restart_during_inflight_phase_<N> → analysis_pipeline_interrupted (1:1 generic per OQ-T4-SEC-01) / SEC H-01 sanitiser contract", () => {

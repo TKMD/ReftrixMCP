@@ -31,7 +31,11 @@ import http from "node:http";
 import net from "node:net";
 import { pipeline } from "node:stream";
 import type { Duplex } from "node:stream";
-import { checkEgressHost, type ResolvedAddress } from "@reftrixmcp/core";
+import {
+  checkEgressHost,
+  EGRESS_MAX_HEADER_SIZE_BYTES,
+  type ResolvedAddress,
+} from "@reftrixmcp/core";
 import { isBlockedHost } from "./url-validator";
 import { logger } from "./logger";
 
@@ -77,6 +81,23 @@ export function setEgressGuardAllowlistForTesting(hostPorts: readonly string[]):
   testAllowlist = new Set(hostPorts.map((h) => h.toLowerCase()));
 }
 
+let targetRecorder: ((hostPort: string) => void) | null = null;
+
+/**
+ * テスト専用: プロキシが受けた全ての宛先（CONNECT と HTTP、許可・拒否の両方）を `host:port` で記録する。ブラウザが
+ * 待機中に外へ出そうとする通信を測る（INV-SEC-CHROMIUM-SANDBOX-003）。`null` で解除。テスト以外では throw する。
+ * Test-only: record every destination the proxy receives (CONNECT and HTTP, allowed or refused) as `host:port`, to
+ * measure what a browser tries to send while idle. `null` clears it. Throws outside tests.
+ */
+export function setEgressGuardTargetRecorderForTesting(
+  recorder: ((hostPort: string) => void) | null
+): void {
+  if (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test") {
+    throw new Error("setEgressGuardTargetRecorderForTesting is test-only");
+  }
+  targetRecorder = recorder;
+}
+
 // =============================================
 // 宛先の解決と検査 / Target resolution and check
 // =============================================
@@ -92,6 +113,7 @@ export type EgressDecision =
  */
 export async function resolveEgressTarget(host: string, port: number): Promise<EgressDecision> {
   const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
+  targetRecorder?.(`${bare}:${port}`);
   if (!bare) return { allowed: false, reason: "empty host" };
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { allowed: false, reason: "invalid port" };
@@ -312,6 +334,9 @@ function handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
           return undefined;
         },
         timeout: UPSTREAM_TIMEOUT_MS,
+        // 上流の応答ヘッダの上限 (Node の既定 16 KiB では CSP の多いサイトが落ちる。超えたら切断)
+        // Upstream response header cap (Node's 16 KiB default drops CSP-heavy sites; over it closes)
+        maxHeaderSize: EGRESS_MAX_HEADER_SIZE_BYTES,
       };
       const upstream = http.request(requestOptions);
       res.once("close", () => upstream.destroy());
@@ -347,7 +372,11 @@ let proxyPromise: Promise<string> | null = null;
 export function getEgressGuardProxyServer(): Promise<string> {
   if (proxyPromise) return proxyPromise;
   const pending = new Promise<string>((resolve, reject) => {
-    const server = http.createServer(handleHttp);
+    // Chromium からの要求ヘッダも同じ上限で読む (Cookie の多いページの要求を 16 KiB で落とさない)。
+    // 待ち受けは 127.0.0.1 だけで、接続数は MAX_CONNECTIONS で抑える
+    // Read Chromium's request headers with the same cap (so cookie-heavy requests are not dropped
+    // at 16 KiB); the listener is on 127.0.0.1 only and connections are capped by MAX_CONNECTIONS
+    const server = http.createServer({ maxHeaderSize: EGRESS_MAX_HEADER_SIZE_BYTES }, handleHttp);
     server.maxConnections = MAX_CONNECTIONS;
     server.on("connect", handleConnect);
     // WebSocket 等の Upgrade は CONNECT 経由のみ許可 / Upgrades only via CONNECT

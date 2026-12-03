@@ -128,22 +128,14 @@ export class VisionEmbeddingService {
   }
 
   /**
-   * 複数のVisionFeaturesから埋め込みベクトルを一括生成
-   *
-   * @param featuresArray - 視覚特徴量の配列
-   * @returns 768次元ベクトルの配列
+   * キャッシュヒットを results に入れ、未キャッシュの位置とテキストを返す
+   * Fill cache hits into `results` and return the uncached indices and texts
    */
-  async generateBatchVisionEmbeddings(featuresArray: VisionFeatures[]): Promise<number[][]> {
-    if (featuresArray.length === 0) {
-      return [];
-    }
-
-    if (process.env.NODE_ENV === "development") {
-      // eslint-disable-next-line no-console
-      console.error("[VisionEmbedding] Batch processing", featuresArray.length, "items");
-    }
-
-    // キャッシュチェックと未キャッシュアイテムの特定
+  private partitionByCache(featuresArray: VisionFeatures[]): {
+    results: (number[] | undefined)[];
+    uncachedIndices: number[];
+    uncachedTexts: string[];
+  } {
     const results: (number[] | undefined)[] = new Array(featuresArray.length);
     const uncachedIndices: number[] = [];
     const uncachedTexts: string[] = [];
@@ -164,6 +156,52 @@ export class VisionEmbeddingService {
         uncachedTexts.push(visionFeaturesToText(features));
       }
     }
+    return { results, uncachedIndices, uncachedTexts };
+  }
+
+  /**
+   * 生成した埋め込みを元の位置に入れ、キャッシュに保存する
+   * Place generated embeddings at their original indices and cache them
+   */
+  private storeBatchResults(
+    featuresArray: VisionFeatures[],
+    embeddings: number[][],
+    uncachedIndices: number[],
+    results: (number[] | undefined)[]
+  ): void {
+    for (let j = 0; j < uncachedIndices.length; j++) {
+      const originalIndex = uncachedIndices[j];
+      const embedding = embeddings[j];
+      const features = featuresArray[originalIndex ?? 0];
+
+      if (originalIndex !== undefined && embedding && features) {
+        results[originalIndex] = embedding;
+
+        // キャッシュに保存
+        const cacheKey = getCacheKey(features);
+        this.setCacheEntry(cacheKey, embedding);
+      }
+    }
+  }
+
+  /**
+   * 複数のVisionFeaturesから埋め込みベクトルを一括生成
+   *
+   * @param featuresArray - 視覚特徴量の配列
+   * @returns 768次元ベクトルの配列
+   */
+  async generateBatchVisionEmbeddings(featuresArray: VisionFeatures[]): Promise<number[][]> {
+    if (featuresArray.length === 0) {
+      return [];
+    }
+
+    if (process.env.NODE_ENV === "development") {
+      // eslint-disable-next-line no-console
+      console.error("[VisionEmbedding] Batch processing", featuresArray.length, "items");
+    }
+
+    // キャッシュチェックと未キャッシュアイテムの特定
+    const { results, uncachedIndices, uncachedTexts } = this.partitionByCache(featuresArray);
 
     // 未キャッシュアイテムの一括生成
     if (uncachedTexts.length > 0) {
@@ -171,20 +209,7 @@ export class VisionEmbeddingService {
         uncachedTexts,
         "passage"
       );
-
-      for (let j = 0; j < uncachedIndices.length; j++) {
-        const originalIndex = uncachedIndices[j];
-        const embedding = embeddings[j];
-        const features = featuresArray[originalIndex ?? 0];
-
-        if (originalIndex !== undefined && embedding && features) {
-          results[originalIndex] = embedding;
-
-          // キャッシュに保存
-          const cacheKey = getCacheKey(features);
-          this.setCacheEntry(cacheKey, embedding);
-        }
-      }
+      this.storeBatchResults(featuresArray, embeddings, uncachedIndices, results);
     }
 
     // undefinedを除去して返却

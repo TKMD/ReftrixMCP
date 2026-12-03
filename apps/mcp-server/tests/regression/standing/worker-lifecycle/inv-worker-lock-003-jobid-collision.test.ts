@@ -7,7 +7,7 @@
  * INV-WORKER-LOCK-003: BullMQ jobId uniqueness contract.
  *
  * Extends INV-WORKER-LOCK-003 (pre-existing ACQ / REL / EXT / RACE / UNREACH)
- * with the PR-D-6 RC-A atomic SETNX Lua claim + post-add timestamp delta
+ * with the PR-D-6 RC-A atomic SETNX Lua claim + pre-add incumbent probe
  * check + 5-variant `EnqueueResult` discriminated union (PR-D-7 Phase 2 Wave 2
  * Option Z-a narrowed 6 → 5; dead `race_lost_atomic` variant removed — see
  * ADR-0018 Amendment 6 §Implementation Notes). Covers both the backfill queue
@@ -19,7 +19,7 @@
  *   - Block A (4): AST source-pin — generic helper + backfill helper +
  *                   page-analyze helper exports + Zod schema `.strict()` contract.
  *   - Block B (4): Fixture-based contract — atomic SETNX outcome, post-add
- *                   timestamp delta, 5-variant exhaustive union reachability,
+ *                   pre-add incumbent probe, 5-variant exhaustive union reachability,
  *                   Zod schema runtime enforcement.
  *   - Block C (4): Real Prisma + real Redis — concurrent race (1 winner + 9
  *                   losers), truncate helpers, FIND-SEC-01 PII-free audit
@@ -38,13 +38,16 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as crypto from "node:crypto";
+import { readFileSync } from "node:fs";
+import * as path from "node:path";
 import { PrismaClient } from "@prisma/client";
-import type { Queue } from "bullmq";
+import { Worker, type Queue } from "bullmq";
 import { assertInvName } from "../_setup/inv-assert";
 import { scanText } from "../_setup/z-strict-object-scan";
 import { addMcpServerSourceFile, createAstProject } from "../schema-enum-sync/_extractors";
 import {
   addEmbeddingBackfillJobWithGuard,
+  addEmbeddingBackfillRetryJob,
   CollisionAuditPayloadSchema,
   createEmbeddingBackfillQueue,
   JOBID_TRUNCATED_REGEX,
@@ -52,10 +55,11 @@ import {
   type EmbeddingBackfillJobData,
   type EmbeddingBackfillJobResult,
 } from "../../../../src/queues/embedding-backfill-queue";
+import { type EnqueueResult } from "../../../../src/queues/enqueue-with-collision-guard";
 import {
-  buildRetryJobId,
-  type EnqueueResult,
-} from "../../../../src/queues/enqueue-with-collision-guard";
+  addPageAnalyzeJobWithGuard,
+  createPageAnalyzeQueue,
+} from "../../../../src/queues/page-analyze-queue";
 import {
   setAuditLogPrismaClientFactory,
   resetAuditLogPrismaClientFactory,
@@ -330,42 +334,35 @@ describe("INV-WORKER-LOCK-003: BullMQ jobId collision guard (RC-A)", () => {
       expect(loserLimboForced.jobId).toMatch(/__part_text$/);
     });
 
-    it("INV-WORKER-LOCK-003: B2 — post-add timestamp delta: stale retention (>100ms) routes to enqueued_retry, fresh job stays enqueued_new", () => {
-      // Plan §3.1.2 Layer 2 binding: after `queue.add`, compare
-      // `job.timestamp` vs `Date.now()`. Delta > 100ms means BullMQ returned
-      // a retained terminal job (not a fresh insert) → route through
-      // `handleProbeTerminal` / `handleCollisionEnqueue`.
-      const STALE_THRESHOLD_MS = 100;
-      const now = Date.now();
-      const freshTimestamp = now - 5; // 5ms old
-      const staleTimestamp = now - 250; // 250ms old (> 100ms threshold)
-
-      const freshIsStale = freshTimestamp < now - STALE_THRESHOLD_MS;
-      const staleIsStale = staleTimestamp < now - STALE_THRESHOLD_MS;
-      expect(freshIsStale).toBe(false);
-      expect(staleIsStale).toBe(true);
-
-      // Fresh path → outcome "enqueued_new" (winner's happy path).
-      const freshResult: EnqueueResult = {
-        outcome: "enqueued_new",
-        jobId: "abcd1234-5678-7890-abcd-ef1234567890__part_text",
-        collision: null,
-      };
-      expect(freshResult.outcome).toBe("enqueued_new");
-      expect(freshResult.collision).toBeNull();
-
-      // Stale path → outcome "enqueued_retry" with retryJobId suffix.
-      const origJobId = "abcd1234-5678-7890-abcd-ef1234567890__part_text";
-      const retryJobId = buildRetryJobId(origJobId);
-      const staleResult: EnqueueResult = {
-        outcome: "enqueued_retry",
-        jobId: retryJobId,
-        collision: "completed",
-        retryJobId,
-      };
-      expect(staleResult.outcome).toBe("enqueued_retry");
-      // UP-5 binding: retry suffix is `__retry_<uuidv7-or-v4>` (36-char hex).
-      expect(staleResult.jobId).toMatch(/__retry_[0-9a-f-]{36}$/);
+    it("INV-WORKER-LOCK-003: B2 — claim winner probes queue.getJob BEFORE queue.add (no post-add timestamp heuristic)", () => {
+      // BullMQ `queue.add` returns a locally built Job (timestamp = now) even
+      // when the jobId already exists, so a post-add `job.timestamp` check can
+      // never detect a retained terminal job (real-Redis proof: C13 / C15).
+      // Pin the contract in source: handleAtomicAdd calls getJob before add,
+      // and the old threshold constant is gone.
+      const src = readFileSync(
+        path.resolve(__dirname, "../../../../src/queues/enqueue-with-collision-guard.ts"),
+        "utf8"
+      );
+      // AST, not a string slice, so reformatting cannot break the pin
+      // (tracked-issues/testing.md §44).
+      const sf = addMcpServerSourceFile(
+        createAstProject(),
+        "src/queues/enqueue-with-collision-guard.ts"
+      );
+      const fn = sf.getFunctions().find((f) => f.getName() === "handleAtomicAdd");
+      expect(fn, "handleAtomicAdd must exist").toBeTruthy();
+      const calls = fn!
+        .getDescendants()
+        .filter((d) => d.getKindName() === "CallExpression")
+        .map((c) => ({ text: c.getFirstChild()?.getText() ?? "", pos: c.getStart() }));
+      const getJob = calls.find((c) => c.text === "queue.getJob");
+      const add = calls.find((c) => c.text === "queue.add");
+      expect(getJob, "handleAtomicAdd must call queue.getJob").toBeTruthy();
+      expect(add, "handleAtomicAdd must call queue.add").toBeTruthy();
+      expect(getJob!.pos).toBeLessThan(add!.pos);
+      expect(src).not.toMatch(/STALE_JOB_TIMESTAMP_THRESHOLD_MS/);
+      expect(src).toMatch(/state === "prioritized"/);
     });
 
     it("INV-WORKER-LOCK-003: B3 — 5-variant exhaustive union: all outcomes reachable from production code path (PR-D-7 Phase 2 Wave 2 Option Z-a: race_lost_atomic removed)", () => {
@@ -621,6 +618,211 @@ describe("INV-WORKER-LOCK-003: BullMQ jobId collision guard (RC-A)", () => {
           loser.outcome
         );
         expect(loser.jobId).toBeTruthy();
+      }
+    }, 60_000);
+
+    it.each(["failed", "completed"] as const)(
+      "INV-WORKER-LOCK-003: C13 — re-enqueue while the same jobId is retained as %s: real BullMQ routes to enqueued_retry and queues a new job (never a silent enqueued_new no-op)",
+      async (terminal) => {
+        // Regression (2026-11-09 analysis-performance test): BullMQ `queue.add`
+        // with an existing jobId returns a locally built Job whose `timestamp`
+        // is `Date.now()`, so the old post-add timestamp check never fired and
+        // the guard reported `enqueued_new` while nothing was queued.
+        const webPageId = await seedWebPage();
+        const first = await addEmbeddingBackfillJobWithGuard(queue, {
+          webPageId,
+          category: "part_text",
+        });
+        expect(first.outcome).toBe("enqueued_new");
+
+        // Drive the job to the retained terminal state with a real Worker.
+        const worker = new Worker(
+          queue.name,
+          async () => {
+            if (terminal === "failed") throw new Error("C13 forced failure");
+            return { ok: true };
+          },
+          { connection: { host: redisConfig.host, port: redisConfig.port }, autorun: true }
+        );
+        try {
+          const deadline = Date.now() + 20_000;
+          for (;;) {
+            const st = await (await queue.getJob(first.jobId))?.getState();
+            if (st === terminal) break;
+            if (Date.now() > deadline)
+              throw new Error(`job did not reach ${terminal}: ${String(st)}`);
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        } finally {
+          await worker.close();
+        }
+
+        const again = await addEmbeddingBackfillJobWithGuard(queue, {
+          webPageId,
+          category: "part_text",
+        });
+        expect(again.outcome).toBe("enqueued_retry");
+        expect(again.collision).toBe(terminal);
+        expect(again.jobId).not.toBe(first.jobId);
+        const queued = await queue.getJob(again.jobId);
+        expect(queued).toBeDefined();
+        expect(["waiting", "prioritized", "delayed"]).toContain(await queued!.getState());
+      },
+      60_000
+    );
+
+    it("INV-WORKER-LOCK-003: C14 — re-enqueue while the same jobId is still waiting (incl. BullMQ 'prioritized'): reused_active, nothing new queued", async () => {
+      const webPageId = await seedWebPage();
+      const first = await addEmbeddingBackfillJobWithGuard(queue, {
+        webPageId,
+        category: "part_text",
+      });
+      expect(first.outcome).toBe("enqueued_new");
+      const again = await addEmbeddingBackfillJobWithGuard(queue, {
+        webPageId,
+        category: "part_text",
+      });
+      expect(again.outcome).toBe("reused_active");
+      expect(again.jobId).toBe(first.jobId);
+      const prio = await queue.add(
+        "c14",
+        { webPageId, category: "part_text" } as EmbeddingBackfillJobData,
+        {
+          jobId: `${webPageId}__c14`,
+          priority: 5,
+        }
+      );
+      expect(await prio.getState()).toBe("prioritized");
+    }, 60_000);
+
+    it("INV-WORKER-LOCK-003: C15 — page-analyze re-submit of a waiting (prioritized) URL: guard returns reused_active, never a silent enqueued_new", async () => {
+      const pageQueue = createPageAnalyzeQueue({ host: redisConfig.host, port: redisConfig.port });
+      try {
+        await pageQueue.waitUntilReady();
+        const url = `https://example.com/inv-worker-lock-003/c15/${crypto.randomUUID()}`;
+        const first = await addPageAnalyzeJobWithGuard(pageQueue, {
+          webPageId: crypto.randomUUID(),
+          url,
+          options: {},
+        });
+        expect(first.outcome).toBe("enqueued_new");
+        expect(await (await pageQueue.getJob(first.jobId))!.getState()).toBe("prioritized");
+        const again = await addPageAnalyzeJobWithGuard(pageQueue, {
+          webPageId: crypto.randomUUID(),
+          url,
+          options: {},
+        });
+        expect(again.outcome).toBe("reused_active");
+        expect(again.jobId).toBe(first.jobId);
+        await (await pageQueue.getJob(first.jobId))?.remove();
+      } finally {
+        await pageQueue.close();
+      }
+    }, 60_000);
+
+    async function retainAsCompleted(webPageId: string): Promise<string> {
+      const first = await addEmbeddingBackfillJobWithGuard(queue, {
+        webPageId,
+        category: "part_text",
+      });
+      const worker = new Worker(queue.name, async () => ({ ok: true }), {
+        connection: { host: redisConfig.host, port: redisConfig.port },
+      });
+      try {
+        const deadline = Date.now() + 20_000;
+        while ((await (await queue.getJob(first.jobId))?.getState()) !== "completed") {
+          if (Date.now() > deadline) throw new Error("job did not complete");
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      } finally {
+        await worker.close();
+      }
+      return first.jobId;
+    }
+
+    async function pendingRetries(origJobId: string): Promise<string[]> {
+      const jobs = await queue.getJobs(["waiting", "prioritized", "delayed", "active"]);
+      return jobs.map((j) => String(j.id)).filter((id) => id.startsWith(`${origJobId}__retry_`));
+    }
+
+    it("INV-WORKER-LOCK-003: C16 — sequential re-submits of a retained completed job create ONE retry and then reuse it (TDA M-1)", async () => {
+      const webPageId = await seedWebPage();
+      const orig = await retainAsCompleted(webPageId);
+      const a = await addEmbeddingBackfillJobWithGuard(queue, { webPageId, category: "part_text" });
+      const b = await addEmbeddingBackfillJobWithGuard(queue, { webPageId, category: "part_text" });
+      const c = await addEmbeddingBackfillJobWithGuard(queue, { webPageId, category: "part_text" });
+      expect(a.outcome).toBe("enqueued_retry");
+      expect(b.outcome).toBe("reused_active");
+      expect(c.outcome).toBe("reused_active");
+      expect(b.jobId).toBe(a.jobId);
+      expect(c.jobId).toBe(a.jobId);
+      expect(await pendingRetries(orig)).toEqual([a.jobId]);
+    }, 60_000);
+
+    it("INV-WORKER-LOCK-003: C17 — 5 concurrent re-submits of a retained completed job leave exactly one pending retry (TDA M-1)", async () => {
+      const webPageId = await seedWebPage();
+      const orig = await retainAsCompleted(webPageId);
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          addEmbeddingBackfillJobWithGuard(queue, { webPageId, category: "part_text" })
+        )
+      );
+      const retries = await pendingRetries(orig);
+      expect(retries).toHaveLength(1);
+      for (const r of results) expect(r.jobId).toBe(retries[0]);
+    }, 60_000);
+
+    it("INV-WORKER-LOCK-003: C18 — a retry added by the analysis-status guard is reused by a later guarded enqueue (no second retry)", async () => {
+      const webPageId = await seedWebPage();
+      const orig = await retainAsCompleted(webPageId);
+      const guardRetry = await addEmbeddingBackfillRetryJob(
+        queue,
+        { webPageId, category: "part_text" },
+        { delay: 30_000 }
+      );
+      const later = await addEmbeddingBackfillJobWithGuard(queue, {
+        webPageId,
+        category: "part_text",
+      });
+      expect(later.outcome).toBe("reused_active");
+      expect(later.jobId).toBe(guardRetry);
+      expect(await pendingRetries(orig)).toEqual([guardRetry]);
+    }, 60_000);
+
+    it("INV-WORKER-LOCK-003: C19 — while the original job is active, the guard retry is added as a delayed job (not deduplicated into the running one)", async () => {
+      const webPageId = await seedWebPage();
+      const first = await addEmbeddingBackfillJobWithGuard(queue, {
+        webPageId,
+        category: "part_text",
+      });
+      let release: () => void = () => undefined;
+      const hold = new Promise<void>((r) => {
+        release = r;
+      });
+      const worker = new Worker(
+        queue.name,
+        async () => {
+          await hold;
+          return { ok: true };
+        },
+        { connection: { host: redisConfig.host, port: redisConfig.port } }
+      );
+      try {
+        const deadline = Date.now() + 20_000;
+        while ((await (await queue.getJob(first.jobId))?.getState()) !== "active") {
+          if (Date.now() > deadline) throw new Error("job did not become active");
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const retryId = await addEmbeddingBackfillRetryJob(
+          queue,
+          { webPageId, category: "part_text" },
+          { delay: 30_000 }
+        );
+        expect(retryId.startsWith(`${first.jobId}__retry_`)).toBe(true);
+        expect(await (await queue.getJob(retryId))?.getState()).toBe("delayed");
+      } finally {
+        release();
+        await worker.close();
       }
     }, 60_000);
 

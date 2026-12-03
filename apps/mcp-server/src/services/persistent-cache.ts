@@ -156,6 +156,15 @@ const DEFAULT_MAX_KEY_LENGTH = 256;
 /** デフォルトの最大値サイズ（10MB） */
 const DEFAULT_MAX_VALUE_SIZE = 10 * 1024 * 1024;
 
+// temp 名の連番 (プロセス内で単調増加) / In-process monotonic temp-name sequence
+let tempSequence = 0;
+
+/** 次の temp 名連番 / Next temp-name sequence number */
+function nextTempSequence(): number {
+  tempSequence += 1;
+  return tempSequence;
+}
+
 export class PersistentCache<T> {
   private readonly dbPath: string;
   private readonly maxSize: number;
@@ -186,6 +195,11 @@ export class PersistentCache<T> {
   private isClosed: boolean = false;
   private isInitialized: boolean = false;
   private initPromise: Promise<void> | null = null;
+  // 既存の cache.json を読み終えたか (無い場合も含む)。読み込みが失敗・未完了なら
+  // close の flush で既存ファイルを空や途中の map で置き換えない。
+  // Whether the existing cache.json was read (or did not exist). If the load failed
+  // or never finished, the close flush must not replace the file with a partial map.
+  private loadSucceeded = false;
 
   constructor(options: PersistentCacheOptions) {
     // パストラバーサル対策: dbPathを検証
@@ -312,6 +326,7 @@ export class PersistentCache<T> {
 
       // 既存データの読み込みを試行
       await this.loadFromDisk();
+      this.loadSucceeded = true;
       this.isInitialized = true;
       this.log("debug", "Initialized", { size: this.entries.size });
     } catch (error) {
@@ -371,9 +386,21 @@ export class PersistentCache<T> {
     this.hits++;
     this.log("debug", "Hit", { key, ignoreExpiry: options?.ignoreExpiry });
 
-    // 永続化は遅延実行
-    this.saveToDiskDebounced();
-
+    // hit ではディスクに書かない (INV-CACHE-NO-REWRITE-ON-HIT-006)。書き込みは cache
+    // 全体の書き直しで、4203 件で 478ms event loop を止め、検索 hit ごとに走っていた。
+    // LRU 順と lastAccessedAt / accessCount はメモリでだけ更新し、次の set / delete /
+    // 期限切れ削除でまとめて書く。close で書くのは skipFlushOnClose=false の MCP server
+    // だけで (shutdown で closeEmbeddingCache を呼ぶ)、worker は close で書かない。
+    // 書かれなかった分は保存済みの値で読み込む (LRU 順が少し古くなるだけで、TTL は
+    // expiresAt で決まるので影響しない)。
+    // A hit never writes to disk (INV-CACHE-NO-REWRITE-ON-HIT-006): a write rewrites the
+    // whole cache (478 ms of event loop at 4203 entries) and used to run after every
+    // search hit. LRU order, lastAccessedAt and accessCount change in memory only and are
+    // written with the next set / delete / expiry removal. Only the MCP server
+    // (skipFlushOnClose=false, closeEmbeddingCache on shutdown) also writes on close;
+    // workers never flush on close. Unwritten bookkeeping loads with the stored values:
+    // the LRU order is slightly stale, and TTL is unaffected because it depends on
+    // expiresAt only.
     return entry.value;
   }
 
@@ -548,15 +575,7 @@ export class PersistentCache<T> {
     //   worker (skipFlushOnClose=true): saveToDisk() を skip し close 毎の 70MB temp 生成を除去。
     //   MCP server (skipFlushOnClose=false): 最終 flush で cache 永続性を保つ。
     if (!this.skipFlushOnClose) {
-      try {
-        await this.saveToDisk();
-      } catch (e) {
-        // SEC-L-02 / security.md §isDevelopment ガード禁止: 空 catch で silent 吸収せず
-        // 全環境で logger.warn 出力 (close 時の flush 失敗は non-fatal)。
-        this.log("warn", "Final flush on close failed (non-fatal)", {
-          error: (e as Error).message,
-        });
-      }
+      await this.flushOnClose();
     }
 
     this.isClosed = true;
@@ -564,6 +583,34 @@ export class PersistentCache<T> {
     this.accessOrder = [];
 
     this.log("debug", "Closed", { skipFlushOnClose: this.skipFlushOnClose });
+  }
+
+  /**
+   * close の最終 flush。初期化 (cache.json の読み込み) を待ってから書き、読み込みが
+   * 終わっていなければ書かない。読み込み中に書くと、既存の cache.json を空や途中の
+   * map で原子的に置き換えてしまう (MCP server が cache を作った直後の SIGTERM)。
+   * The final flush of close(): waits for initialisation (loading cache.json) and skips
+   * the write when the load did not finish, so a SIGTERM right after the MCP server
+   * creates the cache cannot replace the existing file with an empty or partial map.
+   */
+  private async flushOnClose(): Promise<void> {
+    await this.initPromise?.catch(() => undefined);
+    if (!this.loadSucceeded) {
+      // enableLogging に関わらず出す (既存ファイルを守った記録) / Always logged
+      logger.warn("Skipped final flush on close: cache file was not loaded (non-fatal)", {
+        dbPath: this.dbPath,
+      });
+      return;
+    }
+    try {
+      await this.saveToDisk();
+    } catch (e) {
+      // SEC-L-02 / security.md §isDevelopment ガード禁止: 空 catch で silent 吸収せず
+      // 全環境で logger.warn 出力 (close 時の flush 失敗は non-fatal)。
+      this.log("warn", "Final flush on close failed (non-fatal)", {
+        error: (e as Error).message,
+      });
+    }
   }
 
   /**
@@ -770,24 +817,76 @@ export class PersistentCache<T> {
     }
   }
 
+  // 書き込み中の save と、その間に要求された save をまとめた 1 本
+  // The save in flight, and the one save that coalesces requests made meanwhile
+  private saveInFlight: Promise<void> | null = null;
+  private saveQueued: Promise<void> | null = null;
+
   /**
-   * ディスクにデータを保存（リトライ付き）
+   * ディスクにデータを保存する。書き込みは同時に 1 本だけで、書き込み中に来た
+   * 要求は 1 本にまとめ、今の書き込みが終わってから全 entry を書く
+   * (INV-CACHE-WRITE-SINGLE-FLIGHT-005)。呼び出し元の Promise は、その時点の
+   * entry を含む書き込みが終わってから解決する。
+   *
+   * Saves to disk with at most one write in flight. Requests made during a write
+   * coalesce into one follow-up write of every entry, so callers that do not await
+   * set() cannot pile up full-cache copies in memory. Each returned promise settles
+   * after a write that includes the entries present when it was called.
    */
-  private async saveToDisk(): Promise<void> {
+  private saveToDisk(): Promise<void> {
+    if (this.saveQueued) return this.saveQueued;
+    if (!this.saveInFlight) return this.startSave();
+
+    const queued = this.saveInFlight
+      .catch(() => undefined)
+      .then((): Promise<void> => {
+        this.saveQueued = null;
+        // close() で skipFlushOnClose のとき、消した map で上書きしない
+        // After close() with skipFlushOnClose, never overwrite with the cleared map
+        if (this.isClosed) return Promise.resolve();
+        return this.saveInFlight ?? this.startSave();
+      });
+    this.saveQueued = queued;
+    return queued;
+  }
+
+  private startSave(): Promise<void> {
+    const run = this.writeSnapshotToDisk().finally(() => {
+      if (this.saveInFlight === run) this.saveInFlight = null;
+    });
+    this.saveInFlight = run;
+    return run;
+  }
+
+  /**
+   * 現在の entry をディスクに書く（リトライ付き）
+   * Writes the current entries to disk (with retries)
+   */
+  private async writeSnapshotToDisk(): Promise<void> {
     const filePath = this.getStoragePath();
     const data = this.prepareStorageData();
-    const content = JSON.stringify(data, null, 2);
+    // 整形なしで書く (書き込み時間とサイズを減らす)。読み込みは JSON.parse なので
+    // 以前の整形済み cache.json もそのまま読める。
+    // Written without indentation (less time and size); JSON.parse still reads
+    // the older pretty-printed cache.json files.
+    const content = JSON.stringify(data);
 
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt < this.writeRetries; attempt++) {
       // アトミック書き込み（一時ファイル経由）
-      // PID + timestamp でtmpファイルを分離し、複数プロセス間の競合を防止。
+      // PID + timestamp + プロセス内の連番で tmp ファイルを分離する。連番は同じ ms に
+      // 同じプロセスの 2 つの書き込みが重なっても名前が衝突しないためのもの。
       // temp 名 prefix は SSOT (`CACHE_TEMP_PREFIX`) から derive (二重管理排除)。
-      // filePath = `<dbPath>/cache.json`、CACHE_TEMP_PREFIX = `cache.json.tmp.` のため
-      // tempPath basename = `cache.json.tmp.<pid>.<ts>`。
+      // basename = `cache.json.tmp.<pid>.<ts>.<seq>` (旧形式 `<pid>.<ts>` も
+      // CACHE_TEMP_REGEX と sweep の pid 抽出に一致する)。
+      // PID + timestamp + an in-process sequence: the sequence keeps two writes of one
+      // process in the same millisecond from sharing a temp name.
       const dir = path.dirname(filePath);
-      const tempPath = path.join(dir, `${CACHE_TEMP_PREFIX}${process.pid}.${Date.now()}`);
+      const tempPath = path.join(
+        dir,
+        `${CACHE_TEMP_PREFIX}${process.pid}.${Date.now()}.${nextTempSequence()}`
+      );
       let renamed = false;
       try {
         // ディレクトリが存在することを確認

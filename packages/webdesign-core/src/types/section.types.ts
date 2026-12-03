@@ -135,6 +135,25 @@ export const ElementInfoSchema = z.object({
   classes: z.array(z.string()),
   /** 要素ID */
   id: z.string().optional(),
+  /**
+   * 取り込み時に振った要素番号（`data-reftrix-pid`）。実測位置との結合に使う。実測を渡したときだけ入る。
+   * Element number assigned at ingest (`data-reftrix-pid`), used to join measured geometry;
+   * set only when measured geometry is given.
+   */
+  pid: z.number().int().nonnegative().optional(),
+  /**
+   * 大きなブロックを帯に分けたときの、この帯の番号（1 から）と帯の総数。帯のセクションは根の
+   * 番号・selector（`::band(n)` を付けたもの）を持ち、位置は帯の実測（ADR-0056 Amendment 6）。
+   * Set when this section is one band of a large block split into bands: 1-based index and the
+   * number of bands. A band section carries the root's pid and selector (with `::band(n)`) and the
+   * band's measured position (ADR-0056 Amendment 6).
+   */
+  band: z
+    .object({
+      index: z.number().int().positive(),
+      of: z.number().int().min(2),
+    })
+    .optional(),
 });
 export type ElementInfo = z.infer<typeof ElementInfoSchema>;
 
@@ -154,8 +173,83 @@ export const PositionInfoSchema = z.object({
   height: z.number(),
   /** ページ内相対位置（0-100%） - 0が先頭、100が末尾 */
   estimatedTop: z.number().min(0).max(100).optional(),
+  /**
+   * 位置が実測（true）か推定（false）か。実測を渡さなかったときは未設定（従来どおり推定）。
+   * Whether the position is measured (true) or estimated (false); unset when no measured
+   * geometry was given (the legacy estimate).
+   */
+  measured: z.boolean().optional(),
 });
 export type PositionInfo = z.infer<typeof PositionInfoSchema>;
+
+// =========================================
+// Measured Geometry (detect option)
+// =========================================
+
+/**
+ * 文書座標の矩形（px）/ Document-space rect (px)
+ */
+export interface MeasuredRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /**
+   * computed `position` が fixed / sticky のとき（大きな要素だけ記録される）。固定のオーバーレイを
+   * セクションから外すのに使う。/ Set when the computed `position` is fixed / sticky (recorded for
+   * large elements only); used to drop fixed overlays from the sections.
+   */
+  positioning?: "fixed" | "sticky";
+  /**
+   * computed `background-color`（`rgb()` / `rgba()` の形に検証済み、大きな要素だけ記録される）。
+   * 大きなブロックを背景色の変化で帯に分けるのに使う（ADR-0056 Amendment 6）。
+   * Computed `background-color` (validated to the `rgb()` / `rgba()` shape; recorded for large
+   * elements only). Used to split a large block into bands at background changes (ADR-0056
+   * Amendment 6).
+   */
+  backgroundColor?: string;
+}
+
+/**
+ * 取り込み時（ブラウザ）に実測した要素の位置。`detect()` に渡すと、根要素の番号属性で結合し、
+ * 実測がある要素は推定の代わりに実測の位置を使う（分類・順序・estimatedTop・hero/footer の前）。
+ * 値は呼び出し側で検証済み（有限・範囲内）であること。
+ *
+ * Element geometry measured in the browser at ingest. Passed to `detect()`, it is joined by the
+ * root element's number attribute; measured elements use the measured position instead of the
+ * estimate, before classification, ordering, estimatedTop and hero/footer enforcement. Values
+ * must already be validated by the caller (finite, in range).
+ */
+export interface SectionMeasuredGeometry {
+  /** 要素番号の属性名（例: `data-reftrix-pid`）/ Number attribute name */
+  pidAttribute: string;
+  /** 番号 → 文書座標の矩形 / pid → document-space rect */
+  rects: ReadonlyMap<number, MeasuredRect>;
+  /** 文書の高さ（px）/ Document height (px) */
+  documentHeight: number;
+  /**
+   * 測ったときのビューポート（px）。あれば幅でセクションの根を選び、高さで hero / navigation の
+   * 位置を判定する。無ければ 1920x1080 とみなす。
+   * Viewport at measurement time (px). Its width selects section roots and its height drives the
+   * hero / navigation position rules; 1920x1080 is assumed when absent.
+   */
+  viewport?: { width: number; height: number };
+  /**
+   * 描画されていない（大きさ 0）要素の番号。この要素はセクションにしない。ここにも `rects` にも
+   * 無い番号は「測れなかった」扱いで、文書順で前後の実測の間に置く。
+   * Numbers of unrendered (zero-size) elements, never made sections. A number in neither this set
+   * nor `rects` is "not measured" and is placed between its measured neighbours in document order.
+   */
+  hiddenPids?: ReadonlySet<number>;
+}
+
+/**
+ * `SectionDetector.detect()` の呼び出しごとのオプション / Per-call options of `detect()`
+ */
+export interface SectionDetectOptions {
+  /** 実測位置（無ければ従来の推定）/ Measured geometry (estimate when absent) */
+  measuredGeometry?: SectionMeasuredGeometry | undefined;
+}
 
 // =========================================
 // Heading Info

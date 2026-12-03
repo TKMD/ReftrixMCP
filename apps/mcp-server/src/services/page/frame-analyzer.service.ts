@@ -28,6 +28,7 @@ import sharp from "../../utils/sharp-safe";
 import { logger, isDevelopment } from "../../utils/logger";
 import {
   FRAME_RASTER_ALLOW,
+  FRAME_SHARP_INPUT_OPTIONS,
   VIDEO_FRAME_SNAPSHOT_MAX_BYTES,
   readRasterFileSnapshot,
 } from "../../utils/image-format-gate";
@@ -339,8 +340,8 @@ async function compareImages(
     VIDEO_FRAME_SNAPSHOT_MAX_BYTES
   );
   const [img1, img2] = await Promise.all([
-    sharp(snapshot1).raw().toBuffer({ resolveWithObject: true }),
-    sharp(snapshot2).raw().toBuffer({ resolveWithObject: true }),
+    sharp(snapshot1, FRAME_SHARP_INPUT_OPTIONS).raw().toBuffer({ resolveWithObject: true }),
+    sharp(snapshot2, FRAME_SHARP_INPUT_OPTIONS).raw().toBuffer({ resolveWithObject: true }),
   ]);
 
   const { data: data1, info: info1 } = img1;

@@ -27,16 +27,17 @@ import {
   TimeoutCalculator,
 } from "../../../services/vision/timeout-calculator";
 
+import { MAX_EXTENDED_TIMEOUT } from "./timeout-constants";
+
 // Re-export for external use
 export { VisionTimeouts, HardwareType };
 
 /**
- * 最大延長タイムアウト（25分）
- *
- * CPU_LARGE (20分) + オーバーヘッド (5分) を考慮した最大値。
- * ユーザー指定のタイムアウトがこれより大きい場合はユーザー指定を使用。
+ * 最大延長タイムアウト（25分）。定義は leaf の `timeout-constants.ts`（worker が循環なしで読むため）。
+ * Maximum extended timeout (25 min); defined in the leaf `timeout-constants.ts` so the worker can
+ * read it without an import cycle.
  */
-export const MAX_EXTENDED_TIMEOUT = 25 * 60 * 1000; // 25分 = 1,500,000ms
+export { MAX_EXTENDED_TIMEOUT };
 
 /**
  * タイムアウトエラー

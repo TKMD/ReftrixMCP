@@ -8,6 +8,10 @@
  * @module @reftrixmcp/mcp-server/tools/page/input.schemas
  */
 import { z } from "zod";
+import {
+  FRAME_FILENAME_PATTERN_MESSAGE,
+  FRAME_FILENAME_PATTERN_REGEX,
+} from "../../utils/frame-dir-guard";
 import { sourceTypeSchema, usageScopeSchema, waitUntilSchema } from "./shared.schemas";
 
 // ============================================================================
@@ -293,6 +297,8 @@ export const pageAnalyzeFrameCaptureOptionsSchema = z
     frame_interval_ms: z
       .number()
       .min(1, { message: "frame_interval_msは1以上である必要があります" })
+      // CWE-770: 長い待ちでブラウザを占有しない（広告 JSON Schema の maximum と同じ値）
+      .max(1000, { message: "frame_interval_msは1000以下にしてください" })
       .optional()
       .default(33),
     scroll_speed_px_per_sec: z
@@ -319,6 +325,7 @@ export const pageAnalyzeFrameCaptureOptionsSchema = z
       .refine((pattern) => !pattern.includes("..") && !pattern.includes("/"), {
         message: "filename_patternにパス区切り文字(/または..)は使用できません",
       })
+      .regex(FRAME_FILENAME_PATTERN_REGEX, { message: FRAME_FILENAME_PATTERN_MESSAGE })
       .optional()
       .default("frame-{0000}.png"),
     page_height_px: z

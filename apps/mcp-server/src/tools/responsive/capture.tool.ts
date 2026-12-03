@@ -17,7 +17,7 @@
 import { robotsTxtBlockMessage } from "../../utils/robots-blocked";
 import { ZodError } from "zod";
 import { logger, isDevelopment } from "../../utils/logger";
-import { sanitizeErrorMessage } from "../../utils/sanitize-error";
+import { sanitizeErrorMessage, toClientNavigationMessage } from "../../utils/sanitize-error";
 import { validateExternalUrl } from "../../utils/url-validator";
 import {
   responsiveCaptureInputSchema,
@@ -107,6 +107,16 @@ export { RESPONSIVE_CAPTURE_ERROR_CODES };
 // ============================================================================
 // エラーコード判定 / Error Code Mapping
 // ============================================================================
+
+/**
+ * viewport ごとの失敗を client 向けにする: timeout と `net::ERR_*` は取り込みと同じ固定文言、それ以外は
+ * カテゴリ文言（CWE-209）。raw はサービスの warn ログに残る。
+ * Client message for a per-viewport failure: the same fixed messages as ingest for timeout and `net::ERR_*`,
+ * a category message otherwise (CWE-209). The raw text is in the service's warn log.
+ */
+function toClientCaptureError(raw: string): string {
+  return toClientNavigationMessage(raw) ?? sanitizeErrorMessage(new Error(raw));
+}
 
 function mapErrorToCode(error: Error): string {
   const message = error.message.toLowerCase();
@@ -269,7 +279,9 @@ export async function responsiveCaptureHandler(input: unknown): Promise<Responsi
           })),
           documentHeight: c.documentHeight,
           screenshotSize: c.screenshotSize,
-          ...(c.error ? { error: c.error } : {}),
+          // Playwright の生エラー（Call log・redirect 先 URL・path）は返さない（CWE-209）。raw はサービスの warn ログに残る
+          // Never return Playwright's raw error (call log, redirect-target URLs, paths); the raw text is in the service's warn log
+          ...(c.error ? { error: toClientCaptureError(c.error) } : {}),
         })),
         diff: {
           score: diffResult.score,

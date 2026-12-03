@@ -19,6 +19,14 @@ import { sanitizeHtml } from "../../../src/utils/html-sanitizer";
 import { PART_PID_ATTR } from "../../../src/utils/part-pid";
 import { releaseLayoutPids } from "../../../src/workers/phases/phase-1-layout";
 import type { PipelineState } from "../../../src/workers/phases/types";
+import { defaultAnalyzeLayout } from "../../../src/tools/page/handlers/layout-handler";
+import {
+  saveSectionPatterns,
+  type LayoutSection,
+  type SectionPatternPrismaClient,
+} from "../../../src/services/worker-db-save.service";
+import { saveExtractedParts } from "../../../src/services/part/part-db.service";
+import type { SectionGeometry } from "../../../src/services/section/section-geometry";
 
 const SECTION = `<section ${PART_PID_ATTR}="10">
   <h2 ${PART_PID_ATTR}="11">Title</h2>
@@ -28,13 +36,14 @@ const SECTION = `<section ${PART_PID_ATTR}="10">
 </section>`;
 
 describe("INV-PART-PID-NOT-PERSISTED-001", () => {
-  it("extraction with live geometry keeps only measured elements, uses live rect/styles, drops the pid", async () => {
+  it("extraction with live geometry skips only hidden elements, uses live rect/styles, drops the pid", async () => {
     const live: PartGeometryMap = new Map([
       [11, { x: 40, y: 1010, width: 300, height: 40, styles: { "font-size": "32px" } }],
       [
         12,
         { x: 40, y: 1080, width: 120, height: 44, styles: { "background-color": "rgb(1, 2, 3)" } },
       ],
+      [13, { x: 0, y: 0, width: 0, height: 0, hidden: true as const }],
       [14, { x: -20, y: 990, width: 80, height: 20 }],
     ]);
     const sectionBox = { x: 0, y: 1000, width: 1280, height: 400 };
@@ -61,6 +70,30 @@ describe("INV-PART-PID-NOT-PERSISTED-001", () => {
         PART_PID_ATTR
       );
     }
+  });
+
+  it("extraction keeps an element missing from the live geometry, without a position (as with the flag off)", async () => {
+    const result = await extractPartsFromSection({
+      sectionHtml: SECTION,
+      sectionIndex: 0,
+      config: DEFAULT_PART_EXTRACTION_CONFIG,
+      computedStylesMap: new Map(),
+      sectionBoundingBox: { x: 0, y: 1000, width: 1280, height: 400 },
+      liveGeometry: new Map([[12, { x: 40, y: 1080, width: 120, height: 44 }]]),
+    });
+    const off = await extractPartsFromSection({
+      sectionHtml: SECTION,
+      sectionIndex: 0,
+      config: DEFAULT_PART_EXTRACTION_CONFIG,
+      computedStylesMap: new Map(),
+      sectionBoundingBox: { x: 0, y: 1000, width: 1280, height: 400 },
+    });
+    expect(result.notVisibleCount).toBe(0);
+    expect(result.parts.length).toBe(off.parts.length);
+    const positioned = result.parts.filter((p) => p.boundingBox.width > 0);
+    expect(positioned.map((p) => p.boundingBox)).toEqual([
+      { x: 40, y: 80, width: 120, height: 44 },
+    ]);
   });
 
   it("extraction without live geometry is unchanged (no notVisibleCount, JSDOM boxes)", async () => {
@@ -100,6 +133,11 @@ describe("INV-PART-PID-NOT-PERSISTED-001", () => {
     const state = {
       layoutHtml: SECTION,
       partGeometry: new Map(),
+      sectionGeometry: {
+        viewport: { width: 1, height: 1 },
+        documentHeight: 1,
+        elements: new Map(),
+      },
       layoutResultForNarrative: {
         sections: [{ htmlSnippet: SECTION }, { htmlSnippet: undefined }],
       },
@@ -107,9 +145,84 @@ describe("INV-PART-PID-NOT-PERSISTED-001", () => {
     releaseLayoutPids(state);
     expect(state.layoutHtml).toBeNull();
     expect(state.partGeometry).toBeNull();
+    // ADR-0056: セクションの実測も同じ寿命 / section geometry has the same lifetime
+    expect(state.sectionGeometry).toBeNull();
     const sections = (
       state.layoutResultForNarrative as unknown as { sections: Array<{ htmlSnippet?: string }> }
     ).sections;
     expect(sections[0]!.htmlSnippet).not.toContain(PART_PID_ATTR);
+  });
+
+  // TDA L-5: 既定の経路（パーツ実測 OFF・セクション実測 ON）でも、番号付き HTML で解析した
+  // セクションと、そこから抽出したパーツの保存値に番号が残らない。
+  // TDA L-5: on the default path (part live geometry OFF, section geometry ON) neither the saved
+  // sections analyzed from numbered HTML nor the parts extracted from them keep a pid.
+  it("default path (section geometry only): saved sections and parts carry no pid", async () => {
+    const numberedPage = `<!doctype html><html><body ${PART_PID_ATTR}="0">
+      <header ${PART_PID_ATTR}="1"><nav ${PART_PID_ATTR}="2"><a ${PART_PID_ATTR}="3" href="/a">Home</a><a ${PART_PID_ATTR}="4" href="/b">Docs</a><a ${PART_PID_ATTR}="5" href="/c">Blog</a></nav></header>
+      ${SECTION.replace("<section ", '<section class="features" ')}
+      <footer ${PART_PID_ATTR}="20"><p ${PART_PID_ATTR}="21">Company</p></footer>
+    </body></html>`;
+    const geometry: SectionGeometry = {
+      viewport: { width: 1280, height: 800 },
+      documentHeight: 1600,
+      elements: new Map([
+        [1, { x: 0, y: 0, width: 1280, height: 80 }],
+        [10, { x: 0, y: 80, width: 1280, height: 1200 }],
+        [20, { x: 0, y: 1280, width: 1280, height: 320 }],
+      ]),
+    };
+    const layout = await defaultAnalyzeLayout(
+      numberedPage,
+      { useVision: false } as Parameters<typeof defaultAnalyzeLayout>[1],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      geometry
+    );
+    const sections = (layout.sections ?? []) as LayoutSection[];
+    expect(sections.length).toBeGreaterThan(0);
+    // 解析の中間結果には番号が残っている（前提の確認）/ the analysis itself still sees pids
+    expect(sections.some((s) => (s.htmlSnippet ?? "").includes(PART_PID_ATTR))).toBe(true);
+
+    const sectionRows: unknown[] = [];
+    const sectionPrisma: SectionPatternPrismaClient = {
+      sectionPattern: {
+        deleteMany: async () => ({ count: 0 }),
+        createMany: async (args: { data: unknown[] }) => {
+          sectionRows.push(...args.data);
+          return { count: args.data.length };
+        },
+      },
+    } as unknown as SectionPatternPrismaClient;
+    await saveSectionPatterns(sectionPrisma, "page-1", sections);
+    expect(sectionRows.length).toBe(sections.length);
+    expect(JSON.stringify(sectionRows)).not.toContain(PART_PID_ATTR);
+
+    const partRows: unknown[] = [];
+    const partPrisma = {
+      componentPart: {
+        createMany: async (args: { data: unknown[] }) => {
+          partRows.push(...args.data);
+          return { count: args.data.length };
+        },
+      },
+    };
+    for (const [index, section] of sections.entries()) {
+      const { parts } = await extractPartsFromSection({
+        sectionHtml: section.htmlSnippet ?? "",
+        sectionIndex: index,
+        config: DEFAULT_PART_EXTRACTION_CONFIG,
+        computedStylesMap: new Map(),
+        sectionBoundingBox: { x: 0, y: 0, width: 1280, height: 400 },
+      });
+      await saveExtractedParts(partPrisma as never, "page-1", `section-${index}`, parts, null);
+    }
+    expect(partRows.length).toBeGreaterThan(0);
+    expect(JSON.stringify(partRows)).not.toContain(PART_PID_ATTR);
   });
 });

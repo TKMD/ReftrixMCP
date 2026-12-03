@@ -136,6 +136,10 @@ describe("INV-WEBPAGE-URL-UNIQUE-DB-002: web_pages.url UNIQUE (web_pages_url_key
 
     // find-first idempotency: first creates, second reuses the existing row.
     expect(first.created).toBe(true);
+    // A new WebPage gets a UUIDv7 id, not the DB default gen_random_uuid() (v4).
+    expect(first.id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
     expect(second.created).toBe(false);
     expect(second.id).toBe(first.id);
     expect(second.url).toBe(first.url);

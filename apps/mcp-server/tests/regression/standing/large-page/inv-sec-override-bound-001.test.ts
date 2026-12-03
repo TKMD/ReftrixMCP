@@ -198,6 +198,8 @@ const CONTRACT_TABLE: readonly ContractRow[] = [
   // ip-address floor 10.7.4 (GHSA-rxp7-6hxx-x8q5, ip-address < 10.7.4): the first fixed version of the 10.7.x line (10.7.3 and earlier are below the floor).
   { name: "ip-address", source: "overrides", contract: ">=10.7.4 <11" },
   { name: "fast-uri", source: "overrides", contract: ">=3.1.8 <4" },
+  // effect: GHSA-7589-6fvf-x4pw (Schema.TemplateLiteral ReDoS, fixed in 3.22.1; #321), floor at the fixed version, major cap.
+  { name: "effect", source: "overrides", contract: ">=3.22.1 <4" },
   // R2-OF (E-96): floors at the first patched version.
   // GHSA-jqcg-44mw-7w3h (proxy-addr < 2.0.8) / GHSA-vc2v-76pw-4v95 (compression < 1.8.2) /
   // GHSA-68fv-2mgg-jv7q (source-map-js < 1.2.2).
@@ -562,6 +564,8 @@ const LANDED_VERSIONS: Readonly<Record<string, string>> = {
   "@grpc/grpc-js": "1.14.5",
   "ip-address": "10.7.4",
   "fast-uri": "3.1.8",
+  // effect: post-install resolution (H-1).
+  effect: "3.22.5",
   // R2-OF 3 行: override commit の `pnpm install` 後の実解決版 (H-1)。実 repo の判定は leg (c) の range で行う。
   // R2-OF rows: post-install resolution (H-1); the real-repo check is the leg (c) range.
   "proxy-addr": "2.0.8",
@@ -752,8 +756,8 @@ function checkExpressChain(lockText: string): string[] {
 // ---------------------------------------------------------------------------
 
 describe("INV-SEC-OVERRIDE-BOUND-001 (large-page)", () => {
-  it("契約表 (R2-BE-a 4 + R2-BE-b 4 + R2-C 4 + R2-U 5 + R2-OF 3 + CO-R2-97 1 + R2-SH 1 + R2-D 1 + vite 1 + zod 1) の文字列はすべて上限付きで解釈できる / the contract table itself parses", () => {
-    expect(CONTRACT_TABLE.length).toBe(25);
+  it("契約表 (R2-BE-a 4 + R2-BE-b 4 + R2-C 4 + R2-U 5 + R2-OF 3 + CO-R2-97 1 + R2-SH 1 + R2-D 1 + vite 1 + zod 1 + effect 1) の文字列はすべて上限付きで解釈できる / the contract table itself parses", () => {
+    expect(CONTRACT_TABLE.length).toBe(26);
     for (const row of CONTRACT_TABLE) expect(contractSpec(row).ceiling).not.toBeNull();
     // cdxgen のみ devDependencies (UB2-2)。他は pnpm.overrides / only cdxgen is a declaration
     expect(
@@ -936,6 +940,8 @@ describe("INV-SEC-OVERRIDE-BOUND-001 (large-page)", () => {
       // hono / @vitest/mocker: last version inside each advisory range below the current floor.
       { name: "hono", mutated: ">=4.13.10 <5", floor: "4.13.10" },
       { name: "@vitest/mocker", mutated: ">=4.1.11 <5", floor: "4.1.11" },
+      // effect: the version just below the override floor 3.22.1.
+      { name: "effect", mutated: ">=3.22.0 <4", floor: "3.22.0" },
     ])(
       "(ii) 固有 instance: $name floor を $floor へ引下げ → leg (b) のみ violation、他 leg は [] (H-1)",
       ({ name, mutated, floor }) => {

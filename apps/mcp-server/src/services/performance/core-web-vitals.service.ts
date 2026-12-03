@@ -16,6 +16,7 @@
  * @module services/performance/core-web-vitals.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Page, Browser, BrowserContext } from "playwright";
 import { validateExternalUrl } from "../../utils/url-validator";
@@ -381,12 +382,14 @@ export class CoreWebVitalsService implements ICoreWebVitalsService {
     try {
       // 既存pageが無い場合はbrowserからコンテキスト作成
       if (!page && options?.browser) {
-        context = await options.browser.newContext({
+        context = await newLeasedContext(options.browser, {
           viewport: { width: 1920, height: 1080 },
           userAgent: browserUserAgent(options.browser),
         });
-        page = await context.newPage();
+        // context を作った直後から後始末の対象にする（newPage が失敗しても貸し出しを戻す）
+        // Clean up from the moment the context exists (a failing newPage must still return the lease)
         needsCleanup = true;
+        page = await context.newPage();
       }
 
       if (!page) {

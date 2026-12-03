@@ -25,6 +25,7 @@ import {
   analyzeFramesInputSchema,
   analyzeFramesMcpTool,
   type AnalyzeFramesInput,
+  type AnalyzeOptions,
   type AnalyzeFramesOutput,
   type AnalyzeFramesData,
   type AnalysisResults,
@@ -34,6 +35,11 @@ import {
   MIN_ANALYSIS_FRAMES,
 } from "./analyze-frames.schema";
 import { formatIssueLine } from "../../utils/issue-path";
+import {
+  FRAME_DIR_OUTSIDE_MESSAGE,
+  FrameDirNotAllowedError,
+  resolveAllowedFrameDir,
+} from "../../utils/frame-dir-guard";
 
 // ============================================================================
 // Service Interface
@@ -200,6 +206,38 @@ function createSuccessResponse(data: AnalyzeFramesData): AnalyzeFramesOutput {
 // Handler
 // ============================================================================
 
+/** 解析オプションの既定値を適用する / Applies the option defaults */
+function resolveEffectiveOptions(options: AnalyzeOptions | undefined): {
+  diff_threshold: number;
+  max_frames: number;
+  parallel: boolean;
+  output_diff_images: boolean;
+} {
+  return {
+    diff_threshold: options?.diff_threshold ?? 0.1,
+    max_frames: options?.max_frames ?? 300,
+    parallel: options?.parallel ?? true,
+    output_diff_images: options?.output_diff_images ?? false,
+  };
+}
+
+/** frame_dir を許可範囲で解決する。範囲外は固定文の VALIDATION_ERROR 応答 / Resolves frame_dir; outside → fixed-text error */
+function resolveFrameDir(raw: string): { dir: string } | { error: AnalyzeFramesOutput } {
+  try {
+    return { dir: resolveAllowedFrameDir(raw, () => new FrameDirNotAllowedError()) };
+  } catch (error) {
+    if (error instanceof FrameDirNotAllowedError) {
+      return {
+        error: createErrorResponse(
+          ANALYZE_FRAMES_ERROR_CODES.VALIDATION_ERROR,
+          FRAME_DIR_OUTSIDE_MESSAGE
+        ),
+      };
+    }
+    throw error;
+  }
+}
+
 /**
  * motion.analyze_frames ハンドラー
  *
@@ -234,14 +272,14 @@ export async function motionAnalyzeFramesHandler(input: unknown): Promise<Analyz
     throw error;
   }
 
-  const { frame_dir, frame_pattern, analysis_types, options } = parsedInput;
+  const { frame_pattern, analysis_types, options } = parsedInput;
 
-  const effectiveOptions = {
-    diff_threshold: options?.diff_threshold ?? 0.1,
-    max_frames: options?.max_frames ?? 300,
-    parallel: options?.parallel ?? true,
-    output_diff_images: options?.output_diff_images ?? false,
-  };
+  // frame sink: 絶対 path でも tmpdir / REFTRIX_FRAME_ROOT の外は受け付けない（symlink は解決後に判定）
+  const frameDirResult = resolveFrameDir(parsedInput.frame_dir);
+  if ("error" in frameDirResult) return frameDirResult.error;
+  const frame_dir = frameDirResult.dir;
+
+  const effectiveOptions = resolveEffectiveOptions(options);
 
   // ===================================
   // 2. ディレクトリ存在確認

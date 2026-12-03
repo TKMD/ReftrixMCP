@@ -132,7 +132,7 @@ pnpm db:seed
 # ビルド（MCPサーバー + パッケージ）
 pnpm build
 
-# Playwright Chromiumインストール
+# Playwright Chromiumインストール（full 版（Google Chrome for Testing。Google の正式ビルドで Chrome 追加利用規約が適用されます）が必要: --only-shell は付けない。docs/LICENSE-THIRD-PARTY.md を参照）
 pnpm exec playwright install chromium
 
 # DINOv2 Visual Embeddingモデルダウンロード（約330MB）

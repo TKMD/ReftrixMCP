@@ -73,6 +73,7 @@ vi.mock("../../../../../src/tools/page/handlers/webgl-animation-handler", () => 
 
 // detection-modesをモック
 vi.mock("../../../../../src/tools/motion/detection-modes", () => ({
+  RuntimeDetectionTimeoutError: class RuntimeDetectionTimeoutError extends Error {},
   executeVideoDetection: vi.fn().mockResolvedValue({
     patterns: [],
     warnings: [],
@@ -485,7 +486,7 @@ describe("Motion Handler Unit Tests", () => {
       expect(result.success).toBe(true);
       expect(result.patternCount).toBe(1);
       expect(result.runtime_info).toBeDefined();
-      expect(mockExecuteRuntimeDetection).toHaveBeenCalledWith(TEST_URL, undefined);
+      expect(mockExecuteRuntimeDetection).toHaveBeenCalledWith(TEST_URL, undefined, undefined);
     });
 
     it("should return error when URL is not provided for runtime mode", async () => {
@@ -746,6 +747,79 @@ describe("Motion Handler Unit Tests", () => {
       // Assert
       expect(result.webgl_animation_error).toBeDefined();
       expect(result.webgl_animation_error?.code).toBe("PLAYWRIGHT_NOT_AVAILABLE");
+    });
+
+    // ADR-0057 Amendment 1: Phase 0 の記録が「canvas も WebGL の要求も無い」ことを示すとき、
+    // Phase 2 は専用ブラウザでのアクセスを省く。結果の形は「検出器が何も見つけなかった」場合と同じ。
+    // ADR-0057 Amendment 1: when the Phase 0 record shows no canvas and no WebGL request, the
+    // dedicated browser visit is skipped; the result has the same shape as "found nothing".
+    describe("skip marker from Phase 0 (ADR-0057 Amendment 1)", () => {
+      const SKIP = { webglAnimationSkip: { reason: "phase0_no_canvas_no_webgl_request" } };
+
+      // motionOptions の型は zod の出力（既定値込み）なので、テストでは必要な項目だけ渡して型を合わせる
+      // The motionOptions type is the zod output (defaults included); pass only the fields under test
+      const detectWithMarker = (
+        options: Record<string, unknown>,
+        extendedContext: Parameters<typeof defaultDetectMotion>[4]
+      ): ReturnType<typeof defaultDetectMotion> =>
+        defaultDetectMotion(
+          MINIMAL_HTML,
+          TEST_URL,
+          options as Parameters<typeof defaultDetectMotion>[2],
+          undefined,
+          extendedContext
+        );
+
+      it("does not open the dedicated browser and returns an empty detection", async () => {
+        mockCheckPlaywrightAvailability.mockResolvedValue(true);
+
+        const result = await detectWithMarker({ detect_webgl_animations: true }, SKIP);
+
+        expect(mockExecuteWebGLAnimationDetection).not.toHaveBeenCalled();
+        expect(result.webgl_animation_summary).toEqual({
+          totalCanvasElements: 0,
+          animatedCanvasCount: 0,
+          detectedLibraries: [],
+          totalPatterns: 0,
+          detectionTimeMs: 0,
+        });
+        expect(result.webgl_animations?.patterns).toEqual([]);
+        expect(result.webgl_animation_error).toBeUndefined();
+      });
+
+      it("says in a warning that the visit was skipped, so 'none found' is not read as 'no motion'", async () => {
+        const result = await detectWithMarker({ detect_webgl_animations: true }, SKIP);
+
+        const warning = result.warnings?.find((w) => w.code === "WEBGL_ANIMATION_VISIT_SKIPPED");
+        expect(warning?.severity).toBe("info");
+        expect(warning?.message).toContain("phase0_no_canvas_no_webgl_request");
+      });
+
+      it("skips even when Playwright availability could not be confirmed", async () => {
+        mockCheckPlaywrightAvailability.mockResolvedValue(false);
+
+        const result = await detectWithMarker({ detect_webgl_animations: true }, SKIP);
+
+        expect(result.webgl_animation_error).toBeUndefined();
+        expect(mockExecuteWebGLAnimationDetection).not.toHaveBeenCalled();
+      });
+
+      it("adds nothing when WebGL animation detection is disabled", async () => {
+        const result = await detectWithMarker({ detect_webgl_animations: false }, SKIP);
+
+        expect(result.webgl_animation_summary).toBeUndefined();
+        expect(result.warnings?.some((w) => w.code === "WEBGL_ANIMATION_VISIT_SKIPPED")).toBe(
+          false
+        );
+      });
+
+      it("still runs the detector when there is no skip marker", async () => {
+        mockCheckPlaywrightAvailability.mockResolvedValue(true);
+
+        await detectWithMarker({ detect_webgl_animations: true }, {});
+
+        expect(mockExecuteWebGLAnimationDetection).toHaveBeenCalled();
+      });
     });
   });
 

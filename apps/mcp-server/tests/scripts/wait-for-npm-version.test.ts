@@ -193,12 +193,12 @@ describe("INV-REGSYNC-WAIT-005: secondary probes are log only", () => {
 });
 
 describe("INV-REGSYNC-WAIT-005: 403 rows", () => {
-  it("403-republish: classified, deadline restarts, then version doc 200 -> 0", () => {
+  it("403-republish: classified, keeps the caller deadline, then version doc 200 -> 0", () => {
     h.setVersionDoc(["404", "404", `200:${VER}`]);
     const stderr = h.writeFile("publish.stderr", STDERR_REPUBLISH);
     const fixture = h.writeFile("fixture.txt", FIXTURE_BOTH);
-    // an already-expired deadline: only the classification time + 1800 s can save the run
-    const r = h.run(SCRIPT, [PKG, VER, String(CLOCK_START - 100)], {
+    const deadline = CLOCK_START + 600;
+    const r = h.run(SCRIPT, [PKG, VER, String(deadline)], {
       NPM_PUBLISH_STDERR_FILE: stderr,
       NPM_403_FIXTURE: fixture,
     });
@@ -208,17 +208,28 @@ describe("INV-REGSYNC-WAIT-005: 403 rows", () => {
     const firstProbe = lines.findIndex((l) => l.includes("attempt=1"));
     expect(classified).toBeGreaterThanOrEqual(0);
     expect(classified).toBeLessThan(firstProbe);
-    expect(r.stdout).toContain(`deadline=${CLOCK_START + 1800}`);
+    expect(r.stdout).toContain(`deadline=${deadline}`);
+    expect(r.stdout).not.toContain(`deadline=${CLOCK_START + 1800}`);
   });
-  it("403-republish: still fails once classification time + 1800 s passes", () => {
+  it("403-republish: an expired caller deadline is not reset (RS1BII-L08)", () => {
     h.setVersionDoc(["404"]);
     const r = h.run(SCRIPT, [PKG, VER, String(CLOCK_START - 100)], {
       NPM_PUBLISH_STDERR_FILE: h.writeFile("publish.stderr", STDERR_REPUBLISH),
       NPM_403_FIXTURE: h.writeFile("fixture.txt", FIXTURE_BOTH),
     });
     expect(r.status).toBe(1);
-    expect(h.clock() - CLOCK_START).toBeGreaterThanOrEqual(1800);
-    expect(sum(h.sleeps())).toBeGreaterThanOrEqual(1800 - 30);
+    expect(h.clock() - CLOCK_START).toBeLessThan(60);
+    expect(sum(h.sleeps())).toBe(0);
+  });
+  it("403-republish: fails at the caller deadline, not 1800 s later", () => {
+    h.setVersionDoc(["404"]);
+    const r = h.run(SCRIPT, [PKG, VER, String(CLOCK_START + 120)], {
+      NPM_PUBLISH_STDERR_FILE: h.writeFile("publish.stderr", STDERR_REPUBLISH),
+      NPM_403_FIXTURE: h.writeFile("fixture.txt", FIXTURE_BOTH),
+    });
+    expect(r.status).toBe(1);
+    expect(h.clock() - CLOCK_START).toBeGreaterThanOrEqual(120);
+    expect(h.clock() - CLOCK_START).toBeLessThan(180);
   });
   it("403-other: fails at once without probing", () => {
     h.setVersionDoc([`200:${VER}`]);

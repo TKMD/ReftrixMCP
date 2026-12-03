@@ -318,9 +318,9 @@ Browser for page crawling is not installed. Run: npx playwright@1.64.1 install c
 
 **原因と解決策 / Cause and Solution:**
 
-ページ取得に使う Chromium がこの環境に無い場合、`layout.ingest` は内部 path を含まない上記の固定文言を返します。`page.analyze`（同期実行）の文言は固定文言で始まり、末尾に ` (after N attempt(s))` が付くことがあります。表示された `npx playwright@<版> install chromium` をそのまま実行してください（版が固定されているため、実行ディレクトリは問いません）。元のエラー本文はサーバー側ログに残ります。`PLAYWRIGHT_BROWSERS_PATH` を変えている場合は、MCP サーバーと同じ値を設定した状態で install してください。
+ページ取得に使う Chromium がこの環境に無い場合、`layout.ingest` は内部 path を含まない上記の固定文言を返します。`page.analyze`（同期実行）の文言は固定文言で始まり、末尾に ` (after N attempt(s))` が付くことがあります。表示された `npx playwright@<版> install chromium` をそのまま実行してください（版が固定されているため、実行ディレクトリは問いません）。元のエラー本文はサーバー側ログに残ります。`PLAYWRIGHT_BROWSERS_PATH` を変えている場合は、MCP サーバーと同じ値を設定した状態で install してください。共有の取り込みブラウザは full 版の Chromium を必要とするため、`--only-shell` で headless shell だけを入れた環境でもこの文言になります（その場合は `--only-shell` なしで入れ直してください。headless shell に黙って切り替えることはありません）。headless shell で運用する意図があるときだけ、環境変数 `REFTRIX_SHARED_BROWSER_BUILD=headless-shell`（worker の環境と MCP クライアントの `env` の両方、再起動が要る。値は `full` か `headless-shell` で大文字小文字・前後の空白は無視、それ以外は警告して full のまま）を設定します。この場合、共有ブラウザのネットワーク処理の sandbox は無効になり、起動のたびに警告が出ます。
 
-When the Chromium used for page crawling is not available in this environment, `layout.ingest` returns the fixed message above, with no internal path. For `page.analyze` (synchronous run) the message starts with the fixed message and may end with ` (after N attempt(s))`. Run the printed `npx playwright@<version> install chromium` as-is (the version is pinned, so the working directory does not matter). The raw error text stays in the server-side log. If you have changed `PLAYWRIGHT_BROWSERS_PATH`, run the install with the same value the MCP server uses.
+When the Chromium used for page crawling is not available in this environment, `layout.ingest` returns the fixed message above, with no internal path. For `page.analyze` (synchronous run) the message starts with the fixed message and may end with ` (after N attempt(s))`. Run the printed `npx playwright@<version> install chromium` as-is (the version is pinned, so the working directory does not matter). The raw error text stays in the server-side log. If you have changed `PLAYWRIGHT_BROWSERS_PATH`, run the install with the same value the MCP server uses. The shared ingest browser needs the full Chromium build, so an environment where only the headless shell was installed with `--only-shell` also gets this message (reinstall without `--only-shell`; it never falls back to the headless shell silently). Only when you intend to run on the headless shell, set `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` (in both the worker environment and the MCP client `env`, restart needed; the value is `full` or `headless-shell`, case and surrounding spaces ignored, anything else warns and keeps full). The shared browser's network-stack sandbox is then off and every launch warns.
 
 ---
 
@@ -371,6 +371,48 @@ From 0.7.1, every browser request (including redirect targets, iframes and image
 ブラウザ側では `net::ERR_TUNNEL_CONNECTION_FAILED` や `net::ERR_EMPTY_RESPONSE` として、サーバーの log には `[egress-guard] Blocked browser request` として現れます。現時点では回避する設定はありません。
 
 In the browser this shows up as `net::ERR_TUNNEL_CONNECTION_FAILED` or `net::ERR_EMPTY_RESPONSE`, and in the server log as `[egress-guard] Blocked browser request`. There is currently no setting to bypass it.
+
+---
+
+### 2.13 Chromium の sandbox を起動できない（固定文言） / The Chromium Sandbox Cannot Start (Fixed Message)
+
+**症状 / Symptoms:**
+
+```
+The Chromium sandbox could not be started on this host. Enable unprivileged user namespaces or run as a non-root user. An operator who accepts the risk can set REFTRIX_CHROMIUM_SANDBOX=false.
+```
+
+**原因 / Cause:**
+
+すべてのブラウザは Chromium の sandbox（renderer の seccomp と user namespace）を有効にして起動します。次のような環境では sandbox を起動できず、sandbox なしに切り替えることはせず、上記の固定文言（内部 path を含まない）で失敗します。元のエラー本文はサーバー側ログに残ります。
+
+All browsers start with the Chromium sandbox (the renderer seccomp filter and user namespaces) on. On the hosts below the sandbox cannot start, and instead of falling back to no sandbox the call fails with the fixed message above (no internal path). The raw error text stays in the server-side log.
+
+- Ubuntu 24.04 以降の AppArmor 制限: `kernel.apparmor_restrict_unprivileged_userns=1`（Playwright が入れた Chromium が非特権の user namespace を作れない）/ the AppArmor restriction on Ubuntu 24.04+: `kernel.apparmor_restrict_unprivileged_userns=1` (the Playwright-installed Chromium cannot create an unprivileged user namespace)
+- root での実行（root ユーザーの Chromium は sandbox を起動しません）/ running as root (Chromium does not start its sandbox as root)
+- Docker の既定の seccomp profile、`kernel.unprivileged_userns_clone=0`、`user.max_user_namespaces=0` など、非特権の user namespace を禁じる設定 / settings that forbid unprivileged user namespaces, such as Docker's default seccomp profile, `kernel.unprivileged_userns_clone=0` or `user.max_user_namespaces=0`
+
+**解決策 / Solutions:**
+
+1. 一般ユーザー（root 以外）で実行する / run as a non-root user.
+2. host で非特権の user namespace を許可する（推奨）/ allow unprivileged user namespaces on the host (preferred):
+   - Ubuntu 24.04 以降: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`（永続化は `/etc/sysctl.d/` に書く。または Chromium 用の AppArmor profile を作る）/ Ubuntu 24.04+: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (persist it in `/etc/sysctl.d/`, or write an AppArmor profile for the Chromium binary)
+   - `kernel.unprivileged_userns_clone=1`、`user.max_user_namespaces` を 0 より大きくする / set `kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces` above 0
+   - Docker: 既定の seccomp を、user namespace を許す profile に変える（`--security-opt seccomp=<profile>`）/ Docker: use a seccomp profile that allows user namespaces (`--security-opt seccomp=<profile>`)
+3. **最後の手段**: 上を行えず、この host で信頼できないページの JS を sandbox なしで動かすリスクを運用者が承知する場合だけ、環境変数 `REFTRIX_CHROMIUM_SANDBOX=false`（大文字小文字・前後の空白は無視。`0` や `no` は無効）を置きます。全ブラウザが sandbox なしで起動し、起動のたびに警告が出ます。GPU mode（`LIVE_MOTION_GPU_MODE`）は、この設定の間は観測しません。**worker の環境と、MCP クライアントの `env` の両方に置いてください**（MCP サーバー（stdio）は `.env.local` を読みません）。置いたあとに worker と MCP サーバーを再起動します / **Last resort**: only when none of the above is possible and the operator accepts the risk of running an untrusted page's JS without the sandbox on this host, set `REFTRIX_CHROMIUM_SANDBOX=false` (case and surrounding spaces ignored; `0` or `no` do not count). Every browser then starts without the sandbox and every launch logs a warning. GPU mode (`LIVE_MOTION_GPU_MODE`) does not observe while it is set. **Set it in the worker's environment AND in the MCP client's `env`** (the MCP server (stdio) does not read `.env.local`), then restart the worker and the MCP server.
+
+**共有の取り込みブラウザの GPU（ADR-0058 Amendment 2）/ GPU of the shared ingest browser:**
+
+- **設定する場所**: 共有の取り込みブラウザは worker と MCP サーバー（stdio）の**両方のプロセス**が起動します。下の環境変数は worker の環境と MCP クライアントの `env`（`.mcp.json`。MCP サーバーは `.env.local` を読みません）の**両方**に置き、**両方**を再起動してください（`REFTRIX_CHROMIUM_SANDBOX` と同じ）。最初の起動で、有効な方式（hardware / software + 理由 / require）が 1 回ログに出ます。/ **Where to set them**: the shared ingest browser is launched by **both** the worker and the MCP server (stdio) process. Put the variables below in the worker's environment **and** the MCP client's `env` (`.mcp.json`; the MCP server does not read `.env.local`) and restart **both** (same as `REFTRIX_CHROMIUM_SANDBOX`). The first launch logs the effective mode (hardware / software + reason / require) once.
+- 共有の取り込みブラウザは、空き VRAM が `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB`（既定 2048、範囲 512..65536）以上のとき hardware GL で起動し、GPU process も sandbox されます。未満、または nvidia-smi があるのに読めないときは従来の `--disable-gpu` で起動します。65536 にすると、nvidia-smi が無い host でも VRAM を問い合わせず共有ブラウザを GPU に載せません。/ The shared ingest browser starts on hardware GL (GPU process sandboxed too) when at least `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB` (default 2048, range 512..65536) is free; below that, or when nvidia-smi exists but cannot be read, it starts with `--disable-gpu` as before. 65536 keeps it off the GPU on every host (no VRAM query, nvidia-smi or not).
+- ログに `[SharedBrowser] WebGL is not hardware-enabled ...` が 1 回出たら、この host では共有ブラウザの WebGL が hardware ではありません（GPU がない、ドライバがブロックされているなど）。ブラウザは従来どおり動き続けます（GPU process は sandbox されません）。/ One `[SharedBrowser] WebGL is not hardware-enabled ...` warning means WebGL is not hardware in the shared browser on this host (no GPU, a blocklisted driver, ...); it keeps running as before (the GPU process is not sandboxed).
+- GPU process が繰り返し crash して WebGL を失った共有ブラウザは、自動で作り直されます（ログ `lost hardware WebGL ... recreating it`）。/ A shared browser that lost WebGL after repeated GPU-process crashes is recreated automatically (log `lost hardware WebGL ... recreating it`).
+- GPU process の sandbox を必須にしたい運用者は `REFTRIX_REQUIRE_GPU_SANDBOX=true`（worker の環境、worker の再起動が要る）を置けます。**GPU のない host・GPU sandbox を起動できない host では WebGL が消え**、WebGL を使うサイトの screenshot が空白になり HTML が変わります。VRAM が足りなくても起動します。`REFTRIX_CHROMIUM_SANDBOX=false` の間は無視されます。/ An operator who requires the GPU-process sandbox can set `REFTRIX_REQUIRE_GPU_SANDBOX=true` (worker environment and MCP client `env`, restart both; a value other than `true` / `false` / empty is ignored with a warning). **On a host without a GPU, or one that cannot start the GPU sandbox, WebGL disappears**: screenshots of WebGL sites go blank and their HTML changes. It launches even when VRAM is short and is ignored while `REFTRIX_CHROMIUM_SANDBOX=false`.
+- **貸し出し（ADR-0058 Amendment 3）**: 共有ブラウザの context は 1 か所（`SharedBrowserManager`）が貸し出します。hardware GL の共有ブラウザでは、貸し出し中が `SHARED_BROWSER_GPU_MAX_CONTEXTS`（既定 4、1..32）に達していると新しい貸し出しが `SHARED_BROWSER_LEASE_WAIT_MS`（既定 120000、1000..600000）まで待ち、超えるとジョブが失敗します（ログ `Timed out waiting for a browser context lease`、貸し出し数と最古の経過時間つき）。software では待ちません。 / Contexts on the shared browser are lent from one place (`SharedBrowserManager`). On a hardware-GL shared browser, when the live leases reach `SHARED_BROWSER_GPU_MAX_CONTEXTS` (default 4, 1..32) a new lease waits up to `SHARED_BROWSER_LEASE_WAIT_MS` (default 120000, 1000..600000) and then the job fails (log `Timed out waiting for a browser context lease`, with the lease count and the oldest age); software never waits.
+- **クライアントに見える失敗（ADR-0060）**: 貸し出しの timeout は `BROWSER_BUSY`（文言 `Timed out waiting for a browser context lease`、再試行しない）、VRAM の hard cap で閉じられたページは `BROWSER_VRAM_CAP`（文言 `The shared browser page was closed because GPU memory ran out. Retry later.`）。`page.getJobStatus` の `failedCode` / `errorCode` に出ます。閉じ忘れの貸し出しは `SHARED_BROWSER_LEASE_MAX_HOLD_MS`（既定 600000、60000..3600000）を超えるとログ `Reclaiming a context lease` を出して回収されます。`REFTRIX_REQUIRE_GPU_SANDBOX=true` で縮退した（hard cap・作り直しの上限）後は WebGL を無効にした GPU sandbox 付きの引数で起動します（`--disable-gpu` だけにはしません）。既定の標本間隔は 5000ms で、縮退が 1 時間に 3 回を超えるとログ `degraded more than` が出ます（VRAM を使い切るページや process を確認）。 / **What clients see (ADR-0060)**: a lease timeout is `BROWSER_BUSY` (text `Timed out waiting for a browser context lease`, never retried); a page closed by the VRAM hard cap is `BROWSER_VRAM_CAP` (text `The shared browser page was closed because GPU memory ran out. Retry later.`), both in `page.getJobStatus` `failedCode` / `errorCode`. A forgotten lease is reclaimed after `SHARED_BROWSER_LEASE_MAX_HOLD_MS` (default 600000, 60000..3600000) with the log `Reclaiming a context lease`. After a degrade under `REFTRIX_REQUIRE_GPU_SANDBOX=true` (hard cap, recreation cap) the browser starts with WebGL off and the GPU sandbox arguments (never a bare `--disable-gpu`). The default sampling interval is 5000 ms; more than 3 degrades per hour logs `degraded more than` (look for a page or process that exhausts VRAM).
+- **VRAM の guard（Amendment 3）**: hardware GL の共有ブラウザに貸し出しがある間、`SHARED_BROWSER_VRAM_MONITOR_INTERVAL_MS`（既定 5000）ごとに nvidia-smi を見ます。空きが `SHARED_BROWSER_GPU_DEGRADE_FREE_VRAM_MB`（既定 1024）未満、または 1 ページあたりの増加が `SHARED_BROWSER_GPU_PAGE_VRAM_LIMIT_MB`（既定 3072）超だと、ログ `Degrading the shared browser to software GL` を出して縮退します（実行中のページは続き、新しい貸し出しは `SHARED_BROWSER_GPU_DEGRADE_COOLDOWN_MS`（既定 300000）の間 software、その後 hardware を試し直します）。空きが `SHARED_BROWSER_GPU_CRITICAL_FREE_VRAM_MB`（既定 256）未満になると（ログ `hard cap`）実行中のページも閉じるので、そのジョブは失敗します。`REFTRIX_REQUIRE_GPU_SANDBOX=true` は soft な縮退をしません（hard cap は働きます）。`SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB=65536` なら guard は働かず全て GPU に載りません。nvidia-smi が読めない host では guard は働きません。これらの変数も worker の環境と MCP クライアントの `env` の**両方**に置き、両方を再起動してください。 / **VRAM guard**: while a hardware-GL shared browser has leases, nvidia-smi is read every `SHARED_BROWSER_VRAM_MONITOR_INTERVAL_MS` (default 5000). Free VRAM under `SHARED_BROWSER_GPU_DEGRADE_FREE_VRAM_MB` (default 1024), or per-page growth over `SHARED_BROWSER_GPU_PAGE_VRAM_LIMIT_MB` (default 3072), logs `Degrading the shared browser to software GL` (in-flight pages continue; new leases get software for `SHARED_BROWSER_GPU_DEGRADE_COOLDOWN_MS`, default 300000, then hardware is tried again). Free VRAM under `SHARED_BROWSER_GPU_CRITICAL_FREE_VRAM_MB` (default 256; log `hard cap`) also closes in-flight pages, so those jobs fail. `REFTRIX_REQUIRE_GPU_SANDBOX=true` skips the soft degrade (the hard cap still acts). With `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB=65536` the guard never runs and nothing uses the GPU; on a host without a readable nvidia-smi the guard does nothing. Put these variables in **both** the worker environment and the MCP client `env`, and restart both.
+- 1 時間に 4 回以上 WebGL を失う（作り直しが上限を超える）と error ログを出し、プロセスを再起動するまで共有ブラウザは GPU なしで起動します。GPU やドライバを直したら再起動してください。/ If WebGL is lost more than 3 times in an hour the manager logs an error and starts the shared browser without the GPU until the process restarts; restart after fixing the GPU or driver.
+- hardware GL の VRAM はページ数に比例します（実測 RTX 3060: 1 / 4 / 8 ページで約 0.2 / 0.9 / 1.7GB、重いページはその数倍）。Ollama Vision と同じ GPU を使うので、VRAM が逼迫するなら `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB` を上げてください。/ Hardware-GL VRAM scales with the page count (measured on an RTX 3060: about 0.2 / 0.9 / 1.7 GB at 1 / 4 / 8 pages, several times that for heavy pages). It shares the GPU with Ollama Vision, so raise `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB` if VRAM gets tight.
 
 ---
 
@@ -919,17 +961,17 @@ GPU検出ログに警告が表示される / Warning shown in GPU detection logs
 # ケース1: ML機能使用時にonnxruntime-nodeが未インストール / Case 1: onnxruntime-node not installed when using ML features
 OnnxRuntimeUnavailableError: onnxruntime-node is not available. Install it with: pnpm add onnxruntime-node
 
-# ケース2: CUDA検出エラー（GPU利用時）/ Case 2: CUDA detection error (when using GPU)
-Error during onnxruntime-node postinstall: CUDA version mismatch (detects CUDA 11, actual CUDA 12)
+# ケース2: postinstall が CUDA EP を取得しようとする（GPU 不要の環境でも）/ Case 2: postinstall tries to fetch the CUDA EP (even where no GPU is needed)
+onnxruntime-node postinstall: downloading CUDA execution provider ...
 ```
 
 **原因 / Cause:**
 
 - **ケース1 / Case 1**: `onnxruntime-node` は optional dependency のため、プラットフォームやビルド環境によってはインストールされないことがあります。ML機能を使用するには明示的にインストールが必要です。
-- **ケース2 / Case 2**: onnxruntime-node の postinstall スクリプトがシステムの CUDA 12 を CUDA 11 と誤検出し、互換性のないバイナリをダウンロードしようとしてエラーになります。
+- **ケース2 / Case 2**: onnxruntime-node 1.30 の postinstall は、flag が無いと linux/x64 で CUDA EP を NuGet から取得します。この EP は CUDA 13 が必要で、CUDA 12 以前の環境では使えません。（1.21 にあった CUDA 12 を 11 と誤検出する問題は 1.30 にはありません。）
 
 - **Case 1**: `onnxruntime-node` is an optional dependency, so it may not be installed depending on the platform or build environment. Explicit installation is required to use ML features.
-- **Case 2**: The onnxruntime-node postinstall script misdetects the system's CUDA 12 as CUDA 11 and attempts to download incompatible binaries.
+- **Case 2**: Without a flag, the onnxruntime-node 1.30 postinstall fetches the CUDA EP from NuGet on linux/x64. That EP needs CUDA 13 and does not work on CUDA 12 or older. (The CUDA 12-as-11 misdetection of 1.21 is gone in 1.30.)
 
 **ML機能を有効化する場合 / To enable ML features:**
 
@@ -940,18 +982,18 @@ pnpm add onnxruntime-node
 npm install onnxruntime-node
 ```
 
-**CUDA検出エラーの解決策 / CUDA Detection Error Solutions:**
+**CUDA EP の取得を止める方法 / How to skip the CUDA EP download:**
 
-| 方法 / Method                            | コマンド / Command                                                                       | 説明 / Description                                                       |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| **.npmrc（推奨）/ .npmrc (recommended)** | `.npmrc` に `onnxruntime-node-install-cuda=skip` を追加 / Add to `.npmrc`                | プロジェクト単位で恒久的にスキップ / Permanently skip per project        |
-| **環境変数 / Environment variable**      | `ONNXRUNTIME_NODE_INSTALL_CUDA=skip pnpm install`                                        | 一時的にスキップ / Temporarily skip                                      |
-| **npmフラグ / npm flag**                 | `npm install --onnxruntime-node-install-cuda=skip`                                       | npmユーザー向け / For npm users                                          |
-| **手動CUDA設定 / Manual CUDA setup**     | `ONNXRUNTIME_NODE_INSTALL_CUDA=v12 node node_modules/onnxruntime-node/script/install.js` | CUDA 12プロバイダを正しくインストール / Install correct CUDA 12 provider |
+| 方法 / Method                                            | コマンド / Command                                                                     | 説明 / Description                                                                                         |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **環境変数（推奨）/ Environment variable (recommended)** | `ONNXRUNTIME_NODE_INSTALL=skip npm install @reftrixmcp/mcp-server`                     | npm 11 でも警告なし / No warning on npm 11                                                                 |
+| **.npmrc**                                               | `.npmrc` に `onnxruntime-node-install=skip` を追加 / Add to `.npmrc`                   | pnpm 向け。npm 11 は未知のキーとして警告 / For pnpm; npm 11 warns about the unknown key                    |
+| **npmフラグ / npm flag**                                 | `npm install --onnxruntime-node-install=skip`                                          | npmユーザー向け / For npm users                                                                            |
+| **手動CUDA設定 / Manual CUDA setup**                     | `ONNXRUNTIME_NODE_INSTALL=cuda12 node node_modules/onnxruntime-node/script/install.js` | CUDA プロバイダを取得（1.30 の EP は CUDA 13 が必要）/ Fetch the CUDA provider (the 1.30 EP needs CUDA 13) |
 
-> **Note / 注意**: ReftrixMCPのリポジトリには `.npmrc` に `onnxruntime-node-install-cuda=skip` が設定済みです。`git clone` 後の `pnpm install` ではこの問題は発生しません。npm パッケージ（`@reftrixmcp/mcp-server`）をインストールする場合に環境変数またはフラグが必要です。
+> **Note / 注意**: ReftrixMCPのリポジトリには `.npmrc` に `onnxruntime-node-install=skip` が設定済みです。旧キー `onnxruntime-node-install-cuda` も 1.30 で互換として読まれます。flag が無いと linux/x64 では CUDA EP を NuGet から取得します。取得物の検証は TLS だけで、hash の検証はありません。`git clone` 後の `pnpm install` ではこの問題は発生しません。npm パッケージ（`@reftrixmcp/mcp-server`）をインストールする場合に環境変数またはフラグが必要です。
 >
-> The ReftrixMCP repository already has `onnxruntime-node-install-cuda=skip` in `.npmrc`. This issue does not occur after `git clone` + `pnpm install`. The environment variable or flag is needed when installing the npm package (`@reftrixmcp/mcp-server`).
+> The ReftrixMCP repository already has `onnxruntime-node-install=skip` in `.npmrc` (the old key `onnxruntime-node-install-cuda` is still read by 1.30). Without the flag, linux/x64 fetches the CUDA EP from NuGet, verified by TLS only (no hash check). This issue does not occur after `git clone` + `pnpm install`. The environment variable or flag is needed when installing the npm package (`@reftrixmcp/mcp-server`).
 
 **CUDA GPUを有効化する場合 / To enable CUDA GPU:**
 
@@ -960,20 +1002,19 @@ npm install onnxruntime-node
 pnpm add onnxruntime-node
 
 # 2. CUDAプロバイダをダウンロード / Download CUDA provider
-ONNXRUNTIME_NODE_INSTALL_CUDA=v12 node node_modules/onnxruntime-node/script/install.js
+ONNXRUNTIME_NODE_INSTALL=cuda12 node node_modules/onnxruntime-node/script/install.js  # onnxruntime-node 1.30: EP needs CUDA 13
 
-# 3. LD_LIBRARY_PATHにCUDA 12ランタイムを追加 / Add CUDA 12 runtime to LD_LIBRARY_PATH
-pip install nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 \
-  nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12
-export LD_LIBRARY_PATH="$(python3 -c 'import nvidia.cudnn; print(nvidia.cudnn.__path__[0])')/lib:$LD_LIBRARY_PATH"
+# 3. CUDA 13 ランタイムと cuDNN を入れ、LD_LIBRARY_PATH に追加（CUDA 13 対応ドライバが必要）
+#    Install the CUDA 13 runtime and cuDNN and add them to LD_LIBRARY_PATH (needs a CUDA 13 capable driver)
+export LD_LIBRARY_PATH="/path/to/cuda-13/lib64:/path/to/cudnn/lib:$LD_LIBRARY_PATH"
 
 # 4. 環境変数を設定 / Set environment variable
 export ONNX_EXECUTION_PROVIDER=cuda
 ```
 
-> **Note / 注意**: 上記の `nvidia-*` パッケージはNVIDIA独自のEULAに従います。詳細は各パッケージのライセンスを確認してください。
+> **Note / 注意**: CUDA ランタイムと cuDNN はNVIDIA独自のEULAに従います。詳細は各ライセンスを確認してください。
 >
-> The `nvidia-*` packages above are subject to NVIDIA's own EULA. Please review each package's license for details.
+> The CUDA runtime and cuDNN are subject to NVIDIA's own EULA. Please review each license for details.
 
 ---
 

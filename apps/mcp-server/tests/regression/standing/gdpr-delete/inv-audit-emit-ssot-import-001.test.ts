@@ -89,7 +89,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { Project, SyntaxKind } from "ts-morph";
-import type { CallExpression, ObjectLiteralExpression, SourceFile } from "ts-morph";
+import type { CallExpression, Node, ObjectLiteralExpression, SourceFile } from "ts-morph";
 import { assertInvName } from "../_setup/inv-assert";
 import { AUDIT_LOG_CONSTANTS } from "../../../../src/services/audit-log.service";
 import {
@@ -151,6 +151,7 @@ const KNOWN_AUDIT_EMIT_FILES: readonly string[] = [
   "src/workers/phases/shared/bbox-resolution.helper.ts",
   "src/tools/data/data.tool.ts",
   "src/scripts/repair-false-failed-backfill.ts",
+  "src/scripts/repair-stale-backfill-rows.ts",
 ] as const;
 
 /**
@@ -270,31 +271,102 @@ function collectTypeScriptSources(root: string, opts: { includeTests: boolean })
  * Wave 4 で helper-based emit callsites (例: `emitSupervisorAuditLog`,
  * `emitRecoveryAttempt`) も discovery 対象に追加。
  */
-function isAuditEmitFile(sourceFile: SourceFile): boolean {
+function isAuditEmitFile(sourceFile: SourceFile, helperNames: ReadonlySet<string>): boolean {
   const text = sourceFile.getFullText();
-  // Original 3 direct-call shapes (production write paths).
-  if (
+  // Direct-call shapes (production write paths).
+  if (hasDirectAuditEmit(text)) {
+    return true;
+  }
+  // Delegation (SEC-WAVE2-03): the file calls a function that itself emits an
+  // audit row (derived by AST discovery, see `discoverEmitHelperNames`).
+  // 委譲 (SEC-WAVE2-03): 自身が audit row を emit する関数を呼ぶファイル。
+  return callsAnyHelper(text, helperNames);
+}
+
+/**
+ * The 3 direct audit emit call shapes.
+ * 直接の audit emit 呼び出し 3 形。
+ */
+function hasDirectAuditEmit(text: string): boolean {
+  return (
     /getAuditLogService\(\)\.log\s*\(/.test(text) ||
     /auditLogService\.log\s*\(/.test(text) ||
     /(?:prisma|tx)\.auditLog\.create\s*\(/.test(text)
-  ) {
-    return true;
-  }
-  // Wave 4 forward-compat: SSOT helper functions that route through the
-  // audit service. The naming convention is `emit<Prefix>AuditLog` (e.g.
-  // `emitSupervisorAuditLog`) or `emit<Reason><Action>` for the per-reason
-  // helper family (`emitRecoveryAttempt`, `emitRecoveryResolved`,
-  // `emitTerminalKnownReason`). Any future helper added to either source
-  // module is automatically discovered without registry updates.
-  if (
-    /\bemitSupervisorAuditLog\s*\(/.test(text) ||
-    /\bemitRecoveryAttempt\s*\(/.test(text) ||
-    /\bemitRecoveryResolved\s*\(/.test(text) ||
-    /\bemitTerminalKnownReason\s*\(/.test(text)
-  ) {
-    return true;
+  );
+}
+
+function callsAnyHelper(text: string, helperNames: ReadonlySet<string>): boolean {
+  for (const name of helperNames) {
+    const escaped = name.replace(/[$]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\s*\\(`).test(text)) return true;
   }
   return false;
+}
+
+/**
+ * Well-known SSOT emit helpers. Kept as a floor: the AST discovery below finds
+ * them too, but listing them here keeps discovery from silently regressing to empty.
+ * 既知の SSOT emit helper。AST 探索の下限 (探索が空に退行するのを防ぐ)。
+ */
+const KNOWN_EMIT_HELPER_NAMES: readonly string[] = [
+  "emitSupervisorAuditLog",
+  "emitRecoveryAttempt",
+  "emitRecoveryResolved",
+  "emitTerminalKnownReason",
+];
+
+/**
+ * SEC-WAVE2-03 — delegation-pattern detection (AST, not a name list).
+ *
+ * A file such as `backfill-recovery-reconciliation.service.ts` never calls
+ * `getAuditLogService().log()` itself; it calls `emitRecoveryAttempt()` which does.
+ * The helper names are derived: every exported function (outside the SSOT file)
+ * whose body directly emits an audit row, plus every exported function whose body
+ * calls such a helper, repeated until nothing changes. A new helper is found
+ * without editing this test.
+ *
+ * SEC-WAVE2-03: 委譲パターン検出 (名前一覧ではなく AST)。emit を直接行う export 関数と、
+ * それを呼ぶ export 関数を、変化がなくなるまで集める。新しい helper は test を直さずに拾える。
+ */
+function discoverEmitHelperNames(sourceFiles: readonly SourceFile[]): Set<string> {
+  interface FnInfo {
+    name: string;
+    body: string;
+  }
+  const fns: FnInfo[] = [];
+  for (const sf of sourceFiles) {
+    if (path.resolve(sf.getFilePath()) === SSOT_DEFINITION_FILE) continue;
+    for (const fn of sf.getFunctions()) {
+      const name = fn.getName();
+      if (name && fn.isExported()) fns.push({ name, body: fn.getText() });
+    }
+    for (const decl of sf.getVariableDeclarations()) {
+      const init = decl.getInitializer();
+      if (
+        init &&
+        decl.isExported() &&
+        (init.isKind(SyntaxKind.ArrowFunction) || init.isKind(SyntaxKind.FunctionExpression))
+      ) {
+        fns.push({ name: decl.getName(), body: init.getText() });
+      }
+    }
+  }
+  const names = new Set<string>(KNOWN_EMIT_HELPER_NAMES);
+  for (const fn of fns) {
+    if (hasDirectAuditEmit(fn.body)) names.add(fn.name);
+  }
+  for (let round = 0; round < 8; round++) {
+    let changed = false;
+    for (const fn of fns) {
+      if (names.has(fn.name)) continue;
+      if (callsAnyHelper(fn.body, names)) {
+        names.add(fn.name);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return names;
 }
 
 /**
@@ -336,6 +408,172 @@ function deriveExpectedTruncation(id: string): string {
 }
 
 // ============================================================================
+// CO-5 id-truncation scanner (AST) / CO-5 の id 切り詰め検出 (AST)
+// ============================================================================
+
+const SSOT_LENGTH_EXPRESSION = "AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH";
+
+/**
+ * Fixed-length truncations that are NOT ids (an API key prefix, content digests, text
+ * excerpts, the generic `truncateId(id, length)` utilities). Keyed by file and the exact
+ * call text so a new or changed site must be added here on purpose, with a reason.
+ *
+ * id ではない固定長の切り詰め (API key prefix、digest、本文の抜粋、汎用 `truncateId`)。
+ * file と呼び出しの text で固定し、新しい箇所は理由付きで意図的に足す。
+ */
+const NON_ID_TRUNCATION_ALLOWLIST: ReadonlyArray<{ file: string; call: string; why: string }> = [
+  { file: "src/middleware/auth.ts", call: "k.key.slice(0, 12)", why: "API key prefix (12 chars)" },
+  {
+    file: "src/services/motion/live-motion-capture.ts",
+    call: "message.slice(0, LOG_ERROR_MAX_CHARS)",
+    why: "error message length cap for a warning log (not an id)",
+  },
+  { file: "src/services/checksum-service.ts", call: "digest.substring(0, 16)", why: "digest" },
+  {
+    file: "src/services/checksum-service.ts",
+    call: "originalChecksum.substring(0, 16)",
+    why: "digest",
+  },
+  {
+    file: "src/services/checksum-service.ts",
+    call: "currentChecksum.substring(0, 16)",
+    why: "digest",
+  },
+  {
+    file: "src/services/layout-embedding.service.ts",
+    call: "firstParagraph.substring(0, 100)",
+    why: "text excerpt",
+  },
+  {
+    file: "src/services/layout-embedding.service.ts",
+    call: "cacheKey.substring(0, 16)",
+    why: "cache key digest",
+  },
+  {
+    file: "src/tools/layout/ingest.tool.ts",
+    call: "firstParagraph.substring(0, 100)",
+    why: "text excerpt",
+  },
+  {
+    file: "scripts/regenerate-motion-embeddings.ts",
+    call: "textRepresentation.substring(0, 100)",
+    why: "text excerpt",
+  },
+  {
+    file: "src/services/part/schemas.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "src/utils/truncate-id.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "scripts/force-reconcile-backfill.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "scripts/migrate-screenshots-to-persistent-root.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "scripts/repair-orphaned-backfill-records.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "scripts/repair-truncated-screenshot-terminals.ts",
+    call: "id.slice(0, length)",
+    why: "generic truncateId(id, length) utility; unifying them is tracked in tracked-issues/security.md (FIND-IMPL-SS-L-09)",
+  },
+  {
+    file: "src/services/search-log.service.ts",
+    call: "id.slice(0, TRUNCATE_ID_LENGTH)",
+    why: "TRUNCATE_ID_LENGTH is an alias of AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH",
+  },
+  {
+    file: "src/services/narrative/generators/text-representation.generator.ts",
+    call: "text.substring(0, MAX_TEXT_LENGTH - 3)",
+    why: "text / name cap, not an id",
+  },
+  {
+    file: "src/workers/phases/types.ts",
+    call: "detail.slice(0, SKIP_DETAIL_MAX_LENGTH - 3)",
+    why: "text / name cap, not an id",
+  },
+  {
+    file: "scripts/generate-tool-list.ts",
+    call: "cleaned.substring(0, maxLen - 3)",
+    why: "text / name cap, not an id",
+  },
+];
+
+function isEllipsisText(text: string): boolean {
+  return text.startsWith("...") || text.startsWith("\u2026");
+}
+
+/**
+ * Find `x.slice|substring|substr(0, N)` calls whose result is followed by an ellipsis
+ * (`+ "..."`, `+ '...'`, `` + `...` ``, `+ "…"`, or `${x.slice(0, N)}...` / `…`) where N is not
+ * the SSOT length expression. Works on the AST, so line breaks, comments and strings that
+ * merely contain `/*` do not matter.
+ *
+ * 結果の直後に省略記号が付く `x.slice|substring|substr(0, N)` のうち、N が SSOT 長でないものを返す。
+ * AST なので改行・コメント・文字列中の `/*` の影響を受けない。
+ */
+function findIdTruncations(sourceFile: SourceFile): Array<{ line: number; call: string }> {
+  const found: Array<{ line: number; call: string }> = [];
+  for (const call of sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+    const callee = call.getExpression();
+    if (!callee.isKind(SyntaxKind.PropertyAccessExpression)) continue;
+    if (!["slice", "substring", "substr"].includes(callee.getName())) continue;
+    const args = call.getArguments();
+    if (args.length < 2 || args[0]?.getText() !== "0") continue;
+    if (args[1]?.getText().replace(/\s+/g, "") === SSOT_LENGTH_EXPRESSION) continue;
+    if (!isFollowedByEllipsis(call)) continue;
+    found.push({ line: call.getStartLineNumber(), call: call.getText().replace(/\s+/g, " ") });
+  }
+  return found;
+}
+
+function isFollowedByEllipsis(call: CallExpression): boolean {
+  const parent = call.getParent();
+  if (!parent) return false;
+  if (parent.isKind(SyntaxKind.ParenthesizedExpression)) {
+    return false;
+  }
+  if (parent.isKind(SyntaxKind.BinaryExpression) && parent.getOperatorToken().getText() === "+") {
+    const other = parent.getLeft() === call ? parent.getRight() : parent.getLeft();
+    // `x.slice(0, N) + "..."` (the ellipsis is the right operand)
+    if (parent.getLeft() !== call) return false;
+    return literalStartsWithEllipsis(other);
+  }
+  if (parent.isKind(SyntaxKind.TemplateSpan)) {
+    const literal = parent.getLiteral();
+    return isEllipsisText(literal.getLiteralText());
+  }
+  return false;
+}
+
+function literalStartsWithEllipsis(node: Node): boolean {
+  if (
+    node.isKind(SyntaxKind.StringLiteral) ||
+    node.isKind(SyntaxKind.NoSubstitutionTemplateLiteral)
+  ) {
+    return isEllipsisText(node.getLiteralText());
+  }
+  if (node.isKind(SyntaxKind.TemplateExpression)) {
+    return isEllipsisText(node.getHead().getLiteralText());
+  }
+  // `x.slice(0, N) + "..." + y` parses as `(x.slice(0, N) + "...") + y`; the right operand of
+  // the inner binary is the literal, so nothing more is needed here.
+  return false;
+}
+
+// ============================================================================
 // Test Suite
 // ============================================================================
 
@@ -344,6 +582,7 @@ describe("INV-AUDIT-EMIT-SSOT-IMPORT-001: audit_logs emit SSOT import / no hardc
   let allSrcFiles: string[];
   let allTestFiles: string[];
   let auditEmitFiles: SourceFile[];
+  let emitHelperNames: Set<string>;
 
   beforeAll(() => {
     astProject = createAstProject();
@@ -352,9 +591,10 @@ describe("INV-AUDIT-EMIT-SSOT-IMPORT-001: audit_logs emit SSOT import / no hardc
 
     // Add every src file, then narrow to audit-emit shape.
     auditEmitFiles = [];
-    for (const abs of allSrcFiles) {
-      const sf = astProject.addSourceFileAtPath(abs);
-      if (isAuditEmitFile(sf)) {
+    const parsed = allSrcFiles.map((abs) => astProject.addSourceFileAtPath(abs));
+    emitHelperNames = discoverEmitHelperNames(parsed);
+    for (const sf of parsed) {
+      if (isAuditEmitFile(sf, emitHelperNames)) {
         auditEmitFiles.push(sf);
       }
     }
@@ -451,11 +691,7 @@ describe("INV-AUDIT-EMIT-SSOT-IMPORT-001: audit_logs emit SSOT import / no hardc
       // SSOT length contract without needing a direct `AUDIT_LOG_CONSTANTS`
       // or `audit-log.service` import. The helper module itself MUST satisfy
       // the direct-binding criterion (Test 2 verifies the helper module too).
-      const importsSsotHelper =
-        /\bemitSupervisorAuditLog\s*\(/.test(text) ||
-        /\bemitRecoveryAttempt\s*\(/.test(text) ||
-        /\bemitRecoveryResolved\s*\(/.test(text) ||
-        /\bemitTerminalKnownReason\s*\(/.test(text);
+      const importsSsotHelper = callsAnyHelper(text, emitHelperNames);
       // Direct prisma.auditLog.create callers MUST import AUDIT_LOG_CONSTANTS
       // explicitly because they bypass the service-layer truncation helper.
       const usesDirectPrismaAuditCreate = /(?:prisma|tx)\.auditLog\.create\s*\(/.test(text);
@@ -1057,5 +1293,133 @@ describe("INV-AUDIT-EMIT-SSOT-IMPORT-001: audit_logs emit SSOT import / no hardc
         .map((v) => `${v.file}:${v.line}`)
         .join(", ")}`
     ).toEqual([]);
+  });
+  // ==========================================================================
+  // Test 10 — SEC-WAVE2-03: delegation-pattern detection is AST-derived.
+  // ==========================================================================
+
+  it("INV-AUDIT-EMIT-SSOT-IMPORT-001: delegation-pattern files are discovered by AST (SEC-WAVE2-03) — a file that only calls an emit helper is an emit file, including through a two-level chain", () => {
+    // INV-AUDIT-EMIT-SSOT-IMPORT-001
+    // (a) synthetic: helper -> wrapper -> caller. The caller never emits directly.
+    const mem = new Project({
+      useInMemoryFileSystem: true,
+      skipAddingFilesFromTsConfig: true,
+      compilerOptions: { strict: true },
+    });
+    const helper = mem.createSourceFile(
+      "/virtual/helper.ts",
+      "export async function emitThing(id: string): Promise<void> { await getAuditLogService().log({ action: 'x', targetId: id }); }\n" +
+        "export const quietHelper = (): number => 1;\n"
+    );
+    const wrapper = mem.createSourceFile(
+      "/virtual/wrapper.ts",
+      "export const wrapEmit = async (id: string): Promise<void> => { await emitThing(id); };\n"
+    );
+    const caller = mem.createSourceFile(
+      "/virtual/caller.ts",
+      "export async function run(id: string): Promise<void> { await wrapEmit(id); }\n"
+    );
+    const bystander = mem.createSourceFile(
+      "/virtual/bystander.ts",
+      "export function noop(): number { return quietHelper(); }\n"
+    );
+    const names = discoverEmitHelperNames([helper, wrapper, caller, bystander]);
+    expect(names.has("emitThing")).toBe(true);
+    expect(names.has("wrapEmit")).toBe(true);
+    expect(names.has("run")).toBe(true);
+    expect(names.has("quietHelper")).toBe(false);
+    expect(isAuditEmitFile(caller, names)).toBe(true);
+    expect(isAuditEmitFile(bystander, names)).toBe(false);
+
+    // (b) real tree: the known SSOT helpers are discovered, and the delegation-only
+    // service named in the finding is part of the sweep.
+    for (const known of KNOWN_EMIT_HELPER_NAMES) {
+      expect(emitHelperNames.has(known), `helper ${known} must be discovered`).toBe(true);
+    }
+    const swept = auditEmitFiles.map((sf) =>
+      path.relative(MCP_SERVER_ROOT, sf.getFilePath()).split(path.sep).join("/")
+    );
+    expect(swept).toContain("src/services/backfill-recovery-reconciliation.service.ts");
+  });
+
+  // ==========================================================================
+  // Test 11 — CO-5 (SEC-OBS-01): no hardcoded id truncation anywhere in
+  // production code or operator scripts (not only in audit emit files).
+  // ==========================================================================
+
+  it("INV-AUDIT-EMIT-SSOT-IMPORT-001: no hardcoded id truncation (`x.slice(0, N) + ...` / `${x.slice(0, N)}...`, any ellipsis form) in production src or scripts — length must be AUDIT_LOG_CONSTANTS.TARGET_ID_TRUNCATE_LENGTH or routed through truncateAuditTargetId (CO-5 SEC-OBS-01)", () => {
+    // INV-AUDIT-EMIT-SSOT-IMPORT-001
+    const scriptsRoot = path.resolve(MCP_SERVER_ROOT, "scripts");
+    const files = [
+      ...allSrcFiles,
+      ...collectTypeScriptSources(scriptsRoot, { includeTests: false }),
+    ];
+    const violations: string[] = [];
+    const allowlistUsed = new Set<string>();
+    for (const abs of files) {
+      if (path.resolve(abs) === SSOT_DEFINITION_FILE) continue;
+      const rel = path.relative(MCP_SERVER_ROOT, abs).split(path.sep).join("/");
+      const sf = astProject.addSourceFileAtPath(abs);
+      for (const hit of findIdTruncations(sf)) {
+        const allowed = NON_ID_TRUNCATION_ALLOWLIST.find(
+          (a) => a.file === rel && a.call === hit.call
+        );
+        if (allowed) {
+          allowlistUsed.add(`${allowed.file}::${allowed.call}`);
+          continue;
+        }
+        violations.push(`${rel}:${hit.line}: ${hit.call}`);
+      }
+    }
+    expect(
+      violations,
+      `Hardcoded id truncation found; use truncateAuditTargetId() from services/audit-log.service (SSOT ${SSOT_LENGTH_EXPRESSION}). If it is not an id, add it to NON_ID_TRUNCATION_ALLOWLIST with a reason:\n${violations.join("\n")}`
+    ).toEqual([]);
+    // a stale allowlist entry would hide a future regression at the same text
+    const stale = NON_ID_TRUNCATION_ALLOWLIST.filter(
+      (a) => !allowlistUsed.has(`${a.file}::${a.call}`)
+    ).map((a) => `${a.file}::${a.call}`);
+    expect(
+      stale,
+      `NON_ID_TRUNCATION_ALLOWLIST entries no longer present: ${stale.join(", ")}`
+    ).toEqual([]);
+  });
+
+  it("INV-AUDIT-EMIT-SSOT-IMPORT-001: the id-truncation scanner flags every ellipsis form and length (multi-line, backtick, U+2026, non-8 / variable length, `/*` inside a string) and accepts the SSOT form", () => {
+    // INV-AUDIT-EMIT-SSOT-IMPORT-001
+    const mem = new Project({
+      useInMemoryFileSystem: true,
+      skipAddingFilesFromTsConfig: true,
+      compilerOptions: { strict: true },
+    });
+    const flagged: Record<string, string> = {
+      "single line": 'const a = id.slice(0, 8) + "...";',
+      "multi-line": 'const a = id\n  .slice(\n    0,\n    8\n  ) +\n  "...";',
+      "backtick suffix": "const a = id.slice(0, 8) + `...`;",
+      "unicode ellipsis": 'const a = id.slice(0, 8) + "\u2026";',
+      "template span": "const a = `x ${id.slice(0, 8)}... y`;",
+      "template span unicode": "const a = `x ${id.slice(0, 8)}\u2026`;",
+      "other literal length": 'const a = id.slice(0, 12) + "...";',
+      "variable length": 'const n = 8; const a = id.substring(0, n) + "...";',
+      substr: 'const a = id.substr(0, 8) + "...";',
+      "after a block-comment opener inside a string":
+        'const s = "/*"; const a = id.slice(0, 8) + "..."; const t = "*/";',
+    };
+    const accepted: Record<string, string> = {
+      "SSOT length": `const a = id.slice(0, ${SSOT_LENGTH_EXPRESSION}) + "...";`,
+      "SSOT length multi-line": `const a = id.slice(\n 0,\n ${SSOT_LENGTH_EXPRESSION}\n) + "...";`,
+      "no ellipsis": "const a = id.slice(0, 8);",
+      "ellipsis unrelated": 'const a = "...".slice(1);',
+      "comment only": '// id.slice(0, 8) + "..."\nconst a = 1;',
+    };
+    let i = 0;
+    for (const [label, code] of Object.entries(flagged)) {
+      const sf = mem.createSourceFile(`/virtual/flagged-${i++}.ts`, code);
+      expect(findIdTruncations(sf).length, `must flag: ${label}`).toBe(1);
+    }
+    for (const [label, code] of Object.entries(accepted)) {
+      const sf = mem.createSourceFile(`/virtual/accepted-${i++}.ts`, code);
+      expect(findIdTruncations(sf), `must accept: ${label}`).toEqual([]);
+    }
   });
 });

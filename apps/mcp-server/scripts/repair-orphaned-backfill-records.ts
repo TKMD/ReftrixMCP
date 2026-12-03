@@ -54,6 +54,7 @@ import {
   bootstrapAuditLogServiceForScript,
   type AuditLogPrismaClient,
   getAuditLogService,
+  truncateAuditTargetId,
 } from "../src/services/audit-log.service";
 
 // -------- CLI args (reuse convention from reconcile-backfill CLI) -------
@@ -100,7 +101,7 @@ export function parseArgs(argv: readonly string[]): CliArgs {
     if (value.length > 0) {
       if (!UUID_REGEX.test(value)) {
         throw new Error(
-          `Invalid --web-page-id: must be a UUID v1-v8 format (got: ${value.slice(0, 8)}...)`
+          `Invalid --web-page-id: must be a UUID v1-v8 format (got: ${truncateAuditTargetId(value)})`
         );
       }
       webPageId = value;

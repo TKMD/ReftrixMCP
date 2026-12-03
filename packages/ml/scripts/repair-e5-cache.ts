@@ -7,12 +7,12 @@
  * Wave 4 V4 carryover closure (T+1d 2026-05-13 deadline).
  *
  * Purpose / 目的:
- *   transformers.js 3.8.1 cache (`Xenova/multilingual-e5-base/onnx/model.onnx`) の
+ *   transformers.js 4.3.2 cache (`Xenova/multilingual-e5-base/onnx/model.onnx`) の
  *   integrity を SHA-256 で検証し、corruption / partial download 検出時に
  *   HuggingFace Hub から再 download する。並列 vitest worker による
  *   cold-start race condition の修復経路としても機能。
  *
- *   Verifies integrity of transformers.js 3.8.1 cache via SHA-256, and re-downloads
+ *   Verifies integrity of transformers.js 4.3.2 cache via SHA-256, and re-downloads
  *   from HuggingFace Hub on corruption / partial download. Also serves as a repair
  *   path for cold-start race conditions across parallel vitest workers.
  *
@@ -78,11 +78,11 @@ const MAX_MODEL_SIZE_BYTES = 1_500 * 1024 * 1024;
 const ALLOWED_HOSTS: ReadonlySet<string> = new Set(["huggingface.co"]);
 
 /**
- * transformers.js 3.8.1 cache path relative to repo root.
+ * transformers.js 4.3.2 cache path relative to repo root.
  * `.cache/Xenova/multilingual-e5-base/onnx/model.onnx`
  */
 const CACHE_REL =
-  "node_modules/.pnpm/@huggingface+transformers@3.8.1/node_modules/@huggingface/transformers/.cache/Xenova/multilingual-e5-base";
+  "node_modules/.pnpm/@huggingface+transformers@4.3.2/node_modules/@huggingface/transformers/.cache/Xenova/multilingual-e5-base";
 
 const MODEL_FILENAME = "model.onnx";
 

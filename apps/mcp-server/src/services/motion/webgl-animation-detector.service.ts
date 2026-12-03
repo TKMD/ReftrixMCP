@@ -31,6 +31,17 @@ import {
   type CategorizationResult,
 } from "./webgl-animation-categorizer";
 import { WebGLDetectorService, type WebGLDetectionResult } from "../page/webgl-detector.service";
+import { LIVE_MOTION_RECORD_KEY } from "./live-motion-capture";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  FRAME_DIR_OUTSIDE_MESSAGE,
+  createPrivateFrameDir,
+  removeCallDir,
+  resolveAllowedFrameDir,
+  verifyCreatedFrameDir,
+  writeFrameFileExclusive,
+} from "../../utils/frame-dir-guard";
 
 // =====================================================
 // 型定義
@@ -50,7 +61,7 @@ export interface WebGLAnimationDetectionOptions {
   timeoutMs?: number;
   /** DB保存フラグ。デフォルト: true */
   saveToDb?: boolean;
-  /** 出力ディレクトリ（一時ファイル用）。デフォルト: /tmp/reftrix-webgl-frames/ */
+  /** 出力ディレクトリ（一時ファイル用）。既定: 検出ごとの専用一時ディレクトリ（mkdtemp、0o700） */
   outputDir?: string;
   /** WebGL検出結果（既に検出済みの場合）*/
   webglDetection?: WebGLDetectionResult;
@@ -152,7 +163,8 @@ const DEFAULT_OPTIONS: Required<Omit<WebGLAnimationDetectionOptions, "webglDetec
   changeThreshold: 0.01,
   timeoutMs: 30000,
   saveToDb: true,
-  outputDir: "/tmp/reftrix-webgl-frames/",
+  // CO-R2-90 (4): 空 = 検出ごとに mkdtemp（0o700）の専用ディレクトリを使う。予測可能な共有 path は使わない
+  outputDir: "",
 };
 
 // =====================================================
@@ -349,8 +361,15 @@ export class WebGLAnimationDetectorService {
    * ページ上のcanvas要素の情報を取得
    */
   private async getCanvasInfos(page: Page): Promise<CanvasInfo[]> {
-    return page.evaluate(() => {
+    return page.evaluate((recordKey: string) => {
       const canvases = document.querySelectorAll("canvas");
+      // WebGL context は live-motion hook の記録で判定する。getContext を呼ぶと context の無い
+      // canvas に context を作ってしまうため呼ばない（ADR-0057）。hook が無ければ 0（不明）。
+      // The WebGL context comes from the live-motion hook record; calling getContext would create
+      // a context on a canvas that has none (ADR-0057). Without the hook it is 0 (unknown).
+      const record = (window as unknown as Record<string, unknown>)[recordKey] as
+        | { contextOf?: (el: Element) => string | null }
+        | undefined;
       const results: Array<{
         selector: string;
         width: number;
@@ -363,17 +382,15 @@ export class WebGLAnimationDetectorService {
         // WebGLコンテキストを確認
         let webglVersion = 0;
         try {
-          const gl2 = canvas.getContext("webgl2");
-          if (gl2) {
+          const type =
+            record && typeof record.contextOf === "function" ? record.contextOf(canvas) : null;
+          if (type === "webgl2") {
             webglVersion = 2;
-          } else {
-            const gl1 = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
-            if (gl1) {
-              webglVersion = 1;
-            }
+          } else if (type === "webgl") {
+            webglVersion = 1;
           }
         } catch {
-          // コンテキスト取得失敗
+          // 記録の読み取り失敗 / record read failed
         }
 
         // WebGLコンテキストを持つcanvasのみ
@@ -382,30 +399,35 @@ export class WebGLAnimationDetectorService {
 
           // v0.1.0: CSSセレクタサニタイズ - 特殊文字をエスケープ
           // CSS.escape()が利用可能な場合は使用、そうでなければフォールバック
-          const escapeCss = (value: string): string => {
+          // NOTE: H-NEW-02 — `escapeCss` is a parameter of an immediately-invoked arrow, not a
+          // `const` binding: tsx keepNames would wrap a binding in `__name(...)`, absent in
+          // the browser after serialization. It is also not stored on any object, so page
+          // script cannot intercept it through Object.prototype accessors.
+          const selector = ((escapeCss: (value: string) => string): string => {
+            // セレクタを生成（:nth-of-type を優先して安全性を確保）
+            let generated = `canvas:nth-of-type(${index + 1})`;
+            if (canvas.id) {
+              // idが安全な場合のみ使用
+              const escapedId = escapeCss(canvas.id);
+              if (escapedId && !/[<>]/.test(canvas.id)) {
+                generated = `#${escapedId}`;
+              }
+            } else if (canvas.className && typeof canvas.className === "string") {
+              // classNameが安全な場合のみ使用
+              const classes = canvas.className.trim().split(/\s+/).filter(Boolean);
+              if (classes.length > 0 && classes.every((c) => !/[<>]/.test(c))) {
+                const escapedClasses = classes.map((c) => escapeCss(c)).join(".");
+                generated = `canvas.${escapedClasses}`;
+              }
+            }
+            return generated;
+          })((value: string): string => {
             if (typeof CSS !== "undefined" && CSS.escape) {
               return CSS.escape(value);
             }
             // フォールバック: CSS特殊文字をエスケープ
             return value.replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~\s]/g, "\\$&");
-          };
-
-          // セレクタを生成（:nth-of-type を優先して安全性を確保）
-          let selector = `canvas:nth-of-type(${index + 1})`;
-          if (canvas.id) {
-            // idが安全な場合のみ使用
-            const escapedId = escapeCss(canvas.id);
-            if (escapedId && !/[<>]/.test(canvas.id)) {
-              selector = `#${escapedId}`;
-            }
-          } else if (canvas.className && typeof canvas.className === "string") {
-            // classNameが安全な場合のみ使用
-            const classes = canvas.className.trim().split(/\s+/).filter(Boolean);
-            if (classes.length > 0 && classes.every((c) => !/[<>]/.test(c))) {
-              const escapedClasses = classes.map((c) => escapeCss(c)).join(".");
-              selector = `canvas.${escapedClasses}`;
-            }
-          }
+          });
 
           results.push({
             selector,
@@ -423,7 +445,7 @@ export class WebGLAnimationDetectorService {
       });
 
       return results;
-    });
+    }, LIVE_MOTION_RECORD_KEY);
   }
 
   // =====================================================
@@ -523,30 +545,13 @@ export class WebGLAnimationDetectorService {
     canvasInfo: CanvasInfo,
     options: Required<Omit<WebGLAnimationDetectionOptions, "webglDetection">>
   ): Promise<FrameAnalysisResult> {
-    const framePaths: string[] = [];
-    const outputDir = `${options.outputDir}${Date.now()}/`;
-
+    // この呼び出しが作った dir。成功・失敗にかかわらず finally で消す（H-A (1)）
+    let callDir: string | undefined;
     try {
-      // canvas要素を取得
-      const canvasElement = page.locator(canvasInfo.selector).first();
+      callDir = await this.prepareCallDir(options.outputDir);
+      const outputDir = callDir;
 
-      // 複数フレームをキャプチャ
-      for (let i = 0; i < options.sampleFrames; i++) {
-        const framePath = `${outputDir}frame-${String(i).padStart(4, "0")}.png`;
-
-        // canvasのスクリーンショットを取得
-        await canvasElement.screenshot({
-          path: framePath,
-          type: "png",
-        });
-
-        framePaths.push(framePath);
-
-        // インターバル待機
-        if (i < options.sampleFrames - 1) {
-          await page.waitForTimeout(options.sampleIntervalMs);
-        }
-      }
+      const framePaths = await this.captureFrameSequence(page, canvasInfo, outputDir, options);
 
       // フレーム分析を実行
       const analysisResult = await this.frameAnalysisService!.analyze({
@@ -571,7 +576,44 @@ export class WebGLAnimationDetectorService {
           message: `Frame capture failed: ${message}`,
         },
       };
+    } finally {
+      if (callDir !== undefined) await removeCallDir(callDir);
     }
+  }
+
+  /** canvas を sampleFrames 枚、間隔を空けて撮り、frame ファイルの path を返す */
+  private async captureFrameSequence(
+    page: Page,
+    canvasInfo: CanvasInfo,
+    outputDir: string,
+    options: Required<Omit<WebGLAnimationDetectionOptions, "webglDetection">>
+  ): Promise<string[]> {
+    const framePaths: string[] = [];
+    const canvasElement = page.locator(canvasInfo.selector).first();
+    for (let i = 0; i < options.sampleFrames; i++) {
+      const framePath = `${outputDir}frame-${String(i).padStart(4, "0")}.png`;
+      // buffer に撮って O_EXCL | O_NOFOLLOW で書く（Playwright の path 指定は symlink を辿る）
+      const shot = await canvasElement.screenshot({ type: "png" });
+      await writeFrameFileExclusive(framePath, shot);
+      framePaths.push(framePath);
+      // インターバル待機
+      if (i < options.sampleFrames - 1) {
+        await page.waitForTimeout(options.sampleIntervalMs);
+      }
+    }
+    return framePaths;
+  }
+
+  /**
+   * この検出専用の frame dir を用意する。既定は mkdtemp（0o700）。指定された場合は許可範囲内に限り、
+   * その下に検出ごとの子ディレクトリを作って作成後に再検査する。
+   */
+  private async prepareCallDir(outputDir: string): Promise<string> {
+    if (outputDir === "") return createPrivateFrameDir("reftrix-webgl-frames-");
+    const base = resolveAllowedFrameDir(outputDir, () => new Error(FRAME_DIR_OUTSIDE_MESSAGE));
+    const dir = path.join(base, `webgl-${Date.now()}-${process.pid}`);
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    return `${verifyCreatedFrameDir(dir)}/`;
   }
 
   // =====================================================

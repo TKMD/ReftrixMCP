@@ -8,9 +8,9 @@
 
 ### Reftrix プライバシーポリシー
 
-**バージョン**: 0.1.2
+**バージョン**: 0.1.3
 **施行日**: 2026年3月1日
-**最終更新**: 2026年11月4日
+**最終更新**: 2026年12月4日
 
 ---
 
@@ -144,12 +144,15 @@ Ollama（llama3.2-vision）を使用したスクリーンショットの視覚�
 
 本ソフトウェアは、以下の外部通信を行います。
 
-| 通信先                                                                                                         | 目的                                            | データ内容                                                                                                                                                                            |
-| -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| クロール対象Webサイトおよび当該ページが参照する第三者ドメイン（CDN、外部フォントサービス、画像ホスティング等） | Webページの取得・レンダリング（Playwright経由） | HTTPリクエスト（User-Agentヘッダー含む）。ページのレンダリングに必要なサブリソース（CSS、JavaScript、画像、フォント等）の取得、DNSの名前解決、TLS接続の確立、リダイレクトの追従を含む |
-| Ollamaサーバー                                                                                                 | Vision AI分析                                   | スクリーンショット画像                                                                                                                                                                |
+| 通信先                                                                                                         | 目的                                                                                                           | データ内容                                                                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| クロール対象Webサイトおよび当該ページが参照する第三者ドメイン（CDN、外部フォントサービス、画像ホスティング等） | Webページの取得・レンダリング（Playwright経由）                                                                | HTTPリクエスト（User-Agentヘッダー含む）。ページのレンダリングに必要なサブリソース（CSS、JavaScript、画像、フォント等）の取得、DNSの名前解決、TLS接続の確立、リダイレクトの追従を含む |
+| Ollamaサーバー                                                                                                 | Vision AI分析                                                                                                  | スクリーンショット画像                                                                                                                                                                |
+| ブラウザ自身の背景通信（Google Chrome for Testing、共有の取り込みブラウザ）                                    | ブラウザ自体の背景機能（フォームの自動入力の問い合わせ、アカウント、コンポーネントの更新、検索の事前接続など） | 解析したページのフォームの署名の hash、更新の問い合わせ。**既定では Reftrix がこれらを無効にし、残りの Google の endpoint は遮断される loopback へ向ける**（下記）                    |
 
-**クロール対象サイトへの情報露出**: クローリング時には、運用者サーバーの送信元IPアドレスおよびUser-Agent文字列（デフォルト: `Reftrix/0.1.0`を含む識別子）がクロール対象サイトおよび第三者リソースの提供元に観測されます。
+**クロール対象サイトへの情報露出**: クローリング時には、運用者サーバーの送信元IPアドレスおよびUser-Agent文字列（デフォルト: `ReftrixBot/1.0` のトークンと説明ページ `docs/legal/REFTRIXBOT.md` の URL を含む識別子）がクロール対象サイトおよび第三者リソースの提供元に観測されます。
+
+**ブラウザ自身の背景通信（Google Chrome for Testing）**: 共有の取り込みブラウザは Playwright の `channel: "chromium"` で入る **Google Chrome for Testing**（Google の正式ビルド）です。この種のブラウザは、ページの取得とは別に、待機中も Google へ通信することがあります（実測: フォームの自動入力の問い合わせ（`content-autofill.googleapis.com`、解析したページのフォーム・フィールドの署名の hash）、`accounts.google.com`、コンポーネントの更新（`update.googleapis.com`）、`www.google.com` への事前接続）。Reftrix は起動のたびに、これらの feature を無効にし（`AutofillServerCommunication`、`PreconnectToSearch` など）、残りの Google の endpoint を、送信先検査プロキシが遮断する loopback に向け直します。フォームのあるページを 10 分間待機させて SEC が確認した範囲では、外部への宛先は 0 でした。**ただし、これより長い待機や、ブラウザの更新の後も 0 であることは保証できません。** 運用者がすべての外向き通信を管理する必要がある場合は、ホストのファイアウォールで `*.googleapis.com`、`accounts.google.com`、`update.googleapis.com` を拒否してください（`fonts.googleapis.com` を使うページの読み込みも失敗します）。運用者は、環境変数 `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` で共有ブラウザを headless shell（full 版の背景通信の機能を持たない、Chrome for Testing の別の配布物）に切り替えることもできます（この場合、ブラウザのネットワーク処理の sandbox は無効になり、起動のたびに警告が出ます）。headless shell はこの背景通信を行いません（実測 0）。
 
 **Ollamaサーバーについて**: デフォルト設定ではlocalhostのOllamaサーバー（`http://localhost:11434`）に接続します。この場合、スクリーンショット画像はローカル環境内でのみ処理されます。ただし、運用者がOllamaサーバーのURLをリモートホストに変更した場合は、スクリーンショット画像が当該リモートサーバーに送信されます。リモートOllamaサーバーを使用する場合は、通信経路の暗号化（TLS）およびデータの取扱いについて運用者自身が責任を負ってください。
 
@@ -221,7 +224,7 @@ EDPB（欧州データ保護委員会）は2024年12月17日にOpinion 28/2024�
 
 #### 5.2 保存期間
 
-データの保存期間はユーザーが決定します。本ソフトウェアは、自動的なデータ削除・有効期限機能を内蔵していません。ユーザーは、自身のデータ管理ポリシーに従い、適切な保存期間を設定してください。
+データの保存期間はユーザーが決定します。本ソフトウェアは、自動的なデータ削除・有効期限機能を内蔵していません。ただし、終端ページのフルページ・スクリーンショットは最後の更新から `REFTRIX_SCREENSHOT_RETENTION_DAYS` 日（既定 7、1〜30）、どのページも最後の更新から 30 日で自動削除されます。`data.delete` による削除は即時です（`apps/mcp-server/DATA_RETENTION.md` §9.6）。ユーザーは、自身のデータ管理ポリシーに従い、適切な保存期間を設定してください。
 
 #### 5.3 削除方法
 
@@ -480,9 +483,9 @@ CCPA/CPRA（カリフォルニア州民法典第1798.100条以下）に基づき
 
 ### Reftrix Privacy Policy
 
-**Version**: 0.1.2
+**Version**: 0.1.3
 **Effective Date**: March 1, 2026
-**Last Updated**: November 4, 2026
+**Last Updated**: December 4, 2026
 
 ---
 
@@ -616,12 +619,15 @@ Whether the user provides their data to third parties is at the user's sole disc
 
 The Software makes the following external communications:
 
-| Destination                                                                                                            | Purpose                                           | Data Content                                                                                                                                                                                                                    |
-| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Crawled websites and third-party domains referenced by those pages (CDNs, external font services, image hosting, etc.) | Web page retrieval and rendering (via Playwright) | HTTP requests (including User-Agent header). Includes retrieval of sub-resources (CSS, JavaScript, images, fonts, etc.) necessary for page rendering, DNS name resolution, TLS connection establishment, and redirect following |
-| Ollama Server                                                                                                          | Vision AI analysis                                | Screenshot images                                                                                                                                                                                                               |
+| Destination                                                                                                            | Purpose                                                                                                        | Data Content                                                                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Crawled websites and third-party domains referenced by those pages (CDNs, external font services, image hosting, etc.) | Web page retrieval and rendering (via Playwright)                                                              | HTTP requests (including User-Agent header). Includes retrieval of sub-resources (CSS, JavaScript, images, fonts, etc.) necessary for page rendering, DNS name resolution, TLS connection establishment, and redirect following |
+| Ollama Server                                                                                                          | Vision AI analysis                                                                                             | Screenshot images                                                                                                                                                                                                               |
+| The browser's own background traffic (Google Chrome for Testing, the shared ingest browser)                            | The browser's own background features (autofill lookups, accounts, component updates, search preconnect, etc.) | Hashes of the form / field signatures of the analysed page, update checks. **By default Reftrix disables these and points the remaining Google endpoints at a blocked loopback** (below)                                        |
 
-**Information exposed to crawled sites**: During crawling, the operator server's source IP address and User-Agent string (default: an identifier including `Reftrix/0.1.0`) are observable by the crawled target sites and third-party resource providers.
+**Information exposed to crawled sites**: During crawling, the operator server's source IP address and User-Agent string (default: an identifier including the `ReftrixBot/1.0` token and the URL of the explanation page `docs/legal/REFTRIXBOT.md`) are observable by the crawled target sites and third-party resource providers.
+
+**The browser's own background traffic (Google Chrome for Testing)**: The shared ingest browser is **Google Chrome for Testing** (an official Google build), installed through Playwright's `channel: "chromium"`. A browser of this kind can talk to Google while idle, separately from fetching pages (measured: autofill lookups (`content-autofill.googleapis.com`, hashes of the form and field signatures of the analysed page), `accounts.google.com`, component updates (`update.googleapis.com`), a preconnect to `www.google.com`). On every launch Reftrix disables those features (`AutofillServerCommunication`, `PreconnectToSearch`, ...) and points the remaining Google endpoints at a loopback that the egress guard proxy blocks. SEC verified over a 10-minute idle with forms that the browser reached 0 external destinations. **This is not guaranteed for longer idle periods or after the browser is updated.** Operators who must control all egress should deny `*.googleapis.com`, `accounts.google.com` and `update.googleapis.com` at the host firewall (note that page loads which use `fonts.googleapis.com` would then fail too). Operators can also switch the shared browser to the headless shell (a separate Chrome for Testing artifact without the full build's background traffic) with `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` (this turns off the browser's network-stack sandbox and warns on every launch); the headless shell makes none of this background traffic (measured 0).
 
 **Regarding the Ollama server**: By default, the Software connects to a localhost Ollama server (`http://localhost:11434`). In this case, screenshot images are processed only within the local environment. However, if the operator changes the Ollama server URL to a remote host, screenshot images will be transmitted to that remote server. When using a remote Ollama server, the operator is responsible for ensuring encryption of the communication channel (TLS) and appropriate data handling.
 
@@ -693,7 +699,7 @@ All data is stored on the PostgreSQL server (with pgvector extension) managed by
 
 #### 5.2 Retention Period
 
-Data retention periods are determined by the user. The Software does not include automatic data deletion or expiration features. Users should set appropriate retention periods in accordance with their own data management policies.
+Data retention periods are determined by the user. The Software does not include automatic data deletion or expiration features, except that the full-page screenshot of a finished page is deleted automatically `REFTRIX_SCREENSHOT_RETENTION_DAYS` days (default 7, 1 to 30) after its last update, and that of any page 30 days after its last update. Deletion through `data.delete` is immediate (`apps/mcp-server/DATA_RETENTION.md` §9.6). Users should set appropriate retention periods in accordance with their own data management policies.
 
 #### 5.3 Deletion Methods
 

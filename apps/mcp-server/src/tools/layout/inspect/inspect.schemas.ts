@@ -20,6 +20,7 @@
 import { z } from "zod";
 import { visualDecorationsResultSchema } from "./visual-extractors.schemas";
 import { visionOptionsSchema } from "../../page/schemas";
+import { IMAGE_BASE64_MAX_CHARS } from "../../../utils/image-format-gate";
 // Re-export VisionOptions type for consumers of this module
 export type { VisionOptions } from "../../page/schemas";
 
@@ -95,7 +96,10 @@ export const layoutInspectOptionsSchema = z.object({
  */
 export const screenshotInputSchema = z.object({
   /** Base64エンコードされた画像データ */
-  base64: z.string().min(100, "Image data too short"),
+  base64: z
+    .string()
+    .min(100, "Image data too short")
+    .max(IMAGE_BASE64_MAX_CHARS, "Image data too large"),
   /** 画像のMIMEタイプ */
   mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]).default("image/png"),
   /** 画像の幅（ピクセル、オプション） */

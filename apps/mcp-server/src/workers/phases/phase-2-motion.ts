@@ -22,6 +22,21 @@
 import type { Browser } from "playwright";
 
 import { logger, isDevelopment } from "../../utils/logger";
+import { truncateId } from "../../utils/truncate-id";
+import {
+  summarizeLiveMotion,
+  type LiveMotionInventory,
+} from "../../services/motion/live-motion-capture";
+import type { LiveMotionFrameDiff } from "../../services/motion/live-motion-frame-diff";
+import type { LiveMotionGpuObservation } from "../../services/motion/live-motion-gpu-probe";
+import {
+  saveLiveMotionInventory,
+  type LiveMotionPrismaClient,
+} from "../../services/motion/live-motion-persistence.service";
+import {
+  decideWebGLAnimationVisit,
+  WEBGL_VISIT_SKIP_REASON,
+} from "../../services/motion/live-motion-handoff";
 
 // Scroll Vision Smart Capture
 import type {
@@ -57,6 +72,7 @@ import type {
   JSAnimationFullResult,
 } from "../../tools/page/handlers/types";
 import type { PageAnalyzeInput } from "../../tools/page/schemas";
+import { withTimeout } from "../../tools/page/handlers/timeout-utils";
 import type { MotionPatternInput } from "../../services/worker-db-save.service";
 
 // GPU Resource Manager type
@@ -70,8 +86,10 @@ import {
   tryGarbageCollect,
   extendJobLock,
   createPhaseProgressInterpolator,
+  markJobProgress,
   unloadOllamaVisionModel,
 } from "./types";
+import { MOTION_DETECTION_TIMEOUT_CAP_MS } from "./phase-time-caps";
 
 // ============================================================================
 // Dependency Injection Interface
@@ -160,6 +178,145 @@ export interface MotionPhaseDeps {
 // ============================================================================
 // Phase 2: Motion (Phase 1.5 + Phase 2 + Phase 2.5)
 // ============================================================================
+
+/**
+ * Phase 2 の結果の要約（`results.motion`）を作る。Phase 0 の動きの記録があれば要約を `live` に
+ * 載せる（ADR-0057）。/ Builds `results.motion`; adds the live summary when Phase 0 recorded one
+ * (ADR-0057).
+ */
+export function buildMotionPhaseResults(
+  motionResult: MotionServiceResult,
+  liveMotion: LiveMotionInventory | null,
+  webglVisitContext?: MotionDetectionExtendedContext | undefined,
+  liveExtras: LiveMotionExtras = {}
+): NonNullable<NonNullable<PipelineState["results"]>["motion"]> {
+  const webglCount = motionResult.webgl_animation_summary?.totalPatterns ?? 0;
+  return {
+    patternsDetected: motionResult.patterns?.length ?? 0,
+    jsAnimationsDetected: motionResult.js_animations?.totalDetected ?? 0,
+    webglAnimationsDetected: webglCount > 0 ? webglCount : undefined,
+    ...liveMotionResultFields(liveMotion, webglVisitContext),
+    ...liveExtrasResultFields(liveExtras),
+  };
+}
+
+/**
+ * Phase 0 で集めた、記録とは別の観測（ADR-0057 Amendment 3）。
+ * Phase 0 observations kept apart from the live record (ADR-0057 Amendment 3).
+ */
+export interface LiveMotionExtras {
+  frameDiff?: LiveMotionFrameDiff | null | undefined;
+  gpu?: LiveMotionGpuObservation | null | undefined;
+}
+
+/** state から Phase 0 の観測を取り出す / Takes the Phase 0 observations out of the state */
+function liveExtrasOf(state: PipelineState): LiveMotionExtras {
+  return { frameDiff: state.liveMotionFrameDiff, gpu: state.liveMotionGpu };
+}
+
+/**
+ * `results.motion` の、記録とは独立に載せる項目（ADR-0057 Amendment 3）。観測が無いときは項目を作らない。
+ * The `results.motion` fields carried independently of the live record (ADR-0057 Amendment 3); no
+ * field is created when there is no observation.
+ */
+function liveExtrasResultFields(extras: LiveMotionExtras): {
+  frameDiff?: LiveMotionFrameDiff;
+  liveGpu?: LiveMotionGpuObservation;
+} {
+  return {
+    ...(extras.frameDiff ? { frameDiff: extras.frameDiff } : {}),
+    ...(extras.gpu ? { liveGpu: extras.gpu } : {}),
+  };
+}
+
+/**
+ * `results.motion` の、Phase 0 の記録に由来する項目（ADR-0057）。ワーカーは検出の warnings を結果に
+ * 載せないので、専用ブラウザでのアクセスを省いたことは `webglVisitSkipped` で示す（Amendment 1）。
+ * The Phase 0-derived fields of `results.motion` (ADR-0057). The worker drops detector warnings, so a
+ * skipped dedicated-browser visit is reported as `webglVisitSkipped` (Amendment 1).
+ */
+function liveMotionResultFields(
+  liveMotion: LiveMotionInventory | null,
+  webglVisitContext: MotionDetectionExtendedContext | undefined
+): {
+  live?: ReturnType<typeof summarizeLiveMotion>;
+  webglVisitSkipped?: { reason: typeof WEBGL_VISIT_SKIP_REASON };
+} {
+  return {
+    ...(liveMotion ? { live: summarizeLiveMotion(liveMotion) } : {}),
+    ...(webglVisitContext?.webglAnimationSkip
+      ? { webglVisitSkipped: { reason: WEBGL_VISIT_SKIP_REASON } }
+      : {}),
+  };
+}
+
+/**
+ * Phase 0 の動きの記録を保存する（`motionOptions.saveToDb` が false なら保存しない）。Motion が
+ * 失敗しても記録は Phase 0 で集めたものなので、検出より前に保存する。失敗はジョブを止めない。
+ * Persists the Phase 0 live-motion record (skipped when `motionOptions.saveToDb` is false). It runs
+ * before detection because the record was collected in Phase 0 and must survive a Motion failure;
+ * a failure never stops the job.
+ */
+async function persistLiveMotion(
+  state: PipelineState,
+  options: PhaseContext["options"],
+  prisma: unknown
+): Promise<void> {
+  const liveMotion = state.liveMotion ?? null;
+  if (liveMotion === null || options.motionOptions?.saveToDb === false) return;
+  const saved = await saveLiveMotionInventory(
+    prisma as LiveMotionPrismaClient,
+    state.actualWebPageId,
+    liveMotion
+  );
+  if (saved.saved) {
+    logger.info("[PageAnalyzeWorker] Live motion inventory saved", {
+      webPageId: truncateId(state.actualWebPageId),
+    });
+  }
+}
+
+/**
+ * Phase 0 の記録から、WebGL 検出用の専用ブラウザでのアクセスを省くかを決め、省くときだけ検出に
+ * 渡す拡張コンテキストを返す（省かないときは undefined で、従来と同じ呼び出しになる）。
+ * Decides from the Phase 0 record whether to skip the dedicated WebGL-animation browser visit and
+ * returns the extended context for the detector only when skipping (undefined otherwise, which
+ * keeps the call identical to before).
+ */
+function buildWebglVisitContext(
+  state: PipelineState,
+  options: PhaseContext["options"]
+): MotionDetectionExtendedContext | undefined {
+  // 検出が無効なら省く対象が無い / nothing to skip when the detection is off
+  if (options.motionOptions?.detectWebglAnimations === false) return undefined;
+  const decision = decideWebGLAnimationVisit(
+    state.liveMotion ?? null,
+    state.ingestWebglDetection ?? null
+  );
+  logger.info("[PageAnalyzeWorker] WebGL animation visit decision", {
+    skip: decision.skip,
+    reason: decision.reason,
+  });
+  return decision.skip ? { webglAnimationSkip: { reason: decision.reason } } : undefined;
+}
+
+/**
+ * スクロール Vision の結果をジョブ結果の layout に載せる（layout が無ければ何もしない）。打ち切りは
+ * `scrollVisionStoppedEarly` として載せる。
+ * Merges the scroll vision result into the job result's layout (no-op without a layout); a stop
+ * is carried as `scrollVisionStoppedEarly`.
+ */
+function mergeScrollVisionIntoLayout(
+  layout: NonNullable<PipelineState["results"]>["layout"],
+  visionResult: ScrollVisionResult
+): void {
+  if (!layout) return;
+  layout.scrollVisionAnalyzed = true;
+  layout.scrollTriggeredAnimations = visionResult.scrollTriggeredAnimations.length;
+  if (visionResult.stoppedEarly) {
+    layout.scrollVisionStoppedEarly = visionResult.stoppedEarly;
+  }
+}
 
 /**
  * Phase 1.5 (Scroll Vision Capture), Phase 2 (Motion Detection + DB saves),
@@ -315,6 +472,10 @@ export async function processMotionPhase(
     await job.updateProgress(PHASE_PROGRESS.MOTION_START);
     await job.log("[Phase 2] Motion detection started");
 
+    // ADR-0057: Phase 0 の記録は検出が失敗しても残すため、検出の前に保存する（失敗は無視して続行）
+    // ADR-0057: saved before detection so a Motion failure keeps it (a failure here is non-fatal)
+    await persistLiveMotion(state, options, prisma);
+
     try {
       if (isDevelopment()) {
         logger.debug("[PageAnalyzeWorker] Starting motion detection");
@@ -324,50 +485,75 @@ export async function processMotionPhase(
       // MCP Protocol 60秒制限は async worker 内では適用されないため、長時間検出が可能
       const motionTimeout = Math.min(
         options.motionOptions?.timeout ?? 180000,
-        600000 // 最大10分
+        MOTION_DETECTION_TIMEOUT_CAP_MS // 最大10分（進捗 watchdog より短いことを types.ts が確かめる）
       );
 
       const html = state.html ?? "";
 
-      const motionResult = await defaultDetectMotion(
-        html,
-        url,
-        {
-          fetchExternalCss: true,
-          maxPatterns: options.motionOptions?.maxPatterns ?? 100,
-          // v0.1.0: WebGLサイト対応 - hybrid modeでCSS+ランタイム検出を実行
-          detection_mode: "hybrid" as const,
-          minDuration: 0,
-          includeWarnings: true,
-          enable_frame_capture: options.motionOptions?.enableFrameCapture ?? false,
-          analyze_frames:
-            (options.motionOptions?.enableFrameCapture ?? false) &&
-            (options.motionOptions?.analyzeFrames ?? false),
-          // v0.1.0: JSアニメーション検出を有効化
-          detect_js_animations: options.motionOptions?.detectJsAnimations ?? true,
-          // v0.1.0: WebGLアニメーション検出を有効化
-          detect_webgl_animations: options.motionOptions?.detectWebglAnimations ?? true,
-          saveToDb: options.motionOptions?.saveToDb ?? true,
-          // v0.1.0: Motion検出タイムアウト（async workerでは長時間検出可能）
-          timeout: motionTimeout,
-          // video_options は完全なオブジェクトとして渡す（Zod output型に合わせる）
-          video_options: {
+      const webglVisitContext = buildWebglVisitContext(state, options);
+      // 締め切りが切れたら検出を止める信号 / Signal that stops the detection when the deadline expires
+      const motionAbort = new AbortController();
+      const detectionContext: MotionDetectionExtendedContext = {
+        ...webglVisitContext,
+        abortSignal: motionAbort.signal,
+      };
+
+      // 検出全体に motionTimeout の締め切りを効かせる。中の page.evaluate には上限が無く、
+      // 締め切りが無いと返らないページで job が止まり続ける（lock は延長され続ける）。
+      // 切れたら下の catch で motion を失敗にして次の段へ進み、motionAbort で検出を止める
+      // （JS・WebGL・runtime の各段は context やブラウザを閉じ、保存の前と保存の 1 件ごとに
+      // 確かめて止まる。internal task 01a20e04）。
+      // Enforce motionTimeout on the whole detection: its page.evaluate calls have no
+      // bound, so a page that never returns would hold the job forever (the lock keeps
+      // being extended). On expiry the catch below fails the motion phase, the pipeline
+      // moves on and motionAbort stops the detection: the JS, WebGL and runtime steps close
+      // their context or browser and check before each save and per saved item (01a20e04).
+      const motionResult = await withTimeout(
+        defaultDetectMotion(
+          html,
+          url,
+          {
+            fetchExternalCss: true,
+            maxPatterns: options.motionOptions?.maxPatterns ?? 100,
+            // v0.1.0: WebGLサイト対応 - hybrid modeでCSS+ランタイム検出を実行
+            detection_mode: "hybrid" as const,
+            minDuration: 0,
+            includeWarnings: true,
+            enable_frame_capture: options.motionOptions?.enableFrameCapture ?? false,
+            analyze_frames:
+              (options.motionOptions?.enableFrameCapture ?? false) &&
+              (options.motionOptions?.analyzeFrames ?? false),
+            // v0.1.0: JSアニメーション検出を有効化
+            detect_js_animations: options.motionOptions?.detectJsAnimations ?? true,
+            // v0.1.0: WebGLアニメーション検出を有効化
+            detect_webgl_animations: options.motionOptions?.detectWebglAnimations ?? true,
+            saveToDb: options.motionOptions?.saveToDb ?? true,
+            // v0.1.0: Motion検出タイムアウト（async workerでは長時間検出可能）
             timeout: motionTimeout,
-            record_duration: 5000,
-            scroll_page: true,
-            move_mouse: true,
-            wait_until: "domcontentloaded" as const,
+            // video_options は完全なオブジェクトとして渡す（Zod output型に合わせる）
+            video_options: {
+              timeout: motionTimeout,
+              record_duration: 5000,
+              scroll_page: true,
+              move_mouse: true,
+              wait_until: "domcontentloaded" as const,
+            },
           },
-        },
-        {
-          prisma: prisma as unknown as IPageAnalyzePrismaClient,
-          webPageId: actualWebPageId,
-          sourceUrl: url,
-        } satisfies MotionDetectionContext,
-        undefined,
-        undefined,
-        sharedBrowser
-      );
+          {
+            prisma: prisma as unknown as IPageAnalyzePrismaClient,
+            webPageId: actualWebPageId,
+            sourceUrl: url,
+          } satisfies MotionDetectionContext,
+          detectionContext,
+          undefined,
+          sharedBrowser
+        ),
+        motionTimeout,
+        "motion"
+      ).catch((error: unknown) => {
+        motionAbort.abort();
+        throw error;
+      });
 
       state.motionResultForEmbedding = motionResult;
 
@@ -376,14 +562,14 @@ export async function processMotionPhase(
 
       statusTracker.completePhase("motion");
       completedPhases.push("motion");
-      const patternsDetected = motionResult.patterns?.length ?? 0;
-      const jsAnimationsDetected = motionResult.js_animations?.totalDetected ?? 0;
-      const webglCount = motionResult.webgl_animation_summary?.totalPatterns ?? 0;
-      results.motion = {
-        patternsDetected,
-        jsAnimationsDetected,
-        webglAnimationsDetected: webglCount > 0 ? webglCount : undefined,
-      };
+      results.motion = buildMotionPhaseResults(
+        motionResult,
+        state.liveMotion ?? null,
+        webglVisitContext,
+        liveExtrasOf(state)
+      );
+      const { patternsDetected, jsAnimationsDetected } = results.motion;
+      const webglCount = results.motion.webglAnimationsDetected ?? 0;
 
       if (isDevelopment()) {
         logger.debug("[PageAnalyzeWorker] Motion detection completed", {
@@ -513,6 +699,12 @@ export async function processMotionPhase(
     await job.log("[Phase 2] Motion skipped (disabled)");
   }
 
+  // ADR-0057: 要約は結果に載せたので記録を捨てる / the summary is in the results; drop the record
+  state.liveMotion = null;
+  state.liveMotionFrameDiff = null;
+  state.liveMotionGpu = null;
+  state.ingestWebglDetection = null;
+
   // =====================================================
   // Memory Cleanup: Close shared browser + GC after Motion phase
   // Chromium consumes 2-6GB RSS; releasing it before Phase 3+
@@ -613,15 +805,17 @@ export async function processMotionPhase(
               PHASE_PROGRESS.SCROLL_VISION_ANALYSIS_START,
               PHASE_PROGRESS.SCROLL_VISION_ANALYSIS_COMPLETE
             ),
+            // Each Ollama attempt (retries included) is progress, so the watchdog bounds one attempt,
+            // not a capture's whole retry chain (PHASE25_CAPTURE_VISION_TIMEOUT_CAP_MS).
+            // Ollama の各試行（リトライを含む）を進捗にする。watchdog が見るのは 1 枚のリトライ連鎖
+            // 全体ではなく 1 回の試行になる。
+            onAttempt: () => markJobProgress(job),
           }
         );
         state.scrollVisionResultForEmbedding = visionResult;
 
         // Merge scroll vision results into layout results
-        if (results.layout) {
-          results.layout.scrollVisionAnalyzed = true;
-          results.layout.scrollTriggeredAnimations = visionResult.scrollTriggeredAnimations.length;
-        }
+        mergeScrollVisionIntoLayout(results.layout, visionResult);
 
         // Save scroll vision results to DB (MotionPattern table)
         if (visionResult.scrollTriggeredAnimations.length > 0) {

@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- 合成 fixture: ナビらしいブロックが複数（グローバルナビ、パンくず、ページ内目次、フッターのナビ）。
+     Synthetic fixture: several nav-like blocks (global nav, breadcrumb, in-page table of contents, footer nav). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Many navs</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      .site-header {
+        height: 88px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        border-bottom: 1px solid #ddd;
+      }
+      .breadcrumb {
+        height: 40px;
+        padding: 8px 40px;
+        box-sizing: border-box;
+        font-size: 13px;
+      }
+      .intro {
+        height: 640px;
+        padding: 96px 40px;
+        box-sizing: border-box;
+        background: #eef;
+      }
+      .toc-nav {
+        height: 120px;
+        padding: 24px 40px;
+        box-sizing: border-box;
+        display: flex;
+        gap: 32px;
+        background: #fafafa;
+      }
+      .block {
+        height: 700px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .block:nth-of-type(odd) {
+        background: #f5f5f5;
+      }
+      .site-footer {
+        height: 360px;
+        padding: 48px 40px;
+        box-sizing: border-box;
+        background: #111;
+        color: #aaa;
+      }
+      .site-footer nav {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="site-header" data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav class="global-nav">
+        <a href="/1">Products</a><a href="/2">Pricing</a><a href="/3">Docs</a><a href="/4">Blog</a
+        ><a href="/5">Login</a>
+      </nav>
+    </header>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">Home</a> / <a href="/p">Products</a> / Overview
+    </nav>
+    <section class="intro" data-eval-label="hero">
+      <h1>Product overview</h1>
+      <p>Everything in one place.</p>
+      <a href="/try">Try it</a>
+    </section>
+    <nav class="toc-nav" aria-label="On this page">
+      <a href="#f">Features</a><a href="#p">Pricing</a><a href="#q">FAQ</a>
+    </nav>
+    <section id="f" class="block" data-eval-label="feature">
+      <h2>Features</h2>
+      <p>Fast. Safe. Simple.</p>
+    </section>
+    <section id="p" class="block" data-eval-label="pricing">
+      <h2>Pricing</h2>
+      <p>Free, Pro and Team plans.</p>
+      <p>$0 / $12 / $30 per month</p>
+    </section>
+    <section id="q" class="block" data-eval-label="faq">
+      <h2>FAQ</h2>
+      <details>
+        <summary>Is there a trial?</summary>
+        <p>Yes.</p>
+      </details>
+      <details>
+        <summary>Can I cancel?</summary>
+        <p>Anytime.</p>
+      </details>
+    </section>
+    <footer class="site-footer" data-eval-label="footer">
+      <nav class="footer-nav">
+        <a href="/1">Products</a><a href="/2">Pricing</a><a href="/3">Docs</a><a href="/4">Blog</a>
+      </nav>
+      <p>&copy; 2026 Example</p>
+    </footer>
+  </body>
+</html>

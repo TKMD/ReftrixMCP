@@ -6,13 +6,14 @@
  *
  * PR-B (v0.4.0 PR7e P4 / LCC-M3-03): `PHASE0_EARLY_INSERT=true` により Phase 0
  * 早期 INSERT された `web_pages` 行のうち、robots.txt / SSRF / DNS fail 等で
- * Phase 0 層で失敗した (`analysisStatus='failed'` + `lastAnalyzedPhase IS NULL`)
- * 行を TTL ベース (default 7日) で定期削除する。
+ * Phase 0 層で失敗した中身の無い行（`analysisStatus='failed'`、Phase 0.5 の成果物と解析結果の子行が
+ * 無い骨だけの行。対象条件は `phase0-cleanup.service.ts`）を TTL ベース (default 7日) で定期削除する。
  *
  * PR-B (v0.4.0 PR7e P4 / LCC-M3-03): Periodically deletes `web_pages` rows
  * inserted by Phase 0 Early INSERT (`PHASE0_EARLY_INSERT=true`) that failed at
- * the Phase 0 layer (robots.txt / SSRF / DNS failure, etc.) — identified by
- * `analysisStatus='failed'` + `lastAnalyzedPhase IS NULL`. TTL default: 7 days.
+ * the Phase 0 layer (robots.txt / SSRF / DNS failure, etc.) — the bare skeletons with
+ * `analysisStatus='failed'` and no Phase 0.5 artifact or analysis-result child row (criteria in
+ * `phase0-cleanup.service.ts`). TTL default: 7 days.
  *
  * ## 設計判断 / Design decisions
  *

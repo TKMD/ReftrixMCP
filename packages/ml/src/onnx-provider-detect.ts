@@ -62,7 +62,10 @@ export function detectExecutionProvider(logPrefix?: string): ExecutionProvider {
  * Verify that CUDA provider (libonnxruntime_providers_cuda.so) is available.
  *
  * onnxruntime-node can download the CUDA provider shared library via
- * `ONNXRUNTIME_NODE_INSTALL_CUDA=v12 node .../install.js`. This function
+ * `ONNXRUNTIME_NODE_INSTALL=cuda12 node .../install.js`. With onnxruntime-node
+ * 1.30.0 that library links CUDA 13 (`libcudart.so.13`), so the file can be
+ * present while session creation still falls back to CPU (ADR-0014 Amendment 1).
+ * This function
  * checks for its presence on disk rather than trying to resolve a
  * non-existent npm package (onnxruntime-gpu is Python-only).
  *

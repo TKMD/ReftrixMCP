@@ -1,6 +1,6 @@
 # page.analyze 詳細ガイド / page.analyze Deep Dive - Web分析フローとデータ構造 / Web Analysis Flow and Data Structure
 
-**Version**: 0.8.0 | **Last Updated**: 2026-04-29
+**Version**: 0.9.0 | **Last Updated**: 2026-04-29
 
 このドキュメントでは、`page.analyze` MCPツールがWebページを分析する際の詳細なフロー、分析内容、およびデータベースに保存されるデータ構造を、実際の分析例（https://www.spaceandtime.io/）を用いて解説します。
 
@@ -387,7 +387,7 @@ CREATE INDEX idx_section_embeddings_text_hnsw
 
 ### 5.2 出力
 
-- フレーム画像（`/tmp/reftrix-frames/frame-{0000}.png`）
+- フレーム画像（キャプチャごとの専用一時ディレクトリ内の `reftrix-frames-XXXXXX/frame-{0000}.png`。実際の path は結果の `output_dir`）
 - キャプチャメタデータ（フレーム数、スクロール量等）
 - フレーム差分分析結果（CLS計算結果、色変化検出結果）
 
@@ -861,6 +861,8 @@ const results = await mcp.layout.search({
   },
 ];
 ```
+
+> **セクションの型について / About section types**: `sectionType`（hero・feature・cta など）は検出器の推定です。初めて解析するサイトでの正解率は 0.6 前後で、分割（帯の位置）よりかなり低く、どの型も取り違えることがあります。`filters.sectionType` で絞り込むと、目的のセクションが別の型として保存されていて検索から漏れる場合があります。漏れが困るときは型で絞らずに検索し、結果を見て選んでください。/ `sectionType` (hero, feature, cta, ...) is the detector's estimate. On sites it has not seen, about 60% of types are correct, well below the segmentation accuracy, and any type can be confused. Filtering by `filters.sectionType` can miss a section stored under another type; when that matters, search without the type filter and choose from the results.
 
 ### 12.2 コード生成（layout.generate_code）
 

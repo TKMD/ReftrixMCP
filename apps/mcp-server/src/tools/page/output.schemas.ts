@@ -8,6 +8,7 @@
  * @module @reftrixmcp/mcp-server/tools/page/output.schemas
  */
 import { z } from "zod";
+import { JobFailureCodeSchema } from "../../utils/job-failure";
 import { gradeSchema, sourceTypeSchema, usageScopeSchema } from "./shared.schemas";
 // v0.4.0 PR7b (ADR-0008 #7): `backfillPending` discriminated union の SSOT 参照
 // v0.4.0 PR7b (ADR-0008 #7): SSOT references for the `backfillPending` discriminated union
@@ -16,6 +17,12 @@ import {
   SKIP_RECOVERY_RETRY_CAP,
 } from "../../queues/embedding-backfill-queue";
 import { EMBEDDING_SKIP_REASONS } from "../../workers/phases/types";
+import {
+  LIVE_MOTION_EVIDENCE,
+  LIVE_MOTION_LIBRARY_IDS,
+  LIVE_MOTION_UNOBSERVABLE_REASONS,
+} from "../../services/motion/live-motion-capture";
+import { WEBGL_VISIT_SKIP_REASONS } from "../../services/motion/live-motion-handoff";
 
 // ============================================================================
 // Output Schemas - Layout
@@ -1528,6 +1535,77 @@ export const pageAnalyzeAsyncOutputSchema = z.object({
 });
 export type PageAnalyzeAsyncOutput = z.infer<typeof pageAnalyzeAsyncOutputSchema>;
 
+/**
+ * 実ブラウザでの動きの要約（ADR-0057、`results.motion.live`）
+ * Live motion summary (ADR-0057, `results.motion.live`)
+ */
+export const liveMotionSummarySchema = z.object({
+  libraries: z.array(
+    z.object({
+      id: z.enum(LIVE_MOTION_LIBRARY_IDS),
+      evidence: z.array(z.enum(LIVE_MOTION_EVIDENCE)),
+      version: z.string().optional(),
+    })
+  ),
+  webgl: z.object({
+    observability: z.enum(["hardware", "software", "unavailable"]),
+    contextsRequested: z.number().int().nonnegative(),
+    contextsFailed: z.number().int().nonnegative(),
+    offDomContexts: z.number().int().nonnegative(),
+    notObservableHeadless: z.boolean(),
+    reasons: z.array(z.enum(LIVE_MOTION_UNOBSERVABLE_REASONS)),
+  }),
+  canvases: z.number().int().nonnegative(),
+  videos: z.number().int().nonnegative(),
+  playingVideos: z.number().int().nonnegative(),
+  behaviour: z.object({
+    rafPerSecond: z.number().nonnegative(),
+    runningAnimations: z.number().int().nonnegative(),
+    intersectionObservers: z.number().int().nonnegative(),
+  }),
+  hookIntact: z.boolean(),
+});
+
+/**
+ * 時間をおいた画面の差分（ADR-0057 Amendment 3、`results.motion.frameDiff`）。URL・画素・画像は持たない。
+ * 「変化なし」は「動きが無い」ではない。
+ * Timed frame-diff (ADR-0057 Amendment 3, `results.motion.frameDiff`); carries no URL, pixels or image.
+ * "No change" does not mean "no motion".
+ */
+export const liveMotionFrameDiffSchema = z.object({
+  frames: z.number().int().positive(),
+  intervalMs: z.number().int().nonnegative(),
+  elapsedMs: z.number().int().nonnegative(),
+  viewport: z.object({
+    width: z.number().int().nonnegative(),
+    height: z.number().int().nonnegative(),
+  }),
+  changedRatio: z.number().min(0).max(1),
+  changed: z.boolean(),
+  bbox: z
+    .object({
+      x: z.number().int().nonnegative(),
+      y: z.number().int().nonnegative(),
+      width: z.number().int().nonnegative(),
+      height: z.number().int().nonnegative(),
+    })
+    .nullable(),
+});
+
+/**
+ * GPU mode（opt-in）で観測した WebGL（ADR-0057 Amendment 3、`results.motion.liveGpu`）
+ * WebGL observed by the opt-in GPU mode (ADR-0057 Amendment 3, `results.motion.liveGpu`)
+ */
+export const liveMotionGpuSchema = z.object({
+  observability: z.enum(["hardware", "software", "unavailable"]),
+  contextsRequested: z.number().int().nonnegative(),
+  contextsSucceeded: z.number().int().nonnegative(),
+  contextsFailed: z.number().int().nonnegative(),
+  notObservableHeadless: z.boolean(),
+  reasons: z.array(z.enum(LIVE_MOTION_UNOBSERVABLE_REASONS)),
+  elapsedMs: z.number().int().nonnegative(),
+});
+
 // ============================================================================
 // page.getJobStatus Schemas (Phase3-2)
 // ============================================================================
@@ -1697,12 +1775,51 @@ export const jobResultSummarySchema = z.object({
         .object({
           sectionsDetected: z.number().nonnegative(),
           visionUsed: z.boolean(),
+          /**
+           * スクロール Vision が連続タイムアウトで残りのキャプチャを打ち切ったときだけ設定される。
+           * Set only when scroll vision skipped its remaining captures after consecutive timeouts.
+           */
+          scrollVisionStoppedEarly: z
+            .object({
+              reason: z.literal("consecutive_timeouts"),
+              skippedCaptures: z.number().int().nonnegative(),
+            })
+            .optional(),
         })
         .optional(),
       motion: z
         .object({
           patternsDetected: z.number().nonnegative(),
           jsAnimationsDetected: z.number().nonnegative(),
+          webglAnimationsDetected: z.number().nonnegative().optional(),
+          /**
+           * Phase 0 で実ブラウザから集めた動きの要約（ADR-0057）。集められなかったときは無い。
+           * 「検出されなかった」は「動きが無い」ではない。
+           * Summary of live motion collected in Phase 0 (ADR-0057); absent when not collected.
+           * "Not detected" does not mean "no motion".
+           */
+          live: liveMotionSummarySchema.optional(),
+          /**
+           * Phase 0 で時間をおいて撮った画面の差分（ADR-0057 Amendment 3）。撮れなかったときは無い。
+           * 「変化なし」は「動きが無い」ではない。
+           * Timed frame-diff from Phase 0 (ADR-0057 Amendment 3); absent when not captured. "No change"
+           * does not mean "no motion".
+           */
+          frameDiff: liveMotionFrameDiffSchema.optional(),
+          /**
+           * GPU mode（opt-in、`LIVE_MOTION_GPU_MODE=true`）で専用の GPU ブラウザから観測した WebGL
+           * （ADR-0057 Amendment 3）。無効・対象外・失敗のときは無い。
+           * WebGL observed in a dedicated GPU browser by the opt-in GPU mode (ADR-0057 Amendment 3);
+           * absent when off, not applicable or failed.
+           */
+          liveGpu: liveMotionGpuSchema.optional(),
+          /**
+           * WebGL 検出用の専用ブラウザでのアクセスを省いたときの理由（ADR-0057 Amendment 1）。省かなかった
+           * ときは無い。「省いた」ジョブと「アクセスして 0 件」のジョブを区別する。
+           * Why the dedicated WebGL-animation browser visit was skipped (ADR-0057 Amendment 1); absent
+           * when it happened. Tells a skipped job from one that visited and found nothing.
+           */
+          webglVisitSkipped: z.object({ reason: z.enum(WEBGL_VISIT_SKIP_REASONS) }).optional(),
         })
         .optional(),
       quality: z
@@ -1760,6 +1877,8 @@ export const pageGetJobStatusDataSchema = z.object({
   result: jobResultSummarySchema.optional(),
   /** エラー理由（failed時のみ） */
   failedReason: z.string().optional(),
+  /** 型付きの失敗 code（failed時のみ、ADR-0060） */
+  failedCode: JobFailureCodeSchema.optional(),
   /** タイムスタンプ */
   timestamps: z.object({
     created: z.number().optional(),

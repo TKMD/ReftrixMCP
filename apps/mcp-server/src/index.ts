@@ -19,7 +19,7 @@
 // Node.js runtime floor guard: must stay the first statement (INV-SEC-NODE-RUNTIME-FLOOR-001)
 import "@reftrixmcp/core/assert-node-runtime";
 import { createServer, start, SERVER_CONFIG } from "./server";
-import { createTransport } from "./transport";
+import { createTransport, installStdioFailFast } from "./transport";
 import { logger, validateEnvironment } from "./utils/logger";
 // SEC-M1-02 (ADR-0016 § Test-only Env Var Guard, deadline 2026-05-15):
 // production entry point の起動シーケンス冒頭で test-only env var leak を
@@ -47,6 +47,11 @@ import {
 import { getWorkerSupervisor } from "./services/worker-supervisor.service";
 import { getBullBoardConfig, startBullBoard } from "./admin/bull-board";
 import { warnIfRemovedInternalApiEnv } from "./utils/removed-env-warning";
+import { sweepStaleFrameDirsAtStart } from "./utils/frame-dir-guard";
+import {
+  closeEmbeddingCacheForShutdown,
+  markEmbeddingCacheMcpServerProcess,
+} from "./services/layout-embedding.service";
 import type { Server } from "http";
 
 /**
@@ -54,6 +59,10 @@ import type { Server } from "http";
  * MCPサーバーを起動
  */
 async function main(): Promise<void> {
+  // embedding cache の `<root>/mcp-server/` を使うのはこのプロセスだけ (fork 先には引き継がない)
+  // Only this process uses the embedding cache's `<root>/mcp-server/` (not inherited by forks)
+  markEmbeddingCacheMcpServerProcess();
+
   // SEC-M1-02 (ADR-0016 § Test-only Env Var Guard): block production startup
   // when test-only env vars (e.g. EMBEDDING_MODEL_MOCK) are set in a non-test
   // runtime. Must be called BEFORE validateEnvironment() so that any leak fails
@@ -66,6 +75,9 @@ async function main(): Promise<void> {
   // NODE_ENV が未設定/空の場合はエラーをスローしてサーバー起動を中止
   const environment = validateEnvironment();
   logger.info(`Environment validated: ${environment}`);
+
+  // 古い frame 用の専用ディレクトリを回収（throw しない）
+  sweepStaleFrameDirsAtStart();
 
   logger.info("Reftrix MCP Server starting...");
   logger.info(`Server: ${SERVER_CONFIG.name} v${SERVER_CONFIG.version}`);
@@ -158,6 +170,20 @@ async function main(): Promise<void> {
     // トランスポートを作成（StdIO）
     const transport = createTransport();
 
+    // stdio の error を記録し、想定外の close（受信上限 10 MiB 超過など）では fail-fast する
+    // （CO-R2-99）。server.connect() より前に呼ぶ。
+    // Log stdio errors and fail fast on an unexpected close (CO-R2-99); before connect().
+    // handleShutdown は後で定義されるため、定義前の close は即時に非 0 終了する
+    // handleShutdown is defined later; a close before then exits non-zero right away
+    let shutdownHandler: ((exitCode: number) => Promise<void>) | undefined;
+    const failFast = installStdioFailFast(server, transport, () => {
+      if (shutdownHandler) {
+        void shutdownHandler(1);
+      } else {
+        process.exit(1);
+      }
+    });
+
     // サーバーを起動（StdIO）
     await start(server, transport);
 
@@ -185,8 +211,14 @@ async function main(): Promise<void> {
     warnIfRemovedInternalApiEnv();
 
     // プロセス終了シグナルのハンドリング
-    const handleShutdown = async (): Promise<void> => {
+    const handleShutdown = async (exitCode: number = 0): Promise<void> => {
+      failFast.beginShutdown();
       logger.info("Shutting down server...");
+      // embedding cache の close (hit の LRU 情報の flush) を他の停止処理と並行に始め、
+      // exit の前に上限付きで待つ。失敗・timeout は warn で、shutdown は止めない。
+      // Start the embedding cache close (flushes hit bookkeeping) alongside the other
+      // shutdown steps and wait for it, bounded, before exit; failures only warn.
+      const embeddingCacheClosed = closeEmbeddingCacheForShutdown();
 
       try {
         // WorkerSupervisor を先にシャットダウン（3-Phase Shutdown Protocol）
@@ -215,16 +247,18 @@ async function main(): Promise<void> {
         await server.close();
         logger.info("StdIO transport shutdown complete");
 
+        await embeddingCacheClosed;
         logger.info("MCP Server shutdown complete");
-        process.exit(0);
+        process.exit(exitCode);
       } catch (error) {
         logger.error("Error during shutdown", error);
         process.exit(1);
       }
     };
 
-    process.on("SIGINT", handleShutdown);
-    process.on("SIGTERM", handleShutdown);
+    shutdownHandler = handleShutdown;
+    process.on("SIGINT", () => void handleShutdown(0));
+    process.on("SIGTERM", () => void handleShutdown(0));
   } catch (error) {
     // ProductionAuthRequiredErrorの場合は既にログ出力済み
     if (error instanceof ProductionAuthRequiredError) {

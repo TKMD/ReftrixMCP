@@ -18,6 +18,7 @@
  */
 
 import sharp from "../../../utils/sharp-safe";
+import { FRAME_SHARP_INPUT_OPTIONS } from "../../../utils/image-format-gate";
 import type { IMotionVectorEstimator, MotionVectorResult, MotionType } from "../types.js";
 
 // ============================================================================
@@ -219,7 +220,7 @@ export class MotionVectorEstimator implements IMotionVectorEstimator {
   private async getFrameData(
     buffer: Buffer
   ): Promise<{ data: Uint8Array; info: { width: number; height: number } }> {
-    const image = sharp(buffer);
+    const image = sharp(buffer, FRAME_SHARP_INPUT_OPTIONS);
     const metadata = await image.metadata();
 
     const width = metadata.width ?? 0;

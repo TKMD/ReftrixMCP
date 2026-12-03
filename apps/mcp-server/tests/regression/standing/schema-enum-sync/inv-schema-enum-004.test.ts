@@ -114,6 +114,9 @@ const EXPECTED_SKIP_REASONS: readonly string[] = [
   //     data-loss fix; NON-PII degraded-coverage technical metadata) ---
   "screenshot_truncated",
   "screenshot_truncated_expired",
+  // --- transient-recapture-convergence addition (ADR-0018 Amendment 13 addendum;
+  //     NON-terminal, section-only, NON-PII degraded-coverage technical metadata) ---
+  "section_visual_recapture_transient",
 ];
 
 describe("INV-SCHEMA-ENUM-004: EmbeddingSkipReason SSOT consistency", () => {
@@ -136,7 +139,7 @@ describe("INV-SCHEMA-ENUM-004: EmbeddingSkipReason SSOT consistency", () => {
     assertInvName(expect.getState().currentTestName ?? "", "INV-SCHEMA-ENUM-004");
   });
 
-  it("INV-SCHEMA-ENUM-004: SSOT has exactly 27 values including the ADR-0018 Amendment 13 truncated-screenshot additions (screenshot_truncated / screenshot_truncated_expired) on top of the prior 25", () => {
+  it("INV-SCHEMA-ENUM-004: SSOT has exactly 28 values including the ADR-0018 Amendment 13 truncated-screenshot additions (screenshot_truncated / screenshot_truncated_expired) and the transient-recapture addendum (section_visual_recapture_transient) on top of the prior 25", () => {
     // 27 値の存在と各 tail append 値の包含を明示的に assert する。
     // ADR-0018 §Decision 2 で `fork_terminated_before_done` と
     // `parity_check_failed` が追加され、12 値 → 14 値。PR-D-2 (ADR-0018 §Decision 3
@@ -155,7 +158,7 @@ describe("INV-SCHEMA-ENUM-004: EmbeddingSkipReason SSOT consistency", () => {
     // (index 22 = 23 番目) され 22 → 23 値に拡張された。最後に secvisual-blank-terminal
     // (Plan V1 §4) で `section_visual_blank` (index 23) / `section_visual_no_position`
     // (index 24) が tail append され 23 → 25 値に拡張された。
-    expect(ssotValues).toHaveLength(27);
+    expect(ssotValues).toHaveLength(28);
     expect(ssotValues).toContain("dispatch_phase_failed");
     expect(ssotValues).toContain("bbox_invalid");
     expect(ssotValues).toContain("bbox_unresolvable");
@@ -170,6 +173,7 @@ describe("INV-SCHEMA-ENUM-004: EmbeddingSkipReason SSOT consistency", () => {
     expect(ssotValues).toContain("section_visual_no_position");
     expect(ssotValues).toContain("screenshot_truncated");
     expect(ssotValues).toContain("screenshot_truncated_expired");
+    expect(ssotValues).toContain("section_visual_recapture_transient");
 
     // 宣言順序まで含めて契約的に固定する (追加順序のドリフトを検出)。
     const expectedSet = new Set(EXPECTED_SKIP_REASONS);

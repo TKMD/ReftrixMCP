@@ -26,6 +26,7 @@ import {
   isSafeAttributeValue,
   preStripDangerousTags,
   stripDangerousAttributes,
+  DANGEROUS_ATTRIBUTES,
   type SanitizeOptions,
 } from "../../src/utils/html-sanitizer";
 
@@ -1478,6 +1479,130 @@ describe("HTMLサニタイザー", () => {
       const html = "<p>Hello <strong>world</strong></p>";
       const result = stripDangerousAttributes(html);
       expect(result).toBe(html);
+    });
+  });
+
+  // CO-R2-104: dompurify 3.4.x は Invoker Commands（command / commandfor）を既定で残す。
+  // script 実行ではないが、sanitize 済み HTML の再描画先で dialog / popover を宣言的に操作できるため除去する。
+  describe("CO-R2-104: Invoker Commands 属性", () => {
+    const html =
+      '<button command="show-modal" commandfor="d">open</button><dialog id="d">x</dialog>' +
+      '<button COMMAND="--custom" CommandFor="d">c</button>';
+
+    it("sanitizeHtml は command / commandfor を除去し、button と dialog は残す", () => {
+      const result = sanitizeHtml(html);
+      expect(result).not.toMatch(/\scommand\s*=/i);
+      expect(result).not.toMatch(/\scommandfor\s*=/i);
+      expect(result).toContain("<button");
+      expect(result).toContain("<dialog");
+    });
+
+    it("文書全体の経路（<html> 入力）と sanitizeHtmlWithDetails でも除去する", () => {
+      const doc = `<html><body>${html}</body></html>`;
+      for (const result of [sanitizeHtml(doc), sanitizeHtmlWithDetails(doc).html]) {
+        expect(result).not.toMatch(/\scommand\s*=/i);
+        expect(result).not.toMatch(/\scommandfor\s*=/i);
+      }
+    });
+
+    it("stripDangerousAttributes（大きな HTML で DOMPurify を通さない経路）は DANGEROUS_ATTRIBUTES を全て除去する", () => {
+      // 配列そのものから入力を作るので、配列に足した属性は自動でこの test の対象になる（SSOT）
+      const tags = DANGEROUS_ATTRIBUTES.flatMap((name, i) => [
+        `<div ${name}="v${i}" id="a${i}">x</div>`,
+        `<div ${name.toUpperCase()}='v${i}' id="b${i}">x</div>`,
+        `<div ${name}=v${i} id="c${i}">x</div>`,
+        `<button ${name} id="d${i}">x</button>`,
+      ]);
+      const padding = "<p>filler text for a large document</p>".repeat(30_000); // 1M 文字超
+      const input = padding + tags.join("") + padding;
+      expect(input.length).toBeGreaterThan(1_000_000);
+
+      const started = Date.now();
+      const result = stripDangerousAttributes(input);
+      expect(Date.now() - started).toBeLessThan(5000);
+
+      for (const name of DANGEROUS_ATTRIBUTES) {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        expect(result, `${name} が残っている`).not.toMatch(
+          new RegExp(`\\s${escaped}(\\s*=|[\\s/>])`, "i")
+        );
+      }
+      // 属性以外（id や要素）は残る
+      expect(result).toContain('id="a0"');
+      expect(result).toContain("<button");
+    });
+
+    it("本文の語は変えない（tag の内側にだけ適用する）", () => {
+      const body =
+        "<p>Use the command line. Set commandfor and formaction in the docs; see xlink:href.</p>";
+      expect(stripDangerousAttributes(body)).toBe(body);
+      const mixed = `${body}<button command="show-modal" commandfor="d">go</button>`;
+      const result = stripDangerousAttributes(mixed);
+      expect(result).toContain("Use the command line.");
+      expect(result).not.toMatch(/<button[^>]*command/i);
+    });
+
+    it("'/' を属性の区切りにした payload（<img/src=x/onerror=...>、<button/command=...>）を 1M 文字超の入力でも除去する", () => {
+      const padding = "<p>filler text for a large document</p>".repeat(30_000);
+      const payloads = [
+        "<img/src=x/onerror=alert(1)>",
+        '<img/src="x"/onerror="alert(1)">',
+        '<button/command="show-modal"/commandfor="d">go</button>',
+        "<button/command=show-modal/commandfor=d>go</button>",
+        '<a/href="javascript:alert(1)">x</a>',
+        "<svg/onload=alert(1)>",
+      ];
+      const input = padding + payloads.join("") + padding;
+      expect(input.length).toBeGreaterThan(1_000_000);
+      const result = stripDangerousAttributes(input);
+      expect(result).not.toMatch(/onerror|onload|command|javascript:/i);
+      // 属性以外は残る
+      expect(result).toContain("<img");
+      expect(result).toContain("<button");
+    });
+
+    it("'/' を含む本文・URL は変えない", () => {
+      const body =
+        '<p>See http://example.com/onload=1 and /command=x, use a/b/src=c paths.</p><a href="http://example.com/page">l</a>';
+      expect(stripDangerousAttributes(body)).toBe(body);
+    });
+
+    it("閉じていない引用符を含む 2MB の入力でも線形時間で終わる（ReDoS なし）", () => {
+      const inputs = [
+        `<div "${"x".repeat(2_000_000)}`,
+        `<div '${"x ".repeat(1_000_000)}`,
+        `<a "${'<a "'.repeat(300_000)}`,
+        `<div ${"/command=".repeat(250_000)}`,
+      ];
+      for (const input of inputs) {
+        const started = Date.now();
+        stripDangerousAttributes(input);
+        expect(Date.now() - started).toBeLessThan(5000);
+      }
+    });
+
+    it("引用符つきの値に '>' があっても、同じ tag の危険な属性を除去する", () => {
+      const result = stripDangerousAttributes('<div title="a>b" command="x" id="k">t</div>');
+      expect(result).not.toMatch(/command/i);
+      expect(result).toContain('id="k"');
+      expect(result).toContain('title="a>b"');
+    });
+
+    it("tag が閉じていなくても属性を除去する", () => {
+      expect(stripDangerousAttributes('<div id="k" command="x"')).not.toMatch(/command/i);
+    });
+
+    it("stripDangerousAttributes は空白だらけの 1M 文字でも線形時間で終わる", () => {
+      const input = `<div${" ".repeat(1_000_000)}command`;
+      const started = Date.now();
+      stripDangerousAttributes(input);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("selectedcontent 要素は sanitize 後に残らない（禁止リストへの追加は不要）", () => {
+      expect(sanitizeHtml("<div><selectedcontent>x</selectedcontent></div>")).not.toContain(
+        "selectedcontent"
+      );
     });
   });
 });

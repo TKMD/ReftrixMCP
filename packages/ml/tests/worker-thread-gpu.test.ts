@@ -821,15 +821,23 @@ describe("v0.1.0 Worker Thread Architecture", () => {
   });
 
   it("switchProviderInProcess()がCUDAプロバイダ.soファイル存在チェックを使用すること", () => {
-    // service.ts の switchProviderInProcess が libonnxruntime_providers_cuda.so を検出
+    // switchProviderInProcess は isCudaProviderAvailable() に委譲し (complexity ≤ 10 のため抽出)、
+    // その helper が libonnxruntime_providers_cuda.so を napi 版ごとに検出する
     const methodStart = serviceSource.indexOf("private async switchProviderInProcess");
-    const methodEnd = serviceSource.indexOf("private async releaseGpu", methodStart);
+    const methodEnd = serviceSource.indexOf("async releaseGpu", methodStart);
     const method = serviceSource.slice(methodStart, methodEnd > 0 ? methodEnd : methodStart + 1500);
-    expect(method).toContain("libonnxruntime_providers_cuda.so");
-    // Dynamic napi version iteration with variable name 'p' for path
-    expect(method).toContain("fs.existsSync(p)");
+    expect(method).toContain("isCudaProviderAvailable()");
+
+    const helperStart = serviceSource.indexOf("async function isCudaProviderAvailable");
+    const helperEnd = serviceSource.indexOf("export class", helperStart);
+    const helper = serviceSource.slice(helperStart, helperEnd > 0 ? helperEnd : helperStart + 2500);
+    expect(helperStart).toBeGreaterThan(-1);
+    expect(helper).toContain("libonnxruntime_providers_cuda.so");
+    // Dynamic napi version iteration
+    expect(helper).toContain('startsWith("napi-v")');
+    expect(helper).toContain("fs.existsSync(");
     // require.resolve('onnxruntime-gpu') が使われていないこと
-    expect(method).not.toContain("require.resolve('onnxruntime-gpu')");
+    expect(helper).not.toContain("require.resolve('onnxruntime-gpu')");
   });
 
   it("Worker Thread/Service両方でrequire.resolve(onnxruntime-gpu)が使われていないこと", () => {

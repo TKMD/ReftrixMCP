@@ -252,6 +252,12 @@ export interface AttestationOptions {
   sha512Hex: string | string[];
   repository?: string;
   path?: string;
+  /** workflow.ref of the SLSA entry (default refs/tags/v0.6.1; the tests publish 0.6.1) */
+  ref?: string;
+  /** predicate.buildDefinition.buildType */
+  buildType?: string;
+  /** predicate.runDetails.builder.id */
+  builderId?: string;
   commit?: string | string[];
   /** false: only the npm publish attestation; a number: that many SLSA provenance entries */
   slsa?: boolean | number;
@@ -261,6 +267,10 @@ export interface AttestationOptions {
 
 export const GOOD_REPOSITORY = "https://github.com/TKMD/ReftrixMCP";
 export const GOOD_WORKFLOW_PATH = ".github/workflows/publish.yml";
+export const GOOD_REF = "refs/tags/v0.6.1";
+export const GOOD_BUILD_TYPE =
+  "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1";
+export const GOOD_BUILDER_ID = "https://github.com/actions/runner/github-hosted";
 export const GOOD_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 export const GOOD_SHA512 = "ab".repeat(64);
 
@@ -274,8 +284,10 @@ export function attestationBody(o: AttestationOptions): string {
     predicateType: "https://slsa.dev/provenance/v1",
     predicate: {
       buildDefinition: {
+        buildType: o.buildType ?? GOOD_BUILD_TYPE,
         externalParameters: {
           workflow: {
+            ref: o.ref ?? GOOD_REF,
             repository: o.repository ?? GOOD_REPOSITORY,
             path: o.path ?? GOOD_WORKFLOW_PATH,
           },
@@ -284,6 +296,7 @@ export function attestationBody(o: AttestationOptions): string {
           .flat()
           .map((gitCommit) => ({ digest: { gitCommit } })),
       },
+      runDetails: { builder: { id: o.builderId ?? GOOD_BUILDER_ID } },
     },
   };
   const payload = Buffer.from(o.rawPayload ?? JSON.stringify(statement)).toString("base64");

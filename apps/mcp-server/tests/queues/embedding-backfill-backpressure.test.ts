@@ -33,7 +33,7 @@ describe("PR7b: back-pressure (SEC HIGH-2)", () => {
 
   it("checkBackfillQueueBackPressure allows enqueue when below cap / 上限以下は許可", async () => {
     const queue = {
-      getWaitingCount: vi.fn(async () => 9_000),
+      getJobCountByTypes: vi.fn(async () => 9_000),
     } as never;
     const result = await checkBackfillQueueBackPressure(queue);
     expect(result.allowEnqueue).toBe(true);
@@ -42,16 +42,25 @@ describe("PR7b: back-pressure (SEC HIGH-2)", () => {
 
   it("checkBackfillQueueBackPressure denies enqueue when over cap / 上限超過は拒否", async () => {
     const queue = {
-      getWaitingCount: vi.fn(async () => 10_001),
+      getJobCountByTypes: vi.fn(async () => 10_001),
     } as never;
     const result = await checkBackfillQueueBackPressure(queue);
     expect(result.allowEnqueue).toBe(false);
     expect(result.waitingCount).toBe(10_001);
   });
 
+  it("checkBackfillQueueBackPressure counts prioritized jobs / priority 付きの待機 job も数える", async () => {
+    // BullMQ 5: backfill jobs carry a priority, so they wait in `prioritized`, which
+    // getWaitingCount() (wait + paused) does not count.
+    const getJobCountByTypes = vi.fn(async () => 10_001);
+    const result = await checkBackfillQueueBackPressure({ getJobCountByTypes } as never);
+    expect(getJobCountByTypes).toHaveBeenCalledWith("waiting", "prioritized");
+    expect(result.allowEnqueue).toBe(false);
+  });
+
   it("checkBackfillQueueBackPressure fails open on Redis error / Redis 障害時は fail-open", async () => {
     const queue = {
-      getWaitingCount: vi.fn(async () => {
+      getJobCountByTypes: vi.fn(async () => {
         throw new Error("Redis ECONNREFUSED");
       }),
     } as never;
@@ -62,7 +71,7 @@ describe("PR7b: back-pressure (SEC HIGH-2)", () => {
 
   it("checkBackfillQueueBackPressure clamps NaN/negative waiting count / NaN/負値を 0 にクランプ", async () => {
     const queue = {
-      getWaitingCount: vi.fn(async () => Number.NaN),
+      getJobCountByTypes: vi.fn(async () => Number.NaN),
     } as never;
     const result = await checkBackfillQueueBackPressure(queue);
     expect(result.allowEnqueue).toBe(true);

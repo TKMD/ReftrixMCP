@@ -6,6 +6,8 @@
  * adapter → layout.ingest / page.analyze sync / worker Phase 0 の client 文言。
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { encodeJobFailure } from "../../src/utils/job-failure";
+import { clientFailureFromReason } from "../../src/utils/sanitize-error";
 
 const RAW =
   "browserType.launch: Executable doesn't exist at /home/u/.cache/ms-playwright/chromium_headless_shell-1200/x\n" +
@@ -123,6 +125,8 @@ describe("browser-missing client routes", () => {
       caught = e;
     }
     expect(caught).toBeInstanceOf(Error);
-    expectFixed((caught as Error).message);
+    // ADR-0060: the thrown message is the typed wire string; the client text looked up from it is the fixed message
+    expect((caught as Error).message).toBe(encodeJobFailure({ code: "BROWSER_NOT_INSTALLED" }));
+    expectFixed(clientFailureFromReason((caught as Error).message)?.text);
   });
 });

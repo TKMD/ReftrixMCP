@@ -8,6 +8,10 @@
  * @module @reftrixmcp/mcp-server/tools/motion/detect.schemas
  */
 import { z } from "zod";
+import {
+  FRAME_FILENAME_PATTERN_MESSAGE,
+  FRAME_FILENAME_PATTERN_REGEX,
+} from "../../utils/frame-dir-guard";
 
 import type {
   MotionType,
@@ -371,7 +375,7 @@ export const MAX_TOTAL_FRAMES = 3600;
  * @property scroll_speed_px_per_sec - スクロール速度 (px/sec, 自動計算: page_height_px/scroll_duration_sec)
  * @property scroll_px_per_frame - フレームあたりスクロール量 (px, 自動計算: scroll_speed_px_per_sec/frame_rate)
  * @property output_format - 出力形式 (png|jpeg, デフォルト: png)
- * @property output_dir - 出力ディレクトリ (デフォルト: /tmp/reftrix-frames/)
+ * @property output_dir - 出力ディレクトリ (旧既定値 /tmp/reftrix-frames/ は、呼び出しごとの専用一時ディレクトリに置き換わる。tmpdir か REFTRIX_FRAME_ROOT の中に限る)
  * @property filename_pattern - ファイル名パターン (デフォルト: frame-{0000}.png)
  * @property page_height_px - ページ高さ (px, デフォルト: 1080)
  * @property scroll_duration_sec - スクロール時間 (秒, デフォルト: 5)
@@ -392,6 +396,8 @@ export const frameCaptureOptionsSchema = z
     frame_interval_ms: z
       .number()
       .min(1, { message: "frame_interval_msは1以上である必要があります" })
+      // CWE-770: 長い待ちでブラウザを占有しない（広告 JSON Schema の maximum と同じ値）
+      .max(1000, { message: "frame_interval_msは1000以下にしてください" })
       .optional(),
     scroll_speed_px_per_sec: z
       .number()
@@ -415,6 +421,7 @@ export const frameCaptureOptionsSchema = z
       .refine((pattern) => !pattern.includes("..") && !pattern.includes("/"), {
         message: "filename_patternにパス区切り文字(/または..)は使用できません",
       })
+      .regex(FRAME_FILENAME_PATTERN_REGEX, { message: FRAME_FILENAME_PATTERN_MESSAGE })
       .optional(),
     page_height_px: z
       .number()
@@ -484,7 +491,7 @@ export type FrameCaptureResult = z.infer<typeof frameCaptureResultSchema>;
  * Pixelmatch + Sharpを使用したフレーム差分分析のオプション。
  * analyze_frames=trueの場合にのみ有効。
  *
- * @property frame_dir - フレーム画像ディレクトリ（省略時はframeCaptureResult.output_dir または frame_capture_options.output_dir、最終フォールバック: /tmp/reftrix-frames/）
+ * @property frame_dir - フレーム画像ディレクトリ（省略時はframeCaptureResult.output_dir または frame_capture_options.output_dir。どちらも無ければ警告つきで分析を省略する。tmpdir か REFTRIX_FRAME_ROOT の中に限る）
  * @property sample_interval - サンプリング間隔（N番目のフレームごと、デフォルト: 10）
  * @property diff_threshold - ピクセル差分しきい値（0-1、デフォルト: 0.1）
  * @property cls_threshold - CLS（レイアウトシフト）しきい値（デフォルト: 0.05）
@@ -496,7 +503,8 @@ export const frameImageAnalysisInputOptionsSchema = z.object({
   /**
    * フレーム画像が保存されているディレクトリ
    * 指定しない場合はframe_capture_options.output_dirを使用します。
-   * それも未指定の場合は'/tmp/reftrix-frames/'を使用します。
+   * どちらも無い場合はフレーム分析を警告つきで省略します（共有の /tmp/reftrix-frames/ は読みません）。
+   * 一時ディレクトリか REFTRIX_FRAME_ROOT の中に限ります（作業ディレクトリは不可）。
    */
   frame_dir: z
     .string()
@@ -506,7 +514,7 @@ export const frameImageAnalysisInputOptionsSchema = z.object({
     })
     .optional()
     .describe(
-      'Directory containing frame images. Falls back to frameCaptureResult.output_dir, frame_capture_options.output_dir, or "/tmp/reftrix-frames/".'
+      "Directory containing frame images. Falls back to the captured output directory; with neither a frame_dir nor a capture result, frame analysis is skipped with a warning. Must be inside the system temporary directory or REFTRIX_FRAME_ROOT."
     ),
 
   /**

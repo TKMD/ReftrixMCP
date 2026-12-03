@@ -535,18 +535,6 @@ model SectionEmbedding {
   // 20260524192012 (initial 2 values) + 20260530… (adds pii_excluded).
   visionSkipReason String? @map("vision_skip_reason")
 
-  // Crop 永続化パス（W6 Issue A PR-3a）。crop の生成は 2026-10-26 の変更で終了した（新規ページは
-  // 常に NULL、既存 legacy 行のみ値を持つ）。vision_embedding ⇔ crop_storage_path の parity は
-  // 成り立たない（INV-CROP-COVERAGE-PARITY-001 は削除済み）。high-PII section は PII-filtered loop で
-  // crop が構造的に非生成だった（INV-CROP-PII-EXCLUDED-001）。retention = data.delete まで（ADR-0041 整合、TTL cron 復活なし）。
-  //
-  // Crop persistence path (W6 Issue A PR-3a). Crop generation ended with the 2026-10-26 change
-  // (new pages are always NULL; only legacy rows hold a value). The vision_embedding <=>
-  // crop_storage_path parity no longer holds (INV-CROP-COVERAGE-PARITY-001 was deleted). High-PII
-  // sections never got a crop (the PII-filtered loop, INV-CROP-PII-EXCLUDED-001). retention = until
-  // data.delete (ADR-0041 aligned).
-  cropStoragePath String? @map("crop_storage_path")
-
   // 統合Embedding（v2予定, 768D）
   // HNSW indexed for semantic search
   combinedEmbedding Unsupported("vector(768)")? @map("combined_embedding")
@@ -1083,14 +1071,15 @@ model WebGLAnimationEmbedding {
 // ============================================================================
 
 /// MotionAnalysisResult - フレーム画像解析結果
-/// resultType: 'animation_zone' | 'layout_shift' | 'motion_vector'
-/// AnimationZone, LayoutShift, MotionVector の3種類の解析結果を統合保存
+/// resultType: 'animation_zone' | 'layout_shift' | 'motion_vector' | 'live_motion_inventory'
+/// AnimationZone, LayoutShift, MotionVector の3種類の解析結果に加え、Phase 0 で集めた実ブラウザでの
+/// 動きの記録（live_motion_inventory、1 ページ 1 行、ADR-0057 Amendment 1）を統合保存
 model MotionAnalysisResult {
   id        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   webPageId String? @map("web_page_id") @db.Uuid
 
   // 解析結果タイプ
-  resultType String @map("result_type") // 'animation_zone' | 'layout_shift' | 'motion_vector'
+  resultType String @map("result_type") // 'animation_zone' | 'layout_shift' | 'motion_vector' | 'live_motion_inventory'
 
   // フレーム情報
   frameIndex Int @map("frame_index") // 対象フレームインデックス
@@ -1890,16 +1879,6 @@ model ComponentPartEmbedding {
   // here per the existing skipReason TEXT convention. Non-PII (GDPR Recital 26 /
   // Art.4(1)); CASCADE-deleted with parent, no independent retention (ADR §7.5 req5).
   visualSkipReason   String?                     @map("visual_skip_reason")
-  // Crop 永続化パス（W6 Issue A PR-3a）。crop の生成は 2026-10-26 の変更で終了した（新規ページは
-  // 常に NULL、既存 legacy 行のみ値を持つ）。vision ⇔ crop の parity は成り立たない
-  // （INV-CROP-COVERAGE-PARITY-001 は削除済み）。high-PII part は piiRiskLevel:{not:"high"} の
-  // filtered loop で crop が構造的に非生成（INV-CROP-PII-EXCLUDED-001）。
-  // retention = data.delete まで（parent CASCADE 削除、ADR-0041 整合）。
-  // Crop persistence path (W6 Issue A PR-3a). Crop generation ended with the 2026-10-26 change
-  // (new pages are always NULL; only legacy rows hold a value). The vision <=> crop parity no longer
-  // holds (INV-CROP-COVERAGE-PARITY-001 was deleted). High-PII parts never got a crop (the
-  // piiRiskLevel:{not:"high"} filtered loop, INV-CROP-PII-EXCLUDED-001). retention = until data.delete.
-  cropStoragePath    String?                     @map("crop_storage_path")
   visualModelVersion String                      @map("visual_model_version") @db.VarChar(50)
   textModelVersion   String                      @map("text_model_version") @db.VarChar(50)
   embeddingTimestamp DateTime                    @map("embedding_timestamp") @db.Timestamptz()

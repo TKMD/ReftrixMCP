@@ -16,6 +16,7 @@
  * @module tools/layout/to-code.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { ZodError } from "zod";
 import { createDIFactory } from "../../utils/di-factory";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -71,6 +72,16 @@ export interface SectionPattern {
       gap?: string;
     };
     alignment?: string;
+    /**
+     * 実測のレイアウト（ADR-0056 Amendment 3）。DB の JSON なので型は絞らず、骨格を作る側
+     * （`buildSectionSkeleton`）が検証し直す。
+     * Measured layout (ADR-0056 Amendment 3). DB JSON, so left untyped; the skeleton builder
+     * (`buildSectionSkeleton`) re-validates it.
+     */
+    measured?: boolean;
+    measuredGrid?: unknown;
+    spacing?: unknown;
+    typeScale?: unknown;
   };
   visualFeatures?: {
     colors?: {
@@ -401,7 +412,9 @@ export const layoutGenerateCodeToolDefinition = {
   description:
     "セクションパターンからReact/Vue/Svelte/Astro/HTMLコードを生成します。" +
     "パターンIDを指定して、選択したフレームワーク（React, Vue, Svelte, Astro, HTML）でコードを出力できます。" +
-    "TypeScript/JavaScript、Tailwind CSS/Vanilla CSSの選択も可能です。",
+    "TypeScript/JavaScript、Tailwind CSS/Vanilla CSSの選択も可能です。" +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Layout Generate Code",
     readOnlyHint: false,

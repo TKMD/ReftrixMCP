@@ -366,3 +366,85 @@ export async function computeRemainingStatusWithPrisma(
   const finalStatus: "completed" | "in_progress" = totalPending === 0 ? "completed" : "in_progress";
   return { finalStatus, pendingSnapshot };
 }
+
+/**
+ * pending のうち、非終端の印を持つ行の数（`screenshot_truncated` = 有限回の再試行で収束させる非終端、
+ * section 側は加えて `section_visual_recapture_transient` = 一時的な再キャプチャ失敗）。
+ * part_visual と section_visual の pending 判定（SSOT の除外条件と同じ PII 除外）に印の条件を
+ * 足して数えるので、pending snapshot の部分集合になる。part 側は `screenshot_truncated` のみ
+ * （part に一時失敗の印は無い）。section 側は pending の述語の中の `vision_skip_reason IS NOT NULL`
+ * （終端の印は述語が除外済み）。旧名 `countScreenshotTruncatedPendingWithPrisma`。
+ *
+ * Number of pending rows carrying a NON-terminal marker (`screenshot_truncated`, the reason the
+ * bounded retry converges; on the section side also `section_visual_recapture_transient`, a
+ * transient re-capture failure, ADR-0018 Amendment 13 §8.12). Counted with the same SSOT pending
+ * predicates (and PII exclusion) as the part_visual / section_visual snapshot, so it is a subset
+ * of it. Part counts `screenshot_truncated` only (no transient marker exists on parts); the
+ * section query is `vision_skip_reason IS NOT NULL` inside the pending predicate (terminal
+ * markers are already excluded by it). Formerly `countScreenshotTruncatedPendingWithPrisma`.
+ * Only enum literals are inlined; no runtime value reaches the SQL text.
+ */
+export async function countNonTerminalMarkedPendingWithPrisma(
+  webPageId: string,
+  prisma: PrismaClient
+): Promise<number> {
+  const [partRows, sectionRows] = await Promise.all([
+    prisma.$queryRawUnsafe<Array<{ count: bigint | string }>>(
+      `SELECT COUNT(*)::bigint AS count FROM component_parts cp
+       JOIN component_part_embeddings cpe ON cp.id = cpe.component_part_id
+       WHERE cp.web_page_id = $1::uuid
+         AND cp.pii_risk_level != 'high'
+         AND ${partVisualPendingExclusionPredicate("cpe")}
+         AND cpe.visual_skip_reason = 'screenshot_truncated'`,
+      webPageId
+    ),
+    prisma.$queryRawUnsafe<Array<{ count: bigint | string }>>(
+      `SELECT COUNT(*)::bigint AS count FROM section_embeddings se
+       JOIN section_patterns sp ON se.section_pattern_id = sp.id
+       WHERE sp.web_page_id = $1::uuid
+         AND ${sectionVisualPendingExclusionPredicate("se")}
+         AND se.vision_skip_reason IS NOT NULL`,
+      webPageId
+    ),
+  ]);
+  return parseBigintCount(partRows) + parseBigintCount(sectionRows);
+}
+
+/**
+ * category job の後に残った pending から、ページに書く状態を決める。
+ *
+ * 残りがすべて `screenshot_truncated` の行なら、この run で進むものは無い。`in_progress`
+ * のままにすると 1 時間後の reconciliation が `supervisor_restart_orphan` で失敗にし、
+ * recovery の上限で `failed` に確定する。その経路は `screenshot_truncated` を
+ * `screenshot_truncated_expired` に収束させないので、ページは収束しないまま失敗になる
+ * （2026-11-29 の再解析で 8 ページ中 3 ページ）。part / section の work 側が付けた
+ * 再試行の印と対称に、ページを再試行の bucket（`skipped_fork_error`）に入れる。
+ * skip recovery が上限まで入れ直し、上限で行を `screenshot_truncated_expired` に、
+ * ページを `not_required` に収束させる（ADR-0018 Amendment 13 §5.5）。
+ *
+ * Decide the page status from what is still pending after a category job. When every
+ * pending row is `screenshot_truncated`, nothing more can happen in this run; leaving the
+ * page `in_progress` sends it down the hourly `supervisor_restart_orphan` recovery, whose
+ * cap settles it `failed` without converging those rows. Route it to the retry bucket the
+ * work-side marker belongs to (`skipped_fork_error`), whose retry cap converges the rows
+ * to `screenshot_truncated_expired` and the page to `not_required`.
+ *
+ * transient-recapture-convergence (ADR-0018 Amendment 13 addendum): a section whose backfill
+ * re-capture failed transiently carries `section_visual_recapture_transient` and counts here too
+ * ("non-terminally marked"). If such rows remain at the retry cap the page ends `failed`, not
+ * `not_required` (the reconciliation expires only the truncated rows).
+ * 一時的な再キャプチャ失敗の section（`section_visual_recapture_transient`）もここで「非終端の印
+ * 付き」として数える。上限で残っていれば、ページは `failed` で終わる（`not_required` ではない）。
+ */
+export function resolveResidualBackfillStatus(
+  pendingSnapshot: CategoryPendingSnapshot,
+  markedPending: number
+): "in_progress" | "skipped_fork_error" {
+  let totalPending = 0;
+  for (const value of Object.values(pendingSnapshot)) {
+    if (Number.isFinite(value) && value > 0) totalPending += value;
+  }
+  const onlyTruncated =
+    totalPending > 0 && Number.isFinite(markedPending) && markedPending >= totalPending;
+  return onlyTruncated ? "skipped_fork_error" : "in_progress";
+}

@@ -23,17 +23,15 @@ import { z } from "zod";
 
 import { ERROR_CODES, formatZodError } from "../../src/utils/error-messages";
 
-import { walkTsFiles } from "./support/zod-scan-common";
+import {
+  ZOD_SCAN_ROOTS,
+  accessName,
+  unwrap,
+  walkTsFiles,
+  walkUnscannedSourceFiles,
+} from "./support/zod-scan-common";
 
-const SRC_ROOT = path.resolve(__dirname, "../../src");
-const PACKAGES_ROOT = path.resolve(__dirname, "../../../../packages");
-const SCAN_ROOTS = [
-  SRC_ROOT,
-  ...fs
-    .readdirSync(PACKAGES_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(PACKAGES_ROOT, d.name, "src")))
-    .map((d) => path.join(PACKAGES_ROOT, d.name, "src")),
-];
+const SCAN_ROOTS = ZOD_SCAN_ROOTS;
 
 /** Local names bound by an import from "zod" or "zod/..." (`z`, an alias, a namespace import). */
 function zodImportNames(sf: ts.SourceFile): Set<string> {
@@ -83,6 +81,41 @@ function installerImportNames(sf: ts.SourceFile): Set<string> {
 }
 
 /**
+ * Local names that stand for an installer without being imported by that name:
+ * `const { config } = z`, `const { config: c } = z.core`, `const c = z.config`, `const c = z["setErrorMap"]`.
+ */
+function installerAliasNames(sf: ts.SourceFile, zodNames: ReadonlySet<string>): Set<string> {
+  const names = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && n.initializer) {
+      const init = unwrap(n.initializer);
+      if (ts.isObjectBindingPattern(n.name) && rootsAtZod(init, zodNames)) {
+        for (const el of n.name.elements) {
+          const source = el.propertyName ?? el.name;
+          if (
+            ts.isIdentifier(el.name) &&
+            (ts.isIdentifier(source) || ts.isStringLiteralLike(source)) &&
+            INSTALLER_NAMES.has(source.text)
+          ) {
+            names.add(el.name.text);
+          }
+        }
+      } else if (
+        ts.isIdentifier(n.name) &&
+        (ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+        rootsAtZod(init.expression, zodNames) &&
+        INSTALLER_NAMES.has(accessName(init) ?? "")
+      ) {
+        names.add(n.name.text);
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return names;
+}
+
+/**
  * Calls that install an error map: `<zod import>.config(...)`, `.core.config(...)`, `["config"](...)`,
  * `<zod import>.setErrorMap(...)`, a bare `setErrorMap(...)`, and a direct call of `config` /
  * `setErrorMap` imported from zod (aliases included); plus `<anything>.locales` accesses.
@@ -90,7 +123,7 @@ function installerImportNames(sf: ts.SourceFile): Set<string> {
 function errorMapInstallers(fileName: string, text: string): string[] {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const zodNames = zodImportNames(sf);
-  const direct = installerImportNames(sf);
+  const direct = new Set([...installerImportNames(sf), ...installerAliasNames(sf, zodNames)]);
   const found: string[] = [];
   const visit = (n: ts.Node): void => {
     const at = (): string =>
@@ -127,6 +160,16 @@ describe("INV-ZOD-NO-GLOBAL-ERROR-MAP-001", () => {
     ["z.setErrorMap", 'import { z } from "zod";\nz.setErrorMap(m);'],
     ["z.core.config", 'import { z } from "zod";\nz.core.config({});'],
     ["element access", 'import { z } from "zod";\nz["config"]({});'],
+    ["destructured config", 'import { z } from "zod";\nconst { config } = z;\nconfig({});'],
+    [
+      "destructured and renamed",
+      'import { z } from "zod";\nconst { config: install } = z.core;\ninstall({});',
+    ],
+    ["aliased member", 'import { z } from "zod";\nconst install = z.config;\ninstall({});'],
+    [
+      "aliased element access",
+      'import { z } from "zod";\nconst install = z["setErrorMap"];\ninstall(m);',
+    ],
   ])("(a) positive control: %s is detected", (_name, code) => {
     expect(errorMapInstallers("fixture.ts", code).length).toBeGreaterThan(0);
   });
@@ -140,11 +183,19 @@ describe("INV-ZOD-NO-GLOBAL-ERROR-MAP-001", () => {
       []
     );
     expect(errorMapInstallers("fixture.ts", "const config = load();\nconfig();")).toEqual([]);
+    // destructuring `string` from zod is not an installer
+    expect(
+      errorMapInstallers("fixture.ts", 'import { z } from "zod";\nconst { string } = z;\nstring();')
+    ).toEqual([]);
+    // a `config` taken from something that is not zod
+    expect(errorMapInstallers("fixture.ts", "const { config } = app;\nconfig();")).toEqual([]);
   });
 
   it("(b) the source trees install no error map", () => {
     const files = SCAN_ROOTS.flatMap((root) => walkTsFiles(root));
     expect(files.length).toBeGreaterThan(490);
+    // the scanners read .ts only: a .tsx / .mts / .cts / .jsx file would be an unscanned hole
+    expect(SCAN_ROOTS.flatMap((root) => walkUnscannedSourceFiles(root))).toEqual([]);
     expect(files.flatMap((f) => errorMapInstallers(f, fs.readFileSync(f, "utf8")))).toEqual([]);
   });
 

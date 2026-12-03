@@ -255,7 +255,21 @@ describe("Phase 0 × ScreenshotPersistenceService integration", () => {
       expect(state.partGeometry).toBe(geometry);
     });
 
+    it("asks for part geometry by default (flag unset, ADR-0056 Amendment 14 revision 4)", async () => {
+      delete process.env.PART_LIVE_GEOMETRY_ENABLED;
+      const state = createPipelineState();
+      const mockPrisma = createMockPrisma();
+      const adapter = createMockAdapter({ screenshot: undefined });
+      await processIngestPhase(state, createPhaseContext(), {
+        pageIngestAdapter: adapter as never,
+        prisma: mockPrisma as never,
+        screenshotPersistenceService: createScreenshotPersistenceService({ prisma: mockPrisma }),
+      });
+      expect(adapter.ingest.mock.calls[0]![0]).toMatchObject({ capturePartGeometry: true });
+    });
+
     it("leaves layoutHtml unset without geometry and does not ask for it when the flag is off", async () => {
+      process.env.PART_LIVE_GEOMETRY_ENABLED = "false";
       const state = createPipelineState();
       const mockPrisma = createMockPrisma();
       const adapter = createMockAdapter({ screenshot: undefined });

@@ -8,7 +8,7 @@
  * Note: Some tests are skipped when Redis is not available
  */
 
-import { describe, it, expect, beforeEach, afterEach, beforeAll } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
 import { validate as uuidValidate, version as uuidVersion } from "uuid";
 import {
@@ -27,6 +27,15 @@ import {
 } from "../../src/queues/page-analyze-queue";
 import { isRedisAvailable } from "../../src/config/redis";
 import type { Queue } from "bullmq";
+
+// Probe Redis once while the module loads. `it.skipIf(cond)` reads `cond` while
+// the tests are collected, before any `beforeAll` runs, so a flag set in
+// `beforeAll` was always false and every Redis test was skipped even with Redis.
+// The unit config points REDIS_URL at an unreachable port unless the caller sets
+// a throwaway one (vitest.test-env.mts), so this never reaches the dev Redis.
+// モジュール読み込み時に 1 回だけ Redis を確かめる。`it.skipIf` は収集時に評価され
+// `beforeAll` より前なので、beforeAll で立てたフラグは常に false だった。
+const redisAvailable = await isRedisAvailable();
 
 describe("Page Analyze Queue", () => {
   describe("Constants and Types", () => {
@@ -286,18 +295,11 @@ describe("Page Analyze Queue", () => {
   });
 
   // Integration tests that require Redis
-  describe("Queue Operations (requires Redis)", () => {
+  describe.skipIf(!redisAvailable)("Queue Operations (requires Redis)", () => {
     let queue: Queue<PageAnalyzeJobData, PageAnalyzeJobResult> | null = null;
-    let redisAvailable = false;
-
-    beforeAll(async () => {
-      redisAvailable = await isRedisAvailable();
-    });
 
     beforeEach(async () => {
-      if (redisAvailable) {
-        queue = createPageAnalyzeQueue();
-      }
+      queue = createPageAnalyzeQueue();
     });
 
     afterEach(async () => {
@@ -309,7 +311,7 @@ describe("Page Analyze Queue", () => {
       }
     });
 
-    it.skipIf(!redisAvailable)("should add a job to the queue", async () => {
+    it("should add a job to the queue", async () => {
       if (!queue) return;
 
       const url = "https://example.com";
@@ -338,7 +340,7 @@ describe("Page Analyze Queue", () => {
       expect(job?.data.createdAt).toBeDefined();
     });
 
-    it.skipIf(!redisAvailable)("should add a job with priority", async () => {
+    it("should add a job with priority", async () => {
       if (!queue) return;
 
       const url = "https://example.com/priority";
@@ -358,7 +360,7 @@ describe("Page Analyze Queue", () => {
       expect(job?.opts.priority).toBe(5);
     });
 
-    it.skipIf(!redisAvailable)("should get job status", async () => {
+    it("should get job status", async () => {
       if (!queue) return;
 
       const webPageId = "019bc123-4567-7890-abcd-ef1234567892";
@@ -379,7 +381,7 @@ describe("Page Analyze Queue", () => {
       expect(status?.progress).toBe(0);
     });
 
-    it.skipIf(!redisAvailable)("should return null for non-existent job", async () => {
+    it("should return null for non-existent job", async () => {
       if (!queue) return;
 
       const status = await getJobStatus(queue, "non-existent-job-id");
@@ -387,7 +389,7 @@ describe("Page Analyze Queue", () => {
       expect(status).toBeNull();
     });
 
-    it.skipIf(!redisAvailable)("should check queue health", async () => {
+    it("should check queue health", async () => {
       if (!queue) return;
 
       const health = await checkQueueHealth(queue);
@@ -401,7 +403,7 @@ describe("Page Analyze Queue", () => {
       expect(typeof health.stats.delayed).toBe("number");
     });
 
-    it.skipIf(!redisAvailable)("should serialize/deserialize job data correctly", async () => {
+    it("should serialize/deserialize job data correctly", async () => {
       if (!queue) return;
 
       const originalData = {
@@ -439,7 +441,7 @@ describe("Page Analyze Queue", () => {
       expect(retrievedJob?.data.requestId).toBe("test-request-123");
     });
 
-    it.skipIf(!redisAvailable)("should handle multiple jobs", async () => {
+    it("should handle multiple jobs", async () => {
       if (!queue) return;
 
       // 3 distinct URLs → 3 distinct URL-stable UUIDv5 jobIds → all enqueued_new

@@ -315,7 +315,7 @@ export class ResponsiveAnalysisService {
       return sharedBrowser;
     }
     // chromium.launchを直接呼ぶ代わりに一時キャプチャでブラウザを取得
-    return launchChromium({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    return launchChromium();
   }
 
   /**

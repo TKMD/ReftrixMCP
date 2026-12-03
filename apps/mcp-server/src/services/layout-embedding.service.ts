@@ -173,21 +173,55 @@ function resolveEmbeddingCacheRoot(): string {
 }
 
 /**
- * 現プロセスの workerType を解決する（Plan v2 §2.5.1 責務分担表）。
+ * MCP server 本体のプロセスかどうか。`src/index.ts` の起動処理だけが
+ * {@link markEmbeddingCacheMcpServerProcess} で立てる。env ではなく module の状態なので、
+ * MCP server が fork する worker や、worker が fork する Phase 5 child には引き継がれない。
  *
- * worker child は WorkerSupervisor が注入する `REFTRIX_WORKER_CHILD_TYPE`
- * (`"page" | "embedding-backfill"`) から、MCP server 本体 (非 worker) は固定値
- * `"mcp-server"` から解決する (§2.5.2 worker/server 方針分岐)。
+ * Whether this is the MCP server process. Only the `src/index.ts` startup sets it via
+ * {@link markEmbeddingCacheMcpServerProcess}. It is module state, not env, so the
+ * workers the MCP server forks and the Phase 5 children a worker forks never inherit it.
+ */
+let isMcpServerProcess = false;
+
+/**
+ * 現プロセスを MCP server 本体として登録する。`<root>/mcp-server/` の cache を使い、
+ * close で flush するのはこのプロセスだけ (INV-CACHE-PROCESS-KIND-007)。
+ * Registers this process as the MCP server: the only process that uses
+ * `<root>/mcp-server/` and flushes on close (INV-CACHE-PROCESS-KIND-007).
+ */
+export function markEmbeddingCacheMcpServerProcess(): void {
+  if (embeddingCache && !isMcpServerProcess) {
+    // 印の前に作られた cache は worker 用の dir を使い続ける / A cache created before the mark keeps its worker dir
+    logger.warn(
+      "[LayoutEmbedding] Embedding cache was created before the MCP server mark; it keeps its per-pid dir until re-initialised"
+    );
+  }
+  isMcpServerProcess = true;
+}
+
+/**
+ * 現プロセスの cache dir ラベルを解決する（Plan v2 §2.5.1 責務分担表）。
  *
- * @returns workerType ラベル (dbPath segment に使用)
+ * - MCP server 本体 → `"mcp-server"` (固定 dbPath、再起動毎リセットしない)
+ * - WorkerSupervisor の child → 注入された `REFTRIX_WORKER_CHILD_TYPE`
+ *   (`"page" | "embedding-backfill"`、Phase 5 child は env を引き継ぐ)
+ * - それ以外 (手動起動の worker とその Phase 5 child、script 等) → `"worker"`
+ *
+ * Resolves this process's cache dir label: `"mcp-server"` for the MCP server only,
+ * the injected `REFTRIX_WORKER_CHILD_TYPE` for supervised children (inherited by their
+ * Phase 5 children), and `"worker"` for every other process (manually launched
+ * workers and their Phase 5 children, scripts). Previously the last group fell back
+ * to `"mcp-server"` and raced the MCP server's cache file.
+ *
+ * @returns dbPath segment に使うラベル / label used as the dbPath segment
  */
 function resolveWorkerTypeLabel(): string {
+  if (isMcpServerProcess) return "mcp-server";
   const childType = process.env.REFTRIX_WORKER_CHILD_TYPE;
   if (childType === "page" || childType === "embedding-backfill") {
     return childType satisfies WorkerType;
   }
-  // 非 worker (MCP server 本体) = 固定 dbPath (§2.5.2、再起動毎リセットしない)
-  return "mcp-server";
+  return "worker";
 }
 
 /**
@@ -218,6 +252,8 @@ export function resolvePerWorkerCacheConfig(): Partial<EmbeddingCacheConfig> {
 
 /**
  * 現プロセスが worker (ephemeral cache) か否かを判定する（§2.6.1 close flush 非対称）。
+ * MCP server 本体以外はすべて worker 扱い。
+ * Every process except the MCP server is treated as an ephemeral worker.
  */
 function isWorkerProcess(): boolean {
   return resolveWorkerTypeLabel() !== "mcp-server";
@@ -858,6 +894,42 @@ export async function closeEmbeddingCache(): Promise<void> {
   if (embeddingCache) {
     await embeddingCache.close();
     embeddingCache = null;
+  }
+}
+
+/** MCP server shutdown で cache の close を待つ上限 (ms) / Shutdown wait cap for the cache close */
+export const EMBEDDING_CACHE_SHUTDOWN_CLOSE_TIMEOUT_MS = 5000;
+
+/**
+ * shutdown 用の cache close。上限 `timeoutMs` までしか待たず、失敗も timeout も warn を
+ * 出して resolve する (reject しない)。MCP server はこれで hit の LRU 情報を flush する。
+ * Closes the cache for shutdown: waits at most `timeoutMs`, logs a warning on failure
+ * or timeout and always resolves. The MCP server uses it to flush hit bookkeeping.
+ */
+export async function closeEmbeddingCacheForShutdown(
+  timeoutMs: number = EMBEDDING_CACHE_SHUTDOWN_CLOSE_TIMEOUT_MS
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    timer.unref();
+  });
+  try {
+    const outcome = await Promise.race([
+      closeEmbeddingCache().then(() => "closed" as const),
+      timedOut,
+    ]);
+    if (outcome === "timeout") {
+      logger.warn("[LayoutEmbedding] Embedding cache close timed out at shutdown (non-fatal)", {
+        timeoutMs,
+      });
+    }
+  } catch (e) {
+    logger.warn("[LayoutEmbedding] Embedding cache close failed at shutdown (non-fatal)", {
+      error: (e as Error).message,
+    });
+  } finally {
+    clearTimeout(timer);
   }
 }
 

@@ -31,7 +31,7 @@
  * **Fix**: 両経路を `failed_with_known_reason` + `failure_reason` (SSOT enum) +
  * `failed_at` に統一する。reconciliation は `supervisor_restart_orphan`
  * (auto_recoverable: stale in_progress = orphan)、worker job 例外は
- * `stall_timeout` (auto_recoverable: transient 処理失敗) を採用。これにより行は
+ * `job_exception` (auto_recoverable、2026-11-10 までは `stall_timeout` を流用) を採用。これにより行は
  * recovery service の scan window に乗り、DB 完全時に re_enqueue → 全 7 カテゴリ
  * 再投入 → terminal `completed` 到達、という既存 Plan v3 T3-Backfill recovery
  * 経路に正しく乗る。PR-BT (terminal 分類) の延長で、`failed_with_known_reason` +
@@ -101,13 +101,13 @@ type MockedQueue = Queue<EmbeddingBackfillJobData, EmbeddingBackfillJobResult>;
  * the 7 categories and treats `null` as "no active job" (stale eligible). The
  * reconciliation back-pressure / skip-recovery enqueue path is not exercised by
  * the in_progress Section A (no skipped_* rows seeded), so a minimal getJob → null
- * mock is sufficient. `getWaitingCount` is provided defensively for the
+ * mock is sufficient. `getJobCountByTypes` is provided defensively for the
  * skipped_* Section B back-pressure check (never reached here).
  */
 function buildEmptyQueueMock(): MockedQueue {
   return {
     getJob: vi.fn(async () => null),
-    getWaitingCount: vi.fn(async () => 0),
+    getJobCountByTypes: vi.fn(async () => 0),
   } as unknown as MockedQueue;
 }
 

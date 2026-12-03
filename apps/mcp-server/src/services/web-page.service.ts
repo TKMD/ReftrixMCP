@@ -11,6 +11,7 @@
  */
 
 import { prisma } from "@reftrixmcp/database";
+import { v7 as uuidv7 } from "uuid";
 import { logger, isDevelopment } from "../utils/logger";
 
 // =====================================================
@@ -209,6 +210,9 @@ class WebPageService implements IWebPageService {
       // 存在しなければ新規作成（最小限の情報のみ）
       const created = await prisma.webPage.create({
         data: {
+          // UUIDv7 like the other WebPage writers (the DB default is v4).
+          // 他の WebPage 作成経路と同じく UUIDv7（DB の既定値は v4）。
+          id: uuidv7(),
           url,
           sourceType,
           usageScope,

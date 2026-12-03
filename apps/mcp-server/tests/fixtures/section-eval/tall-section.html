@@ -1,0 +1,94 @@
+<!doctype html>
+<!-- 合成 fixture: 高さ 12,000px の 1 つのセクション（長い沿革）。分割せずに 1 つとして扱うのが正しい。
+     Synthetic fixture: one 12,000px-tall section (a long history timeline) that should stay one section. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tall section</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      .history {
+        height: 12000px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+        background: linear-gradient(#fff, #eee);
+      }
+      .history li {
+        height: 400px;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Story</a><a href="/b">People</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Thirty years of making</h1></section>
+    <section class="history" data-eval-label="about">
+      <h2>Our history</h2>
+      <ol>
+        <li>
+          <h3>1996</h3>
+          <p>Founded.</p>
+        </li>
+        <li>
+          <h3>1999</h3>
+          <p>First shop.</p>
+        </li>
+        <li>
+          <h3>2003</h3>
+          <p>Second shop.</p>
+        </li>
+        <li>
+          <h3>2008</h3>
+          <p>Overseas.</p>
+        </li>
+        <li>
+          <h3>2012</h3>
+          <p>New factory.</p>
+        </li>
+        <li>
+          <h3>2016</h3>
+          <p>Online store.</p>
+        </li>
+        <li>
+          <h3>2020</h3>
+          <p>Remote work.</p>
+        </li>
+        <li>
+          <h3>2024</h3>
+          <p>New brand.</p>
+        </li>
+        <li>
+          <h3>2026</h3>
+          <p>Thirty years.</p>
+        </li>
+      </ol>
+    </section>
+    <footer data-eval-label="footer"><p>&copy; 2026 Example</p></footer>
+  </body>
+</html>

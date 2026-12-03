@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- 合成 fixture: main > div > div の中に、h2 と中身が同じ階層の兄弟として 4 組並ぶ（見出しは子の外にある）。内側の div が視覚的なブロックで、外側の main が候補として残る。見出し行ごとに 4 つのセクションに分けるのが正しい（tracked-issues §51 (g)、ADR-0056 Amendment 7）。
+     Synthetic fixture: inside main > div > div, four h2 + content pairs sit as flat siblings (the headings are outside the children). The inner div is the visual block and the outer main stays the candidate. Splitting into four sections at the heading rows is correct (tracked-issues §51 (g), ADR-0056 Amendment 7). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Wrapped flat heading rows</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .inner {
+        padding: 0 360px;
+        box-sizing: border-box;
+      }
+      .inner h2 {
+        height: 66px;
+        margin: 80px 0 0;
+        font-size: 28px;
+      }
+      .inner .body {
+        height: 520px;
+        margin: 40px 0 0;
+        box-sizing: border-box;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Wrapped flat rows hero</h1></section>
+    <main>
+      <div class="outer">
+        <div class="inner">
+          <h2>Our services</h2>
+          <ul class="body" data-eval-label="feature">
+            <li>Analytics for small shops</li>
+            <li>Automation of routine reports</li>
+            <li>Integrations with the tools you use</li>
+          </ul>
+          <h2>News</h2>
+          <ul class="body" data-eval-label="stories">
+            <li>2026-10-01 We opened a second office</li>
+            <li>2026-09-12 New plans are available</li>
+            <li>2026-08-30 Summer support hours</li>
+          </ul>
+          <h2>Pricing</h2>
+          <div class="body" data-eval-label="pricing">
+            <p>Simple plans that grow with the team.</p>
+          </div>
+          <h2>Contact</h2>
+          <div class="body" data-eval-label="contact">
+            <p>Write to us and a person answers within a day.</p>
+          </div>
+        </div>
+      </div>
+    </main>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

@@ -51,13 +51,7 @@ describe("motion.detect WebGL Animation Detection 統合テスト", () => {
     // Playwright Chromiumブラウザを起動（WebGL有効）
     browser = await chromium.launch({
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--use-gl=swiftshader",
-      ],
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-webgl", "--use-gl=swiftshader"],
     });
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
@@ -609,13 +603,7 @@ describe("CSS + JS + WebGL 統合検出テスト", () => {
   beforeAll(async () => {
     browser = await chromium.launch({
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--use-gl=swiftshader",
-      ],
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-webgl", "--use-gl=swiftshader"],
     });
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },

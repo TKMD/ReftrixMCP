@@ -589,7 +589,10 @@ describe("QueueCleanupService", () => {
       // Assert
       expect(orphanedJob.moveToFailed).toHaveBeenCalledTimes(1);
       expect(orphanedJob.moveToFailed).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining("Orphaned active job") }),
+        expect.objectContaining({
+          name: "JobFailureError",
+          failure: { code: "ORPHANED_ACTIVE_JOB_CLEANED_UP" },
+        }),
         "0",
         false
       );

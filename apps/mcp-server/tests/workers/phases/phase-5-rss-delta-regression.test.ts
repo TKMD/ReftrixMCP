@@ -268,68 +268,31 @@ describe("Phase 5 RSS Delta Monitoring — Regression Tests (v0.4.0 PR3)", () =>
   });
 
   // ==========================================================================
-  // SEC M-2: Non-COW environment detection
+  // Low initial RSS is normal (SEC M-2 warning removed)
   // ==========================================================================
-  describe("非 COW 環境検知 / non-COW environment detection (SEC M-2)", () => {
-    it("initialRssMb < 100 の場合に警告が出力されること / logs warning when initial RSS is unexpectedly low", () => {
+  describe("初期 RSS が低いのは正常 / a low initial RSS is normal (SEC M-2 warning removed)", () => {
+    it("initialRssMb < 100 でも警告を出さず heartbeat を続ける / no warning and heartbeats continue for a low initial RSS", () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
       try {
-        // Simulate a non-COW environment where the child did NOT inherit the
-        // parent's RSS — baseline is suspiciously low (< 100 MB threshold).
-        const suspiciouslyLowBaselineMb = 50;
-        rssBytesQueue = [
-          suspiciouslyLowBaselineMb * 1024 * 1024, // baseline capture
-          suspiciouslyLowBaselineMb * 1024 * 1024, // first tick
-        ];
+        // child_process.fork() starts a new Node process (~70-190 MB initial RSS),
+        // so a baseline under 100 MB is an ordinary start, not an anomaly.
+        const lowBaselineMb = 50;
+        rssBytesQueue = [lowBaselineMb * 1024 * 1024, lowBaselineMb * 1024 * 1024];
 
         startHeartbeat("text-embedding");
         vi.advanceTimersByTime(0);
 
-        // Assertion: a non-COW warning must be emitted.
-        const nonCowWarnings = warnSpy.mock.calls.filter((call) => {
+        const rssWarnings = warnSpy.mock.calls.filter((call) => {
           const firstArg = call[0];
-          return (
-            typeof firstArg === "string" &&
-            firstArg.includes("Unexpectedly low initial RSS") &&
-            firstArg.includes("non-COW environment")
-          );
+          return typeof firstArg === "string" && firstArg.includes("initial RSS");
         });
-        expect(nonCowWarnings.length).toBeGreaterThanOrEqual(1);
+        expect(rssWarnings).toHaveLength(0);
 
-        // The warning must carry the observed initialRssMb in the structured
-        // payload (second argument) for operator diagnostics.
-        const firstWarning = nonCowWarnings[0];
-        const secondArg = firstWarning?.[1];
-        expect(secondArg).toEqual({ initialRssMb: suspiciouslyLowBaselineMb });
-
-        // Graceful degradation: heartbeat must still be sent (warning is log-only).
         const heartbeats = sentMessages.filter((m) => m.type === "heartbeat");
         expect(heartbeats.length).toBeGreaterThanOrEqual(1);
-
-        // Self-kill MUST NOT be triggered by the warning.
+        expect(heartbeats[0]?.rssDeltaMb).toBe(0);
         expect(exitCalls).toHaveLength(0);
-      } finally {
-        warnSpy.mockRestore();
-      }
-    });
-
-    it("initialRssMb >= 100 の場合は警告が出力されないこと / no warning when initial RSS is in the expected COW-inherited range", () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-      try {
-        // Typical COW-inherited baseline: well above 100 MB.
-        const normalBaselineMb = 1500;
-        rssBytesQueue = [normalBaselineMb * 1024 * 1024, normalBaselineMb * 1024 * 1024];
-
-        startHeartbeat("text-embedding");
-        vi.advanceTimersByTime(0);
-
-        const nonCowWarnings = warnSpy.mock.calls.filter((call) => {
-          const firstArg = call[0];
-          return typeof firstArg === "string" && firstArg.includes("Unexpectedly low initial RSS");
-        });
-        expect(nonCowWarnings).toHaveLength(0);
       } finally {
         warnSpy.mockRestore();
       }

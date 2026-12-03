@@ -129,11 +129,20 @@ describe("FrameImageAnalysisService", () => {
 
     it("存在しないディレクトリでエラーを返す", async () => {
       const input: FrameAnalysisInput = {
-        frameDir: "/nonexistent/path/to/frames",
+        frameDir: path.join(os.tmpdir(), "reftrix-nonexistent-frames", "frames"),
       };
       const result = await service.analyze(input);
       expect(result.success).toBe(false);
       expect(result.error?.code).toBe(FrameAnalysisErrorCodes.MISSING_FRAMES);
+    });
+
+    it("許可範囲（tmpdir / cwd）の外の frameDir は存在の有無にかかわらず INVALID_INPUT", async () => {
+      for (const frameDir of ["/etc", "/nonexistent/path/to/frames"]) {
+        const result = await service.analyze({ frameDir });
+        expect(result.success).toBe(false);
+        expect(result.error?.code).toBe(FrameAnalysisErrorCodes.INVALID_INPUT);
+        expect(result.error?.message).not.toContain(frameDir);
+      }
     });
 
     it("最大フレーム数を超えた場合はエラーを返す", async () => {

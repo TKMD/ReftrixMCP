@@ -1,6 +1,6 @@
 {
   "name": "@reftrixmcp/database",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "license": "AGPL-3.0-only",
   "description": "Database schema and migrations for Reftrix",
   "files": [
@@ -37,6 +37,7 @@
     "lint:fix": "eslint src tests --ext .ts --fix",
     "typecheck": "prisma generate --no-hints && tsc --noEmit",
     "test": "vitest run",
+    "test:unit": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "clean": "rm -rf node_modules .turbo dist src/generated"

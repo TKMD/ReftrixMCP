@@ -15,6 +15,7 @@
  * @module services/layout/component-splitter
  */
 
+import { randomBytes } from "node:crypto";
 import { JSDOM } from "jsdom";
 import { convertHtmlToJsx } from "./html-to-jsx-converter";
 
@@ -109,10 +110,18 @@ const CLASS_PATTERNS = [
  * 文字列をPascalCaseに変換
  */
 function toPascalCase(str: string): string {
-  return str
+  // 名前は import 文とファイル名に入るので英数字だけにし、先頭が英字でなければ Component を付ける
+  // The name lands in import statements and file names: letters and digits only, and a name that
+  // does not start with a letter gets a `Component` prefix
+  const name = str
     .split(/[-_]/)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
-    .join("");
+    .join("")
+    .replace(/[^A-Za-z0-9]/g, "");
+  // React は小文字で始まるタグを組み込み要素として扱うので、先頭は大文字にする（SEC 再監査 L-1）
+  // React treats a lowercase tag as a host element, so the name starts uppercase (SEC re-audit L-1)
+  if (!/^[A-Za-z]/.test(name)) return `Component${name}`;
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 /**
@@ -499,6 +508,45 @@ function collectSplitCandidates(
   return candidates;
 }
 
+/**
+ * 繰り返し要素を DOM 上で placeholder 要素に置き換え、placeholder のタグ名 → map 式 の対応を返す
+ * Replaces repeating elements with placeholder elements in the DOM and returns placeholder tag → map expression
+ */
+function replaceRepeatingWithPlaceholders(
+  candidates: SplitCandidate[],
+  body: Element,
+  nonce: string,
+  uniqueNames: Map<SplitCandidate, string>
+): Map<string, string> {
+  const slots = new Map<string, string>();
+  const document = body.ownerDocument;
+
+  for (const candidate of candidates) {
+    const repeating = candidate.isRepeating ? candidate.repeatingElements : undefined;
+    const firstElement = repeating?.[0];
+    // 祖先ごと置き換え済みの要素はスキップ
+    // サブコンポーネントにならなかった候補（名前なし）もスキップ
+    const componentName = uniqueNames.get(candidate);
+    if (!repeating || !firstElement || !componentName || !body.contains(firstElement)) continue;
+
+    const props = extractPropsFromRepeatingElements(repeating);
+    const propsString = props.map((p) => `${p.name}={item.${p.name}}`).join(" ");
+    const slotTag = `x-reftrix-repeat-${nonce}-${slots.size}`;
+    slots.set(
+      slotTag,
+      `{items.map((item, index) => <${componentName} key={index}${propsString ? ` ${propsString}` : ""} />)}`
+    );
+
+    firstElement.replaceWith(document.createElement(slotTag));
+    // 2つ目以降は削除
+    for (const el of repeating.slice(1)) {
+      el.remove();
+    }
+  }
+
+  return slots;
+}
+
 // ==========================================================
 // メイン関数
 // ==========================================================
@@ -555,6 +603,8 @@ export function splitIntoComponents(html: string, options?: SplitOptions): Split
   const subComponents: SubComponent[] = [];
   const usedNames = new Set<string>();
   const processedElements = new Set<Element>();
+  // 候補 → 実際のサブコンポーネント名（generateUniqueName 後）。map の参照先に使う
+  const uniqueNames = new Map<SplitCandidate, string>();
 
   for (const candidate of candidates) {
     // 既に処理された要素はスキップ
@@ -565,6 +615,7 @@ export function splitIntoComponents(html: string, options?: SplitOptions): Split
     // 一意な名前を生成
     const uniqueName = generateUniqueName(candidate.name, usedNames);
     usedNames.add(uniqueName);
+    uniqueNames.set(candidate, uniqueName);
 
     // JSXを生成（独自クラス名を除去）
     const jsx = convertHtmlToJsx(candidate.element.outerHTML, {
@@ -596,54 +647,25 @@ export function splitIntoComponents(html: string, options?: SplitOptions): Split
   const imports = subComponents.map((comp) => `import { ${comp.name} } from './${comp.name}';`);
 
   // メインコンポーネントのJSXを生成
-  // サブコンポーネントとして分割された要素をコンポーネントタグに置き換え
-  let mainJsx = html;
-
-  // 繰り返し要素のマップ構文を生成
-  for (const candidate of candidates) {
-    if (
-      candidate.isRepeating &&
-      candidate.repeatingElements &&
-      candidate.repeatingElements.length > 0
-    ) {
-      const componentName = generateUniqueName(candidate.name, new Set());
-      const props = extractPropsFromRepeatingElements(candidate.repeatingElements);
-      const propsString = props.map((p) => `${p.name}={item.${p.name}}`).join(" ");
-
-      // 親要素を特定
-      const firstElement = candidate.repeatingElements[0];
-      if (!firstElement) continue;
-
-      const parent = firstElement.parentElement;
-      if (parent) {
-        const mapSyntax = `{items.map((item, index) => <${componentName} key={index} ${propsString} />)}`;
-
-        // 繰り返し要素を含む親要素内をマップ構文に置き換え
-        const className = getClassName(firstElement);
-        if (className) {
-          // 同じクラスを持つ要素をすべてマップ構文に置き換え
-          const regex = new RegExp(
-            `<${firstElement.tagName.toLowerCase()}[^>]*class="[^"]*${className}[^"]*"[^>]*>[\\s\\S]*?<\\/${firstElement.tagName.toLowerCase()}>`,
-            "gi"
-          );
-          let firstMatch = true;
-          mainJsx = mainJsx.replace(regex, () => {
-            if (firstMatch) {
-              firstMatch = false;
-              return mapSyntax;
-            }
-            return ""; // 2つ目以降は削除
-          });
-        }
-      }
-    }
-  }
+  // 繰り返し要素は DOM 上で「この呼び出し限りの名前の placeholder 要素」に置き換え、変換器を通した後で
+  // `{items.map(...)}` に差し替える。map の式を変換器に通すと本文のエスケープで文字列になり（L-2）、
+  // クラス名を正規表現に入れると例外や ReDoS の余地がある（L-3）ため、どちらもしない。
+  // Repeating elements are replaced in the DOM by placeholder elements with a per-call random name
+  // and swapped for `{items.map(...)}` after the converter has run. Running the map expression
+  // through the converter would escape it into text (L-2), and putting a class name into a regular
+  // expression risks an exception or ReDoS (L-3), so neither is done.
+  const nonce = randomBytes(8).toString("hex");
+  const slots = replaceRepeatingWithPlaceholders(candidates, body, nonce, uniqueNames);
 
   // HTML→JSX変換（独自クラス名を除去）
-  mainJsx = convertHtmlToJsx(mainJsx, {
+  let mainJsx = convertHtmlToJsx(body.innerHTML, {
     removeEmptyAttributes: true,
     removeProprietaryClasses: true, // dwg-*, webflow-*, framer-*, etc.を除去
   });
+
+  for (const [slotTag, mapSyntax] of slots) {
+    mainJsx = mainJsx.split(`<${slotTag}></${slotTag}>`).join(mapSyntax);
+  }
 
   return {
     mainComponent: {

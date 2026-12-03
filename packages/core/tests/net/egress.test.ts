@@ -128,6 +128,14 @@ describe("checkEgressHost", () => {
 });
 
 describe("safeFetch", () => {
+  /** every hop must pin the connection-time lookup (INV-SEC-SSRF-EGRESS-GUARD-001) */
+  function expectAllPinned(fetchMock: ReturnType<typeof vi.fn>): void {
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+    for (const call of fetchMock.mock.calls) {
+      expect(call[1]).toEqual(expect.objectContaining({ dispatcher: expect.anything() }));
+    }
+  }
+
   function redirect(location: string, status = 302): Response {
     return new Response(null, { status, headers: { location } });
   }
@@ -144,6 +152,7 @@ describe("safeFetch", () => {
     expect(res.url).toBe("https://a.example/next");
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
+    expectAllPinned(fetchMock);
   });
 
   it("refuses a redirect to an internal IP without requesting it", async () => {
@@ -201,6 +210,7 @@ describe("safeFetch", () => {
       .mockResolvedValueOnce(new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
     await safeFetch("https://a.example/", { method: "POST", body: "x" });
+    expectAllPinned(fetchMock);
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ method: "GET", body: null });
   });
 });

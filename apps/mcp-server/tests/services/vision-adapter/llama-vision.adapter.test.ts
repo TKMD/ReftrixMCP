@@ -33,6 +33,7 @@ import {
   LlamaVisionAdapter,
   type LlamaVisionAdapterConfig,
 } from "@/services/vision-adapter/llama-vision.adapter";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // =============================================================================
 // グローバルfetchモック
@@ -75,16 +76,13 @@ function createTagsResponse(models: string[]) {
  * Ollama /api/generate レスポンスのモック
  */
 function createGenerateResponse(response: string, totalDuration = 5000000000) {
-  return {
-    ok: true,
-    json: async () => ({
-      model: "llama3.2-vision",
-      response,
-      done: true,
-      total_duration: totalDuration,
-      eval_count: 150,
-    }),
-  };
+  return ollamaGenerateResponse({
+    model: "llama3.2-vision",
+    response,
+    done: true,
+    total_duration: totalDuration,
+    eval_count: 150,
+  });
 }
 
 /**
@@ -1147,14 +1145,13 @@ This is a professional layout.`;
     });
 
     it("空のレスポンスの場合適切にハンドリングされること", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: "",
           done: true,
-        }),
-      });
+        })
+      );
 
       const result = await adapter.analyze({
         imageBuffer: createTestImageBuffer(),

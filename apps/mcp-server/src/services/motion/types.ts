@@ -9,6 +9,8 @@
  * @module @reftrixmcp/mcp-server/services/motion/types
  */
 
+import { FRAME_INPUT_PIXEL_LIMIT } from "../../utils/image-format-gate";
+
 // ============================================================================
 // 基本型
 // ============================================================================
@@ -696,7 +698,7 @@ export const LIMITS = {
   /** 最大フレーム数 */
   MAX_TOTAL_FRAMES: 3600,
   /** 最大フレームサイズ（4K） */
-  MAX_FRAME_SIZE: 4096 * 4096,
+  MAX_FRAME_SIZE: FRAME_INPUT_PIXEL_LIMIT,
   /** 最小フレームサイズ */
   MIN_FRAME_SIZE: 320 * 240,
   /** 最大メモリ使用量（500MB） */

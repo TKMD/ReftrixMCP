@@ -91,16 +91,19 @@ function buildJobData(
 }
 
 /**
- * Count how many distinct BullMQ jobs are alive for a given URL by resolving the
- * URL-stable jobId and probing it. With Strategy A all same-URL submits share
- * one jobId, so at most one job exists for the URL.
+ * Count how many distinct BullMQ jobs are alive for a given URL: the URL-stable
+ * jobId plus any retry job derived from it (`<jobId>__retry_*`, created when the
+ * previous job is retained as completed / failed). With Strategy A all same-URL
+ * submits share one jobId and at most one retry, so at most one job is live.
+ * URL 固定の jobId と、そこから作られた retry（`<jobId>__retry_*`）の両方を数える。
  */
 async function countSurvivingJobsForUrl(
   queue: Queue<PageAnalyzeJobData, PageAnalyzeJobResult>,
   url: string
 ): Promise<number> {
-  const job = await queue.getJob(buildUrlStableJobId(url));
-  return job ? 1 : 0;
+  const jobId = buildUrlStableJobId(url);
+  const live = await queue.getJobs(["waiting", "prioritized", "delayed", "active"]);
+  return live.filter((j) => j.id === jobId || String(j.id).startsWith(`${jobId}__retry_`)).length;
 }
 
 const OLD_STRING_JOBID =

@@ -48,7 +48,6 @@ export class SharedBrowserManager {
     if (!this.browser) {
       this.browser = await launchChromium({
         headless: true,
-        args: ["--no-sandbox", "--disable-setuid-sandbox"],
       });
       if (isDevelopment()) {
         logger.debug(`[${this.serviceName}] Browser launched`);

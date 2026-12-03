@@ -469,6 +469,8 @@ Test suites added during Phase 3 (security audit remediation):
 
 Always run `pnpm lint`, `pnpm typecheck`, `pnpm format:check` upon task completion to verify code correctness.
 
+**test ファイルの ratchet / Test-file ratchet**: `pnpm lint` は最後に `pnpm verify:test-gate`（test の tsc / eslint error を file × code 単位で `scripts/ci/test-gate-baseline.json` に固定）を実行する。rebase 後は再実行し、自分の変更で増えた分は直す。rebase が原因のずれ（他の PR の merge で増減）は rebase commit で baseline を更新する。上限を上げるための更新はしない。/ `pnpm lint` ends with `pnpm verify:test-gate` (test tsc / eslint errors pinned per file and per code in `scripts/ci/test-gate-baseline.json`). After a rebase re-run it: increases from your own change are fixed; drift caused by the rebase is updated in the rebase commit; never raise the baseline.
+
 ---
 
 ## Standing Regression Suite / 常設 regression suite (最重要 / CRITICAL)

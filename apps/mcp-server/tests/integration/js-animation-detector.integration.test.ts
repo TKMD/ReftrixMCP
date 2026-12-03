@@ -50,7 +50,7 @@ describe("JSAnimationDetectorService 統合テスト", () => {
   beforeAll(async () => {
     browser = await chromium.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },

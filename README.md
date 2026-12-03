@@ -78,7 +78,7 @@ cp .env.local packages/database/.env             # Prisma CLI requires this copy
 pnpm docker:up                                   # PostgreSQL 18 + pgvector + Redis
 pnpm db:migrate && pnpm db:seed
 pnpm build
-pnpm exec playwright install chromium            # browser for page crawling
+pnpm exec playwright install chromium            # browser for page crawling (the full build, Google Chrome for Testing under Google's terms, is needed: do not pass --only-shell; see docs/LICENSE-THIRD-PARTY.md)
 pnpm --filter @reftrixmcp/ml download:dinov2        # DINOv2 visual embedding model (~330 MB)
 pnpm --filter @reftrixmcp/ml repair:e5-cache --check # (optional) verify multilingual-e5-base ONNX cache (~1.1 GB) integrity
 curl -fsSL https://ollama.com/install.sh | sh    # install Ollama

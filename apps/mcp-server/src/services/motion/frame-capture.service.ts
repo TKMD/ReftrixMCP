@@ -22,9 +22,19 @@
 
 import type { Page, PageScreenshotOptions } from "playwright";
 import * as path from "path";
-import * as os from "os";
 import * as fs from "fs/promises";
 import { logger } from "../../utils/logger";
+import {
+  FRAME_DIR_OUTSIDE_MESSAGE,
+  LEGACY_FRAME_DIR,
+  createPrivateFrameDir,
+  resolveAllowedFrameDir,
+  verifyCreatedFrameDir,
+  writeFrameFileExclusive,
+} from "../../utils/frame-dir-guard";
+
+/** 固定文。許可 root の一覧を返さない / Fixed text; does not list the allowed roots */
+const OUTPUT_DIR_REJECTED_MESSAGE = `Security: output_dir is rejected. ${FRAME_DIR_OUTSIDE_MESSAGE}`;
 
 // ============================================================================
 // 型定義
@@ -145,9 +155,6 @@ const DEFAULT_MAX_PAGE_HEIGHT = 50000;
 /** デフォルト: タイムアウト (ms) - フレームキャプチャ全体 */
 const DEFAULT_TIMEOUT_MS = 90000;
 
-/** 許可されたベースディレクトリ */
-const ALLOWED_BASE_DIRS = [process.cwd(), "/tmp", os.tmpdir()];
-
 /** セキュリティ: Path Traversal パターン */
 const PATH_TRAVERSAL_PATTERN = /\.\./;
 
@@ -194,7 +201,7 @@ export class FrameCaptureService {
     const scrollPxPerFrame = options.scroll_px_per_frame ?? DEFAULT_SCROLL_PX_PER_FRAME;
     const frameIntervalMs = options.frame_interval_ms ?? DEFAULT_FRAME_INTERVAL_MS;
     const outputFormat = options.output_format ?? DEFAULT_OUTPUT_FORMAT;
-    const outputDir = this.validateAndNormalizeOutputDir(options.output_dir);
+    const outputDir = await this.validateAndNormalizeOutputDir(options.output_dir);
     const filenamePattern = options.filename_pattern ?? DEFAULT_FILENAME_PATTERN;
     const saveScreenshots = options.save_screenshots ?? true;
 
@@ -219,6 +226,8 @@ export class FrameCaptureService {
 
     // 出力ディレクトリを作成（存在しない場合）
     await this.ensureDirectoryExists(outputDir);
+    // 作成後に realpath を取り直して再検査（作成の間に symlink へ差し替えられていないこと）
+    verifyCreatedFrameDir(outputDir);
 
     // 古いフレームをクリア（前回のキャプチャと混在を防ぐ）
     await this.clearFrameDirectory(outputDir);
@@ -318,12 +327,10 @@ export class FrameCaptureService {
 
       // スクリーンショット
       if (saveScreenshots) {
-        const screenshotOptions: PageScreenshotOptions = {
-          path: filePath,
-          type: outputFormat,
-        };
-
-        await page.screenshot(screenshotOptions);
+        // buffer に撮って O_EXCL | O_NOFOLLOW で書く（Playwright の path 指定は symlink を辿る）
+        const screenshotOptions: PageScreenshotOptions = { type: outputFormat };
+        const shot = await page.screenshot(screenshotOptions);
+        await writeFrameFileExclusive(filePath, shot);
       }
 
       // フレーム情報を記録
@@ -519,7 +526,7 @@ export class FrameCaptureService {
    */
   private async ensureDirectoryExists(dir: string): Promise<void> {
     try {
-      await fs.mkdir(dir, { recursive: true });
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
       if (this.isDevelopment) {
         // eslint-disable-next-line no-console -- Intentional debug log in development
         console.error("[FrameCaptureService] Ensured directory exists:", dir);
@@ -582,27 +589,20 @@ export class FrameCaptureService {
    *
    * @throws Error Path Traversal検出時またはディレクトリが許可リスト外の場合
    */
-  private validateAndNormalizeOutputDir(dir: string): string {
+  private async validateAndNormalizeOutputDir(dir: string): Promise<string> {
     // P1: Path Traversal 検出
     if (PATH_TRAVERSAL_PATTERN.test(dir)) {
       throw new Error("Security: Path traversal detected in output_dir");
     }
 
-    // 絶対パスに解決
-    const resolved = path.resolve(dir);
-
-    // 許可ディレクトリリストとの照合
-    const isAllowed = ALLOWED_BASE_DIRS.some((allowedDir) => {
-      const resolvedAllowed = path.resolve(allowedDir);
-      return resolved.startsWith(resolvedAllowed);
-    });
-
-    if (!isAllowed) {
-      throw new Error(
-        `Security: output_dir is outside allowed directories. ` +
-          `Allowed: ${ALLOWED_BASE_DIRS.join(", ")}`
-      );
+    // CO-R2-90 (3): 旧既定の共有 path（予測可能）は専用の一時ディレクトリ（mkdtemp、0o700）に置き換える。
+    // 実際の path は result.output_dir で返る
+    if (path.resolve(dir) === path.resolve(LEGACY_FRAME_DIR)) {
+      return createPrivateFrameDir();
     }
+
+    // 許可範囲（tmpdir / REFTRIX_FRAME_ROOT）との照合。境界は path.relative、symlink は解決後に判定
+    const resolved = resolveAllowedFrameDir(dir, () => new Error(OUTPUT_DIR_REJECTED_MESSAGE));
 
     // 末尾スラッシュを保証
     return resolved.endsWith("/") ? resolved : `${resolved}/`;

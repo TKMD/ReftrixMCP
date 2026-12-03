@@ -18,7 +18,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describe, it, expect, beforeEach } from "vitest";
+import { Worker } from "node:worker_threads";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import ts from "typescript";
 import {
   CssAnimationParser,
   type KeyframeStep,
@@ -93,6 +95,111 @@ function formatRedosRatioLine(m: RedosRatioMeasurement): string {
     ` scale=${m.scaleFactor} median_n_ms=${m.smallMedianMs.toFixed(3)}` +
     ` median_4n_ms=${m.largeMedianMs.toFixed(3)}`
   );
+}
+
+// =============================================================================
+// CO-R2-70: worker_threads isolation for regex timing tests
+// =============================================================================
+// A synchronous regex hang (catastrophic backtracking) blocks the whole vitest
+// worker, so no result is ever reported. Timing-sensitive regex tests therefore
+// run the real, transpiled parser source in a worker_thread and the main thread
+// terminate()s the worker after a bounded time. A hang becomes a deterministic
+// RED instead of a stuck CI job.
+// 同期 regex の hang は vitest worker 全体を止め結果が出ない。timing 系の test は
+// 実 source を transpile して worker_thread で走らせ、main が terminate() で
+// 有界時間に打ち切る。hang が job 停止でなく決定的な RED になる。
+
+const PARSER_SOURCE_PATH = path.resolve(
+  __dirname,
+  "../../../src/services/page/css-animation-parser.service.ts"
+);
+
+/** Worker body (CommonJS, runs the transpiled parser). / worker 本体。 */
+const REGEX_WORKER_BODY = `
+const { parentPort, workerData } = require("node:worker_threads");
+const mod = { exports: {} };
+new Function("module", "exports", "require", workerData.js)(mod, mod.exports, require);
+const parser = new mod.exports.CssAnimationParser();
+const median = (v) => [...v].sort((a, b) => a - b)[Math.floor(v.length / 2)];
+const timeOnce = (css, fn) => {
+  const start = performance.now();
+  const size = parser[fn || "extractStyleRules"](css).size;
+  return { ms: performance.now() - start, size };
+};
+const job = workerData.job;
+if (job.kind === "ratio") {
+  const small = job.smallCss, large = job.largeCss;
+  for (let i = 0; i < job.warmupRuns; i++) { timeOnce(small); timeOnce(large); }
+  const s = [], l = [];
+  let sizes = 0;
+  for (let i = 0; i < job.measuredRuns; i++) {
+    const a = timeOnce(small); const b = timeOnce(large);
+    s.push(a.ms); l.push(b.ms); sizes += a.size + b.size;
+  }
+  parentPort.postMessage({ smallMedianMs: median(s), largeMedianMs: median(l), sizes });
+} else {
+  parentPort.postMessage(job.inputs.map((i) => timeOnce(i.css, i.fn)));
+}
+`;
+
+let transpiledParser: string | undefined;
+function getTranspiledParser(): string {
+  transpiledParser ??= ts.transpileModule(fs.readFileSync(PARSER_SOURCE_PATH, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return transpiledParser;
+}
+
+/**
+ * Run a job in a worker and terminate() it after `timeoutMs`.
+ * Rejects with a clear message on timeout (the hang signal).
+ */
+async function runInRegexWorker<T>(job: unknown, timeoutMs: number): Promise<T> {
+  const worker = new Worker(REGEX_WORKER_BODY, {
+    eval: true,
+    workerData: { js: getTranspiledParser(), job },
+  });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`regex worker exceeded ${timeoutMs}ms (hang): terminated`)),
+        timeoutMs
+      );
+      worker.once("message", (m: T) => resolve(m));
+      worker.once("error", reject);
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    await worker.terminate();
+  }
+}
+
+interface RedosRawMedians {
+  smallMedianMs: number;
+  largeMedianMs: number;
+}
+
+/**
+ * Compute the ratio, log it ONCE through console.info in the formatRedosRatioLine
+ * shape (CO-R2-78 pins this call contract), and return the measurement.
+ * 比を計算し、formatRedosRatioLine の形で console.info に 1 回出力する。
+ */
+function logRedosRatio(
+  raw: RedosRawMedians,
+  baseLength: number,
+  scaleFactor: number
+): RedosRatioMeasurement {
+  const ratio = raw.largeMedianMs / Math.max(raw.smallMedianMs, 0.001);
+  const measurement: RedosRatioMeasurement = {
+    ratio,
+    baseLength,
+    scaleFactor,
+    smallMedianMs: raw.smallMedianMs,
+    largeMedianMs: raw.largeMedianMs,
+  };
+  console.info(formatRedosRatioLine(measurement));
+  return measurement;
 }
 
 describe("CssAnimationParser", () => {
@@ -790,15 +897,85 @@ describe("CssAnimationParser", () => {
         expect(declarations).toHaveLength(1);
         const literal = declarations[0]?.[1] ?? "";
         const bounds = [...literal.matchAll(/\{0,(\d+)\}/g)].map((m) => Number(m[1]));
-        // Selector bound 1000 == CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH;
-        // declaration-block bound 50000.
-        expect(bounds).toEqual([CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH, 50000]);
+        // CO-R2-68: both bounds come from CSS_PARSER_LIMITS (no test-side literal).
+        expect(bounds).toEqual([
+          CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH,
+          CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH,
+        ]);
         // No unbounded quantifier ({n,} included) may appear in the pattern.
         expect(literal).not.toMatch(/[*+]|\{\d+,\}/);
         // R61-M-01: bounds alone miss a bound-preserving exponential rewrite
-        // (e.g. duplicated alternation inside {0,1000}). Pin the whole literal.
-        // 上限を保った指数化 (alternation 重複等) は bounds では見えないため literal 全体を固定する。
-        expect(literal).toBe(String.raw`/([^@{}\s][^{]{0,1000})\{([^}]{0,50000})\}/g`);
+        // (e.g. duplicated alternation inside {0,1000}). Pin the whole literal,
+        // with the numeric bounds derived from the constants. The exact-literal
+        // pin coexists with the constants (a change of a constant must be
+        // matched by the regex literal, and vice versa).
+        // 上限を保った指数化は bounds では見えないため literal 全体を固定する。
+        // 数値は定数から導出し、定数と literal の同時変更を強制する。
+        expect(literal).toBe(
+          `/([^@{}\\s][^{]{0,${CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH}})\\{([^}]{0,${CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH}})\\}/y`
+        );
+      });
+
+      // CO-R2-70 (use-site pin): the declaration pin above fixes only
+      // `const ruleRegex = ...`. A second regex declared on another line with
+      // the exec call re-pointed would keep it GREEN. Pin the use site: in the
+      // extractStyleRules body there are exactly two regex-literal declarations
+      // (ruleRegex, declRegex) and exactly two .exec( calls, and no other
+      // regex-consuming call on the input.
+      // 使用箇所の pin: 宣言だけ固定しても、別行の第 2 regex に exec を付け替える
+      // 回避が通る。本体の regex literal 宣言と .exec( を固定する。
+      it("should pin the regex use sites inside extractStyleRules", () => {
+        const source = fs.readFileSync(PARSER_SOURCE_PATH, "utf8");
+        const start = source.indexOf("  extractStyleRules(css: string)");
+        const end = source.indexOf("// Utility Methods", start);
+        expect(start).toBeGreaterThan(-1);
+        expect(end).toBeGreaterThan(start);
+        // Strip comments so documentation text cannot satisfy or break the pin.
+        const body = source
+          .slice(start, end)
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/.*$/gm, "");
+
+        const declaredRegexes = [...body.matchAll(/const (\w+) = \/(?![/*]).+\/[a-z]*;/g)].map(
+          (m) => m[1]
+        );
+        expect(declaredRegexes).toEqual(["ruleRegex", "declRegex"]);
+
+        const execCalls = [...body.matchAll(/(\w+)\.exec\(([^)]*)\)/g)].map(
+          (m) => `${m[1]}.exec(${m[2]})`
+        );
+        expect(execCalls).toEqual(["ruleRegex.exec(css)", "declRegex.exec(declarations)"]);
+
+        // No other way to run a regex over the input.
+        expect(body).not.toMatch(/new RegExp|\.matchAll\(|\.match\(|\.replace\(|\.split\(/);
+      });
+
+      // CO-R2-78: pin the caller-side contract of the ratio log line. A
+      // mutation that drops console.info (M1) or swaps small / large medians
+      // (M6) must turn this RED. (Ordering relative to the assertion, M2, is
+      // not observable on the pass path.)
+      // ratio log 行の呼び出し側契約を pin する。console.info の削除 (M1) や
+      // small / large の取り違え (M6) で RED になる。
+      it("should call console.info once with the formatted ratio line", () => {
+        const spy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+        try {
+          const measurement = logRedosRatio({ smallMedianMs: 2, largeMedianMs: 9 }, 10_000, 4);
+
+          expect(measurement).toEqual({
+            ratio: 4.5,
+            baseLength: 10_000,
+            scaleFactor: 4,
+            smallMedianMs: 2,
+            largeMedianMs: 9,
+          });
+          expect(spy).toHaveBeenCalledTimes(1);
+          expect(spy).toHaveBeenCalledWith(formatRedosRatioLine(measurement));
+          expect(spy).toHaveBeenCalledWith(
+            `${REDOS_RATIO_LOG_PREFIX} ratio=4.50 n=10000 scale=4 median_n_ms=2.000 median_4n_ms=9.000`
+          );
+        } finally {
+          spy.mockRestore();
+        }
       });
 
       // R61-L-03: the ratio line is emitted on pass AND fail so main CI runs
@@ -831,61 +1008,40 @@ describe("CssAnimationParser", () => {
       //   between input sizes n and 4n. ReDoS detection only needs to tell
       //   linear from super-linear scaling, and the ratio is independent of
       //   absolute runner speed and of any env var.
-      it("should handle long declaration value without hanging", () => {
-        // Attack vector: a long declaration value with no closing brace forces
-        // ruleRegex to fail-and-retry at every start position (worst case).
-        const makeCss = (valueLength: number): string =>
-          `.button { background: ${"a".repeat(valueLength)};`;
-        // n と 4n はいずれも ruleRegex の宣言ブロック上限 (50000) 未満、かつ
-        // セレクタ上限 (1000) を十分に超えるため、同一の探索パスを通る。
-        // Both sizes stay below the 50000-char declaration bound and well above
-        // the 1000-char selector bound, so they exercise the same search path.
-        const baseLength = 10_000;
+      it("should scale linearly with the number of rules (n vs 4n ratio)", async () => {
+        // Workload: many well-formed rules, each with a long declaration value,
+        // so every rule goes through ruleRegex AND declRegex. (An unterminated
+        // value is now rejected by the linear pre-scan in O(1) per brace, so it
+        // cannot serve as a ratio workload any more; it is covered by the
+        // bounded-time stress test below.)
+        // 規則数 n と 4n の比。長い値を持つ正常な rule を並べ、ruleRegex と
+        // declRegex の両方を通す。未終端値は線形 pre-scan で即棄却されるため、
+        // 比の workload には使えない（下の有界時間 stress test が担当）。
+        const makeCss = (ruleCount: number): string =>
+          Array.from(
+            { length: ruleCount },
+            (_, i) => `.btn-${i} { background: ${"a".repeat(200)}; color: red; }`
+          ).join("\n");
+        const smallRules = 500;
         const scaleFactor = 4;
-        const smallCss = makeCss(baseLength);
-        const largeCss = makeCss(baseLength * scaleFactor);
-        expect(largeCss.length).toBeLessThan(50000);
+        const smallCss = makeCss(smallRules);
+        const largeCss = makeCss(smallRules * scaleFactor);
+        const baseLength = smallCss.length;
 
-        const timeOnce = (css: string): number => {
-          const start = performance.now();
-          const result = parser.extractStyleRules(css);
-          const elapsed = performance.now() - start;
-          // Unterminated rule -> no rule is extracted (functional contract).
-          expect(result.size).toBe(0);
-          return elapsed;
-        };
-        const median = (values: number[]): number => {
-          const sorted = [...values].sort((a, b) => a - b);
-          return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
-        };
-
-        // Warm-up: V8 irregexp の tier-up (interpreter -> native) と JIT を
-        // 計測前に済ませ、初回だけ遅い run が比を歪めないようにする。
-        // Warm-up so regexp tier-up / JIT happens before measurement.
-        const warmupRuns = 2;
-        for (let i = 0; i < warmupRuns; i++) {
-          timeOnce(smallCss);
-          timeOnce(largeCss);
-        }
-
-        // n と 4n を交互に計測し、runner の一時的な減速が両方に等しく効く
-        // ようにする。中央値で GC pause 等の外れ値を除く。
-        // Interleave n / 4n so transient runner slowdowns hit both sides;
-        // the median discards outliers such as GC pauses.
-        const measuredRuns = 5;
-        const smallTimes: number[] = [];
-        const largeTimes: number[] = [];
-        for (let i = 0; i < measuredRuns; i++) {
-          smallTimes.push(timeOnce(smallCss));
-          largeTimes.push(timeOnce(largeCss));
-        }
-        const smallMedianMs = median(smallTimes);
-        const largeMedianMs = median(largeTimes);
-        const ratio = largeMedianMs / Math.max(smallMedianMs, 0.001);
+        // CO-R2-70: measure inside a worker_thread that is terminate()d after a
+        // bounded time, so a catastrophic regression is a RED, not a hang.
+        // worker 内で計測し、有界時間で terminate() する。
+        const raw = await runInRegexWorker<RedosRawMedians & { sizes: number }>(
+          { kind: "ratio", smallCss, largeCss, warmupRuns: 2, measuredRuns: 5 },
+          45_000
+        );
+        // Functional contract: every rule is extracted (5 measured + 2 warm-up
+        // runs are not counted; sizes covers the 5 measured n / 4n pairs).
+        expect(raw.sizes).toBe(5 * (smallRules + smallRules * scaleFactor));
+        const { ratio, smallMedianMs, largeMedianMs } = logRedosRatio(raw, baseLength, scaleFactor);
 
         // 閾値 8 の根拠 / Rationale for the ratio threshold 8:
-        //   - 線形 O(L): 理論比は約 4.2 (末尾 1000 文字は探索が短いため 4 を
-        //     わずかに超える)。ローカル実測 3.5〜5.0、CPU 過負荷下で最大 ~5.8。
+        //   - 線形 O(L): 理論比は約 4 (旧 workload の実測 3.5〜5.0 を継承)。ローカル実測 3.5〜5.0、CPU 過負荷下で最大 ~5.8。
         //   - 二乗 O(L^2) の多項式バックトラック: 期待比 = 16 (mutation 実測 16.1)。
         //   - 指数バックトラック: 比は 16 を桁違いに超える (または完了しない)。
         //   8 = sqrt(4 * 16) は線形と二乗の対数中点。実測上の余裕は線形側で
@@ -904,12 +1060,6 @@ describe("CssAnimationParser", () => {
         const maxLinearRatio = 8;
         // Medians in the message keep a future failure diagnosable (TPA-R61-03).
         const timingDetail = `n=${smallMedianMs.toFixed(1)}ms 4n=${largeMedianMs.toFixed(1)}ms`;
-        // R61-L-03: record the ratio BEFORE the assertion so it is printed on
-        // pass and fail alike (main CI first-3-run record). No effect on the verdict.
-        // R61-L-03: 判定の前に出力し、pass / fail どちらでも比が残るようにする。
-        console.info(
-          formatRedosRatioLine({ ratio, baseLength, scaleFactor, smallMedianMs, largeMedianMs })
-        );
         expect(ratio, timingDetail).toBeLessThan(maxLinearRatio);
 
         // Hang backstop only (NOT the detection criterion): catches a linear
@@ -917,6 +1067,281 @@ describe("CssAnimationParser", () => {
         // ローカル ~0.1 s / CI 推定 ~0.7 s に対し約 7 倍の余裕を持つ backstop。
         const hangBackstopMs = 5000;
         expect(largeMedianMs, timingDetail).toBeLessThan(hangBackstopMs);
+      });
+
+      // CO-R2-65: a few MB of crawled CSS must not block the event loop. Before
+      // the fix a 5 MB unterminated declaration took ~9 s (linear with a large
+      // constant: every start position rescans up to 1000 chars for a "{").
+      // Run in a worker with a hard timeout; the per-input budget is a hang
+      // backstop with a ~50x margin over the fixed implementation.
+      // 数 MB の未終端 CSS でイベントループを止めない。修正前は 5 MB で約 9 秒。
+      it("should reject adversarial multi-MB CSS in bounded time", async () => {
+        const MB5 = CSS_PARSER_LIMITS.MAX_CSS_SIZE;
+        const inputs = [
+          // unterminated declaration (the measured 9 s case)
+          `.button { background: ${"a".repeat(MB5 - 100)};`,
+          // no brace at all
+          "a".repeat(MB5),
+          // opening braces only
+          "{".repeat(MB5),
+          // a closing brace only at the very end, after many opening braces
+          `${"a{".repeat(MB5 / 4)}}`,
+          // many blocks that are each longer than the declaration-block bound
+          `${`a{${"x".repeat(CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH + 10)}`.repeat(90)}}`,
+          // many valid blocks whose value is one long word run without ":"
+          // (declRegex worst case: ~1 s per block before the lookbehind guard)
+          `.a{c:${"b".repeat(CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH - 10)}}`.repeat(95),
+        ];
+        for (const css of inputs) expect(css.length).toBeLessThanOrEqual(MB5);
+
+        const results = await runInRegexWorker<Array<{ ms: number; size: number }>>(
+          { kind: "stress", inputs: inputs.map((css) => ({ fn: "extractStyleRules", css })) },
+          30_000
+        );
+
+        const hangBackstopMs = 1500;
+        results.forEach((r, i) => {
+          expect(r.ms, `input #${i}`).toBeLessThan(hangBackstopMs);
+        });
+        // Functional contract: none of these contains a well-formed rule,
+        // except the "a{" x N + "}" case which closes only the last block.
+        expect(results.map((r) => r.size)).toEqual([0, 0, 0, 1, 0, 1]);
+      });
+
+      // H-1 (SEC audit of this PR, pre-existing): parseKeyframes was quadratic on
+      // the same untrusted CSS. stepRegex `[\d.]+%` rescanned a digit run from
+      // every start position (8 s at 0.25 MB, 34 s at 1 MB, x10 with 10-deep
+      // nesting) and the keyframe style regex had the declRegex shape (28.8 s at
+      // 5 MB). Same worker isolation and hang backstop as above.
+      // H-1: parseKeyframes も同じ入力で二乗だった。同じ worker 隔離で固定する。
+      it("should parse adversarial keyframes in bounded time", async () => {
+        const cap = CSS_PARSER_LIMITS.MAX_KEYFRAME_CONTENT_LENGTH;
+        const inputs = [
+          // digit run after "@keyframes k{" (stepRegex worst case)
+          `@keyframes k{${"1".repeat(cap - 20)}}`.repeat(5),
+          // the same digit run, keyframes nested 10 deep
+          `${"@keyframes k{".repeat(10)}${"1".repeat(cap - 100)}${"}".repeat(10)}`.repeat(5),
+          // long word in a keyframe style block (style regex worst case):
+          // 4 steps x 9990 chars fill one keyframes body, repeated to ~4 MB
+          `@keyframes k{${"from{".concat("x".repeat(9990), "}").repeat(4)}}`.repeat(100),
+        ];
+        for (const css of inputs)
+          expect(css.length).toBeLessThanOrEqual(CSS_PARSER_LIMITS.MAX_CSS_SIZE);
+
+        const results = await runInRegexWorker<Array<{ ms: number; size: number }>>(
+          { kind: "stress", inputs: inputs.map((css) => ({ fn: "parseKeyframes", css })) },
+          30_000
+        );
+
+        results.forEach((r, i) => {
+          expect(r.ms, `input #${i}`).toBeLessThan(1500);
+        });
+        // One animation name ("k") in every input.
+        expect(results.map((r) => r.size)).toEqual([1, 1, 1]);
+      });
+
+      // L-1: what the declRegex lookbehind changes, stated exactly. When the cut
+      // at MAX_PROPERTY_VALUE_LENGTH falls inside a run of name characters, no
+      // declaration starts in the rest of that run. After a cut at whitespace
+      // the rest is still re-read.
+      // lookbehind が変える範囲。上限の切れ目が名前文字の連続の途中なら、その連続の
+      // 残りから宣言は始まらない。空白で切れた場合は残りも読み直される。
+      it("should not start a declaration inside a name run left after the value cap", () => {
+        const limit = CSS_PARSER_LIMITS.MAX_PROPERTY_VALUE_LENGTH;
+        const insideRun = parser.extractStyleRules(`.a{p:${"x".repeat(limit)}yy:1}`).get(".a");
+        expect(insideRun).toEqual({ p: "x".repeat(limit) });
+
+        const afterSpace = parser.extractStyleRules(`.a{p:${"x".repeat(limit - 1)} y:1}`).get(".a");
+        expect(afterSpace).toEqual({ p: "x".repeat(limit - 1), y: "1" });
+      });
+
+      // CO-R2-66: reach declRegex with a long unterminated value. The earlier
+      // test only produced result.size 0, so declRegex never ran. Here the rule
+      // is well-formed (ruleRegex matches) and the value has no ";" and exceeds
+      // MAX_PROPERTY_VALUE_LENGTH, so declRegex's [^;]{1,10000} is what bounds it.
+      // 長い未終端値で declRegex に到達させる (旧 test は size 0 で未到達)。
+      it("should reach declRegex and bound a long unterminated declaration value", async () => {
+        const limit = CSS_PARSER_LIMITS.MAX_PROPERTY_VALUE_LENGTH;
+        const css = `.a { color: ${"b".repeat(limit * 3)} }`;
+        expect(css.length).toBeLessThan(CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH);
+
+        const [r] = await runInRegexWorker<Array<{ ms: number; size: number }>>(
+          { kind: "stress", inputs: [{ fn: "extractStyleRules", css }] },
+          30_000
+        );
+        expect(r?.size).toBe(1);
+        expect(r?.ms).toBeLessThan(1500);
+
+        // Functional: the value was captured by declRegex and truncated to the limit.
+        const result = parser.extractStyleRules(css);
+        const color = result.get(".a")?.color;
+        expect(color).toBeDefined();
+        expect(color?.length).toBe(limit);
+      });
+
+      // CO-R2-65: the linear pre-scan must not change results. Differential
+      // test against the original every-start-position regex scan, on seeded
+      // random inputs plus the selector / block length edges.
+      // 線形 pre-scan は結果を変えてはならない。元の全位置 regex 走査との差分 test。
+      it("should return the same rules as the original full regex scan", () => {
+        // The reference keeps the original every-start-position ruleRegex scan.
+        // Its declaration regex is aligned with the new one (lookbehind): the
+        // lookbehind itself is covered by the L-1 test and the keyframes
+        // differential below; this test isolates the scan change.
+        // reference は元の全位置走査。宣言 regex は新しい形（lookbehind 付き）に揃え、
+        // この test では走査の変更だけを切り出す。
+        const reference = (css: string): Map<string, Record<string, string>> => {
+          const out = new Map<string, Record<string, string>>();
+          const ruleRegex = /([^@{}\s][^{]{0,1000})\{([^}]{0,50000})\}/g;
+          let m: RegExpExecArray | null;
+          while ((m = ruleRegex.exec(css)) !== null) {
+            const selector = (m[1] ?? "").trim();
+            const declarations = m[2];
+            if (!m[1] || !declarations) continue;
+            if (selector.length > CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH) continue;
+            if (/^\d+%|^from|^to/.test(selector)) continue;
+            const styles: Record<string, string> = {};
+            const declRegex = /(?<![\w-])([\w-]+)\s*:\s*([^;]{1,10000});?/g;
+            let d: RegExpExecArray | null;
+            while ((d = declRegex.exec(declarations)) !== null) {
+              if (d[1] && d[2]) styles[d[1].trim()] = d[2].slice(0, 10000).trim();
+            }
+            out.set(selector, styles);
+          }
+          return out;
+        };
+        const asObject = (r: Map<string, Record<string, string>>): unknown =>
+          JSON.stringify([...r.entries()]);
+
+        // Seeded LCG: deterministic across runs.
+        let seed = 20261109;
+        const rand = (n: number): number => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed % n;
+        };
+        const alphabet = [
+          "a",
+          "b",
+          ".x",
+          "{",
+          "}",
+          "@",
+          " ",
+          "\n",
+          "\t",
+          "-",
+          "--v",
+          ";",
+          ":",
+          "color:red;",
+          "to",
+          "50%",
+          "/* c */",
+          "/* { } ; */",
+          "@keyframes k{0%{a:b}100%{a:c}}",
+          "@keyframes k { from { opacity: 0 } to { opacity: 1 } }",
+          "animation: k 1s cubic-bezier(0.1, 0.2, 0.3, 0.4) infinite, j 2s steps(4, end);",
+          "transition: opacity .3s ease-in, transform 1s cubic-bezier(0,0,1,1);",
+          "(",
+          ")",
+          ",",
+        ];
+        for (let i = 0; i < 1000; i++) {
+          const len = rand(40);
+          let css = "";
+          for (let j = 0; j < len; j++) css += alphabet[rand(alphabet.length)];
+          expect(asObject(parser.extractStyleRules(css)), JSON.stringify(css)).toBe(
+            asObject(reference(css))
+          );
+        }
+
+        // Length edges around the selector bound (990 / 1000 / 1001 pad tokens
+        // with several prefixes) and around the block bound.
+        const sel = CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH;
+        const blk = CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH;
+        const edges: string[] = [
+          `${"s".repeat(sel + 2)}{a:b}`,
+          `  ${"s".repeat(sel)}{a:b}`,
+          `x{${"a:b;".repeat(blk / 4)}}`,
+          `x{${"a".repeat(blk)}}`,
+          `x{${"a".repeat(blk + 1)}} y{c:d}`,
+          `@media x{ .a{b:c} } .d{e:f}`,
+          `x{a:b} } {{ y{c:d}`,
+        ];
+        for (const pad of [sel - 10, sel, sel + 1]) {
+          for (const prefix of ["", " ", "x ", "@media ", "}", "{", "/* c */ ", "-"]) {
+            edges.push(
+              `${prefix}${"s".repeat(pad)}{a:b}`,
+              `${prefix}${"s".repeat(pad)} {a:b} .z{c:d}`,
+              `${prefix}${"s".repeat(pad)}{a:b}@keyframes k{0%{a:b}}`
+            );
+          }
+        }
+        for (const css of edges) {
+          expect(asObject(parser.extractStyleRules(css)), css.slice(0, 40)).toBe(
+            asObject(reference(css))
+          );
+        }
+      });
+
+      // H-1: the keyframes lookbehinds must not change results either.
+      // Differential against the original (lookbehind-free) step / style regexes.
+      // H-1: keyframes の lookbehind も結果を変えない。元の regex との差分 test。
+      it("should return the same keyframe steps as the original regexes", () => {
+        const reference = (content: string): string => {
+          const stepRegex = /([\d.]+%|from|to)\s*\{([^}]{0,10000})\}/g;
+          const out: Array<{ offset: number; styles: Record<string, string> }> = [];
+          let m: RegExpExecArray | null;
+          while ((m = stepRegex.exec(content)) !== null) {
+            if (!m[1] || !m[2]) continue;
+            const offset = m[1] === "from" ? 0 : m[1] === "to" ? 100 : parseFloat(m[1]);
+            const styles: Record<string, string> = {};
+            const styleRegex = /([\w-]+)\s*:\s*([^;]{1,10000});?/g;
+            let d: RegExpExecArray | null;
+            while ((d = styleRegex.exec(m[2])) !== null) {
+              if (d[1] && d[2]) styles[d[1].trim()] = d[2].slice(0, 10000).trim();
+            }
+            out.push({ offset, styles });
+          }
+          return JSON.stringify(out.sort((a, b) => a.offset - b.offset));
+        };
+
+        let seed = 20261110;
+        const rand = (n: number): number => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed % n;
+        };
+        const alphabet = [
+          "1",
+          ".",
+          "%",
+          "{",
+          "}",
+          "from",
+          "to",
+          " ",
+          "\t",
+          "a",
+          "o",
+          "fr",
+          "-",
+          "0%{a:b}",
+          "100%{opacity:1;transform:scale(1, 2)}",
+          "x:1;",
+          ".to{",
+          "/* c */",
+          ",",
+          "(",
+          ")",
+        ];
+        for (let i = 0; i < 2000; i++) {
+          const len = rand(30);
+          let content = "";
+          for (let j = 0; j < len; j++) content += alphabet[rand(alphabet.length)];
+          expect(JSON.stringify(parser.parseKeyframeSteps(content)), JSON.stringify(content)).toBe(
+            reference(content)
+          );
+        }
       });
 
       it("should reject CSS exceeding size limit", () => {

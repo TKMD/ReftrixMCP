@@ -12,8 +12,9 @@
  * @module tools/page/handlers/js-animation-handler
  */
 
+import { newLeasedContext } from "../../../services/shared-browser-manager";
 import { browserUserAgent } from "../../../utils/browser-user-agent";
-import type { Browser } from "playwright";
+import type { Browser, BrowserContext } from "playwright";
 import { logger, isDevelopment } from "../../../utils/logger";
 import { sanitizeErrorMessage } from "../../../utils/sanitize-error";
 import { getJSAnimationDetectorService } from "../../motion/di-factories";
@@ -37,6 +38,15 @@ import type {
   ThreeJSSceneData,
 } from "./types";
 import { launchChromium } from "../../../utils/launch-chromium";
+import { isBrowserLaunchFailedError } from "../../../utils/browser-launch-error";
+import { installLiveMotionHook } from "../../../services/motion/live-motion-capture";
+import {
+  abortSignalOf,
+  isMotionAbortedError,
+  onMotionAbort,
+  rethrowIfMotionAborted,
+  throwIfMotionAborted,
+} from "../../../services/motion/motion-abort";
 
 // =====================================================
 // JSON サイズ制限定数
@@ -637,12 +647,14 @@ function convertToEmbeddingFormat(
  * @param prisma - Prismaクライアント
  * @param patterns - パターン配列（ID付き）
  * @param embeddingService - Embedding生成サービス（オプション）
+ * @param abortSignal - 中断の信号。abort されたら次の行を保存しない / Abort signal; no further row is saved once aborted
  * @returns 生成されたEmbedding数
  */
 export async function saveJSAnimationEmbeddings(
   prisma: IPageAnalyzePrismaClient,
   patterns: Array<{ pattern: JSAnimationPatternCreateData; id: string }>,
-  embeddingService?: IEmbeddingService
+  embeddingService?: IEmbeddingService,
+  abortSignal?: AbortSignal
 ): Promise<number> {
   if (patterns.length === 0) {
     if (isDevelopment()) {
@@ -670,6 +682,8 @@ export async function saveJSAnimationEmbeddings(
     // DBに保存（upsert）
     let savedCount = 0;
     for (let i = 0; i < embeddingResults.length; i++) {
+      // 中断されたら残りを保存しない（1 行ごとに確かめる）/ Stop saving once aborted (checked per row)
+      throwIfMotionAborted(abortSignal);
       const embeddingResult = embeddingResults[i];
       const patternId = patterns[i]?.id;
 
@@ -722,6 +736,8 @@ export async function saveJSAnimationEmbeddings(
 
     return savedCount;
   } catch (error) {
+    // 中断は保存の失敗として記録しない / An abort is not logged as a save failure
+    rethrowIfMotionAborted(error);
     logger.warn("[js-animation-handler] Failed to generate/save embeddings", {
       error: (error as Error).message,
     });
@@ -742,7 +758,12 @@ export async function saveJSAnimationPatternsWithEmbeddings(
   prisma: IPageAnalyzePrismaClient,
   patterns: JSAnimationPatternCreateData[],
   webPageId?: string,
-  options?: { generateEmbedding?: boolean; embeddingService?: IEmbeddingService }
+  options?: {
+    generateEmbedding?: boolean;
+    embeddingService?: IEmbeddingService;
+    /** 中断の信号。abort されたら Embedding を作らない / Abort signal; no embedding once aborted */
+    abortSignal?: AbortSignal | undefined;
+  }
 ): Promise<{ savedPatternCount: number; embeddingCount: number }> {
   if (patterns.length === 0) {
     return { savedPatternCount: 0, embeddingCount: 0 };
@@ -757,6 +778,10 @@ export async function saveJSAnimationPatternsWithEmbeddings(
   if (!shouldGenerateEmbedding || savedPatternCount === 0) {
     return { savedPatternCount, embeddingCount: 0 };
   }
+
+  // 中断されたら Embedding を作らない（パターンの保存の後で確かめる）
+  // Do not generate embeddings once aborted (checked after the pattern save)
+  throwIfMotionAborted(options);
 
   // 3. 保存されたパターンのIDを取得
   if (!webPageId) {
@@ -798,7 +823,8 @@ export async function saveJSAnimationPatternsWithEmbeddings(
     const embeddingCount = await saveJSAnimationEmbeddings(
       prisma,
       patternsWithIds,
-      options?.embeddingService
+      options?.embeddingService,
+      abortSignalOf(options)
     );
 
     if (isDevelopment()) {
@@ -809,6 +835,8 @@ export async function saveJSAnimationPatternsWithEmbeddings(
 
     return { savedPatternCount, embeddingCount };
   } catch (error) {
+    // 中断は握りつぶさず呼び出し元へ投げ直す / Rethrow an abort to the caller instead of swallowing it
+    rethrowIfMotionAborted(error);
     logger.warn("[js-animation-handler] Embedding generation error", {
       error: (error as Error).message,
     });
@@ -890,6 +918,10 @@ export interface JSAnimationContext {
  * @param enabled - JS検出を有効にするか（デフォルト: true）
  * @param options - JSアニメーションオプション
  * @param dbContext - DB保存コンテキスト（prisma, webPageId）
+ * @param sharedBrowser - 共有ブラウザ（無ければ専用ブラウザを起動）
+ * @param abortSignal - Phase 2 の締め切りで abort される信号。abort されたら context（専用ブラウザなら
+ *   ブラウザも）を閉じ、保存・Embedding の各段の前で止まる / Aborted at the Phase 2 deadline: closes the
+ *   context (and a dedicated browser) and stops before each save / embedding step
  * @returns JSアニメーション検出結果
  */
 export async function executeJSAnimationMode(
@@ -897,7 +929,8 @@ export async function executeJSAnimationMode(
   enabled?: boolean,
   options?: JSAnimationOptions,
   dbContext?: JSAnimationContext,
-  sharedBrowser?: Browser
+  sharedBrowser?: Browser,
+  abortSignal?: AbortSignal
 ): Promise<JSAnimationModeResult> {
   const result: JSAnimationModeResult = {};
 
@@ -938,9 +971,19 @@ export async function executeJSAnimationMode(
 
   const startTime = Date.now();
   let browser: Browser | null = null;
+  // 共有ブラウザでは context を必ず閉じる（貸し出しが戻る。閉じないと上限を占有し続ける、ADR-0058 Amendment 3）
+  // Always close the context on a shared browser (it returns the lease; leaking it would hold the cap forever)
+  let context: BrowserContext | null = null;
   const usingSharedBrowser = !!sharedBrowser;
+  // 中断されたら context を閉じ、専用ブラウザなら閉じる（返らない evaluate も止まる）。共有ブラウザは
+  // 閉じない（呼び出し元が管理）。/ On abort close the context, and the browser when it is dedicated
+  // (this also stops a hung evaluate); the shared browser is left to its owner.
+  const stopWatchingAbort = onMotionAbort(abortSignal, () => {
+    closeOnMotionAbort(context, usingSharedBrowser ? null : browser);
+  });
 
   try {
+    throwIfMotionAborted(abortSignal);
     // 共有ブラウザが提供されている場合はそれを使用、なければ新規起動
     if (sharedBrowser) {
       browser = sharedBrowser;
@@ -952,18 +995,14 @@ export async function executeJSAnimationMode(
       // ブラウザ起動
       browser = await launchChromium({
         headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-accelerated-2d-canvas",
-          "--disable-gpu",
-        ],
+        args: ["--disable-dev-shm-usage", "--disable-accelerated-2d-canvas", "--disable-gpu"],
       });
     }
+    // 起動中に中断されていたら、ここで止める（finally で閉じる）/ Aborted during launch: stop here (finally closes it)
+    throwIfMotionAborted(abortSignal);
 
     // コンテキストとページ作成
-    const context = await browser.newContext({
+    context = await newLeasedContext(browser, {
       viewport: {
         width: JS_ANIMATION_DEFAULTS.VIEWPORT_WIDTH,
         height: JS_ANIMATION_DEFAULTS.VIEWPORT_HEIGHT,
@@ -971,6 +1010,10 @@ export async function executeJSAnimationMode(
       userAgent: browserUserAgent(browser),
       ignoreHTTPSErrors: true,
     });
+    // WebGL の判定は live-motion hook の記録を読むので、ページを開く前に入れる（ADR-0057）
+    // WebGL checks read the live-motion hook record, so install it before opening the page (ADR-0057)
+    throwIfMotionAborted(abortSignal);
+    await installLiveMotionHook(context);
     const page = await context.newPage();
 
     // ページ遷移（WebGL/3Dサイト対応: domcontentloadedで待機）
@@ -997,6 +1040,7 @@ export async function executeJSAnimationMode(
 
     // 検出サービスのクリーンアップ（ブラウザクリーンアップはfinallyで行う）
     await detector.cleanup();
+    throwIfMotionAborted(abortSignal);
 
     // 検出されたライブラリのリスト作成
     const detectedLibraries: string[] = [];
@@ -1097,6 +1141,12 @@ export async function executeJSAnimationMode(
     const shouldGenerateEmbedding =
       options?.generateEmbedding ?? JS_ANIMATION_DEFAULTS.GENERATE_EMBEDDING;
 
+    // 保存を始める前に中断されていれば保存しない。すでに始まった保存（パターンの transaction、
+    // Embedding の生成）は終わり、作られなかった Embedding は後で backfill が埋める。
+    // Not saved when aborted before the save starts; a save already in progress (the pattern
+    // transaction, the embedding generation) completes and missing embeddings are filled later
+    // by the backfill.
+    throwIfMotionAborted(abortSignal);
     if (shouldSaveToDb && dbContext?.prisma) {
       try {
         const patterns = mapJSAnimationResultToPatterns(
@@ -1109,8 +1159,10 @@ export async function executeJSAnimationMode(
         const embeddingOptions: {
           generateEmbedding?: boolean;
           embeddingService?: IEmbeddingService;
+          abortSignal?: AbortSignal | undefined;
         } = {
           generateEmbedding: shouldGenerateEmbedding,
+          abortSignal,
         };
         if (options?.embeddingService) {
           embeddingOptions.embeddingService = options.embeddingService;
@@ -1134,6 +1186,9 @@ export async function executeJSAnimationMode(
           });
         }
       } catch (dbError) {
+        // 中断は DB 保存の失敗ではない（外の catch が中断として返す）
+        // An abort is not a DB save failure (the outer catch reports it as an abort)
+        rethrowIfMotionAborted(dbError);
         // DB保存エラーは検出結果には影響させない（警告のみ）
         logger.warn("[js-animation-handler] Failed to save patterns to DB, continuing", {
           error: dbError instanceof Error ? dbError.message : "Unknown error",
@@ -1151,6 +1206,9 @@ export async function executeJSAnimationMode(
         );
       }
     }
+
+    // 保存の途中で中断されたら、結果を返さず失敗にする / Aborted during the save: fail instead of returning the result
+    throwIfMotionAborted(abortSignal);
 
     if (isDevelopment()) {
       logger.info("[js-animation-handler] JS animation detection completed", {
@@ -1171,27 +1229,7 @@ export async function executeJSAnimationMode(
     const processingTimeMs = Date.now() - startTime;
 
     // エラーの種類に応じたエラーコードを決定
-    let errorCode = "JS_ANIMATION_DETECTION_ERROR";
-    let hint: string | undefined;
-
-    if (errorMessage.includes("timeout") || errorMessage.includes("Timeout")) {
-      errorCode = "JS_ANIMATION_TIMEOUT";
-      hint =
-        "Consider using motionOptions.js_animation_options.waitTime with a lower value, or set detect_js_animations: false for WebGL/3D sites";
-    } else if (errorMessage.includes("net::ERR_") || errorMessage.includes("Navigation")) {
-      errorCode = "JS_ANIMATION_NETWORK_ERROR";
-    } else if (errorMessage.includes("CDP") || errorMessage.includes("Protocol")) {
-      errorCode = "JS_ANIMATION_CDP_ERROR";
-      hint = "CDP connection failed. The page may have heavy JavaScript or WebGL content";
-    } else if (
-      errorMessage.includes("chromium") ||
-      errorMessage.includes("browser") ||
-      errorMessage.includes("Browser")
-    ) {
-      errorCode = "JS_ANIMATION_BROWSER_ERROR";
-      hint =
-        "For WebGL/3D sites, consider using layoutOptions.disableWebGL: true or motionOptions.detect_js_animations: false";
-    }
+    const { errorCode, hint } = classifyJsAnimationError(error, errorMessage);
 
     // 全環境でエラーログを出力（isDevelopmentガードなし）
     logger.warn("[js-animation-handler] JS animation detection failed", {
@@ -1210,9 +1248,75 @@ export async function executeJSAnimationMode(
       },
     };
   } finally {
+    stopWatchingAbort();
+    await closeContextQuietly(context);
     // 共有ブラウザの場合はブラウザを閉じない（呼び出し元が管理）
     if (browser && !usingSharedBrowser) {
       await browser.close().catch(() => {});
     }
   }
+}
+
+/**
+ * 中断されたときに context と専用ブラウザを閉じる（待たない。失敗は握りつぶす）。
+ * Closes the context and the dedicated browser on abort (not awaited; failures swallowed).
+ */
+function closeOnMotionAbort(context: BrowserContext | null, browser: Browser | null): void {
+  void closeContextQuietly(context);
+  browser?.close().catch(() => {});
+}
+
+/** context を閉じる（無ければ何もしない。失敗は握りつぶす）/ Close the context (no-op when absent; failures swallowed) */
+async function closeContextQuietly(context: BrowserContext | null): Promise<void> {
+  if (context === null) return;
+  try {
+    await context.close();
+  } catch {
+    // 閉じる失敗は無視する / ignore a failure to close
+  }
+}
+
+/** 失敗の分類規則（上から順に評価）/ Classification rules, evaluated in order */
+const JS_ANIMATION_ERROR_RULES: ReadonlyArray<{
+  needles: readonly string[];
+  typed?: (error: unknown) => boolean;
+  errorCode: string;
+  hint?: string;
+}> = [
+  // Phase 2 の締め切りで中断された（失敗ではない）/ Aborted at the Phase 2 deadline (not a failure)
+  { needles: [], typed: isMotionAbortedError, errorCode: "JS_ANIMATION_ABORTED" },
+  {
+    needles: ["timeout", "Timeout"],
+    errorCode: "JS_ANIMATION_TIMEOUT",
+    hint: "Consider using motionOptions.js_animation_options.waitTime with a lower value, or set detect_js_animations: false for WebGL/3D sites",
+  },
+  { needles: ["net::ERR_", "Navigation"], errorCode: "JS_ANIMATION_NETWORK_ERROR" },
+  {
+    needles: ["CDP", "Protocol"],
+    errorCode: "JS_ANIMATION_CDP_ERROR",
+    hint: "CDP connection failed. The page may have heavy JavaScript or WebGL content",
+  },
+  {
+    needles: ["chromium", "browser", "Browser"],
+    typed: isBrowserLaunchFailedError,
+    errorCode: "JS_ANIMATION_BROWSER_ERROR",
+    hint: "For WebGL/3D sites, consider using layoutOptions.disableWebGL: true or motionOptions.detect_js_animations: false",
+  },
+];
+
+/**
+ * JS アニメーション検出の失敗をエラーコードとヒントに分類する。
+ * Classify a JS animation detection failure into an error code and a hint.
+ */
+function classifyJsAnimationError(
+  error: unknown,
+  errorMessage: string
+): { errorCode: string; hint: string | undefined } {
+  const rule = JS_ANIMATION_ERROR_RULES.find(
+    (r) => r.typed?.(error) === true || r.needles.some((n) => errorMessage.includes(n))
+  );
+  return {
+    errorCode: rule?.errorCode ?? "JS_ANIMATION_DETECTION_ERROR",
+    hint: rule?.hint,
+  };
 }

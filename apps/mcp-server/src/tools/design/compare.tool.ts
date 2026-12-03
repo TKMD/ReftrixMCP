@@ -20,6 +20,7 @@
  * @module tools/design/compare.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { z } from "zod";
 import { logger } from "../../utils/logger";
 import { sanitizeErrorMessage } from "../../utils/sanitize-error";
@@ -224,7 +225,9 @@ export const designCompareToolDefinition = {
   name: "design.compare",
   description:
     "2-5件のWebページをレイアウト・視覚・品質・カラーの4軸で比較し、ペアワイズ類似度スコア（0-1）を算出します。include_detailsで共通パターンと差分ポイントも取得可能。" +
-    " / Compare 2-5 web pages across layout, visual, quality, and color dimensions. Returns pairwise similarity scores (0-1). Set include_details for common patterns and key differences.",
+    " / Compare 2-5 web pages across layout, visual, quality, and color dimensions. Returns pairwise similarity scores (0-1). Set include_details for common patterns and key differences." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Design Compare",
     readOnlyHint: true,

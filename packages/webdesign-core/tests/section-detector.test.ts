@@ -2096,15 +2096,16 @@ describe("SectionDetector", () => {
     `);
 
     describe("Generic ID Pattern Detection", () => {
-      it('should detect section with id="stories" as gallery type', async () => {
+      it('should detect section with id="stories" as stories type', async () => {
         const detector = new SectionDetector();
         const sections = await detector.detect(AX1_VC_HTML);
 
         // #stories セクションを検出できること
         const storiesSection = sections.find((s) => s.element.id === "stories");
         expect(storiesSection).toBeDefined();
-        // 画像が4枚以上あるのでgalleryとして検出されるべき
-        expect(storiesSection?.type).toBe("gallery");
+        // ADR-0056 Amendment 2: id・クラスの語は画像の枚数より先に見る（挙動の変更: 旧 gallery）
+        // Class / id words come before the image count (behaviour change: was gallery)
+        expect(storiesSection?.type).toBe("stories");
       });
 
       it('should detect section with id="research" as research or cta type', async () => {

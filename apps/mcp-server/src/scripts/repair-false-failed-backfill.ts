@@ -119,6 +119,25 @@ function parseArgs(argv: string[]): CliArgs {
  * Fetches candidate rows: `failed` status with retry count below the cap.
  * Rows with `embeddingBackfillRetryCount >= 5` are intentionally failed and
  * are excluded.
+ *
+ * 前提 / Assumption: 「`failed` で retry < 5 = 意図した failed ではない」という判定は、
+ * 2026-11-25 から解析の開始時に retry 回数を 0 に戻すようになったため、前の解析の
+ * `failed` が残ったまま、新しい解析が Phase 5 の状態を書く前に失敗した行（回数は 0）にも
+ * 当てはまる。そうした行も SSOT helper で残りが 0 件なら `completed` に直る（DB が完全なら
+ * 正しい）。残りがあれば `stillFailed` に数えられ、書き換えない。retry ≥ 5 の行（以前の
+ * 解析で上限に達した行を含む）はここでは扱わない。
+ * The "`failed` with retry < 5 is not an intentional failure" rule also matches,
+ * since the run-start reset of 2026-11-25, rows whose earlier `failed` survived
+ * while a new analysis failed before its Phase 5 status write (count 0). Such rows
+ * are corrected to `completed` only when the SSOT helper finds nothing pending
+ * (correct when the DB is complete); otherwise they are counted as `stillFailed`
+ * and left alone. Rows with retry >= 5 (including rows that hit the cap in earlier
+ * analyses) are out of scope here.
+ *
+ * retry ≥ 5 の `failed` + `supervisor_restart_orphan` の行と、失敗理由・失敗時刻が残った
+ * `completed` の行は `repair-stale-backfill-rows.ts` が扱う。
+ * Capped `failed` + `supervisor_restart_orphan` rows and `completed` rows that kept a
+ * failure reason or time are handled by `repair-stale-backfill-rows.ts`.
  */
 async function fetchFalseFailedCandidates(
   limit: number

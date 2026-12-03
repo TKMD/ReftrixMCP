@@ -5,42 +5,44 @@
  * Standing Regression Suite — schema-enum-sync domain
  *
  * INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006 (Plan v3 T3-Backfill V1 Wave 2):
- *   `EMBEDDING_BACKFILL_FAILURE_REASONS` 12-element SSOT array (NEW V1) と
+ *   `EMBEDDING_BACKFILL_FAILURE_REASONS` 13-element SSOT array (12 in V1 + job_exception 2026-11-10) と
  *   `classifyFailureReasonPolicy()` Strategy dispatcher の exhaustive switch
  *   が完全一致することを保証する (cross-cutting AST 検証)。
  *
  *   - **T1 Canonical (SSOT)**: `src/queues/embedding-backfill-queue.ts` の
- *     `EMBEDDING_BACKFILL_FAILURE_REASONS` const 配列 (12 値)
+ *     `EMBEDDING_BACKFILL_FAILURE_REASONS` const 配列 (13 値)
  *   - **Exhaustive switch**: `src/utils/embedding-backfill-failure-reason-helpers.ts`
- *     の `classifyFailureReasonPolicy()` は 12 値を全網羅 (compile-time `never`
+ *     の `classifyFailureReasonPolicy()` は 13 値を全網羅 (compile-time `never`
  *     check と併用した 2 重防御)
  *   - **Zod 同期**: `EmbeddingBackfillFailureReasonSchema` は SSOT 配列を
  *     `z.enum()` factory に渡すことで派生 (runtime drift 防止)
  *
  * INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006 (Plan v3 T3-Backfill V1 Wave 2):
- *   Asserts the 12-element `EMBEDDING_BACKFILL_FAILURE_REASONS` SSOT array
+ *   Asserts the 13-element `EMBEDDING_BACKFILL_FAILURE_REASONS` SSOT array
  *   (NEW in V1) and the `classifyFailureReasonPolicy()` Strategy dispatcher
  *   exhaustive switch are in perfect sync (cross-cutting AST verification).
  *
  * @see Plan v3 T3-Backfill V1 §3.1 axis B / §4.1 INV-006
- * @see ADR-0007 Amendment 1 §A1.2.3 (12-element enum SSOT)
+ * @see ADR-0007 Amendment 1 §A1.2.3 (12-element enum SSOT; job_exception appended 2026-11-10)
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { assertInvName } from "../_setup/inv-assert";
+import { SyntaxKind } from "ts-morph";
 import {
   addMcpServerSourceFile,
   createAstProject,
   extractConstStringArray,
-  extractSwitchCaseLabels,
   setDifference,
 } from "./_extractors";
 
 /**
- * V1 §3.1 axis B SSOT: 12-element failure reason enum.
+ * V1 §3.1 axis B SSOT: 13-element failure reason enum.
  *
  * Plan v3 T3-Backfill V1 §3.1 axis B authoritative ordering. Append-only;
- * removal requires a Prisma schema migration + sibling track coordination.
+ * `job_exception` added 2026-11-10 (tracked-issues/testing.md §45). The column is
+ * TEXT with no CHECK constraint, so adding a value needs no migration; removing
+ * one needs a data migration for existing rows.
  */
 const EXPECTED_FAILURE_REASONS: readonly string[] = [
   "vision_residual",
@@ -55,9 +57,10 @@ const EXPECTED_FAILURE_REASONS: readonly string[] = [
   "lock_lost",
   "supervisor_restart_orphan",
   "dual_run_race",
+  "job_exception",
 ];
 
-describe("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: 12-element failure reason SSOT consistency", () => {
+describe("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: 13-element failure reason SSOT consistency", () => {
   let ssotValues: string[];
   let switchLabels: string[];
 
@@ -74,7 +77,14 @@ describe("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: 12-element failure reason 
       project,
       "src/utils/embedding-backfill-failure-reason-helpers.ts"
     );
-    switchLabels = extractSwitchCaseLabels(helpersFile, "classifyFailureReasonPolicy");
+    // The policy table (FAILURE_REASON_POLICY) replaced the exhaustive switch
+    // on 2026-11-10; its keys play the role of the former case labels.
+    const table = helpersFile.getVariableDeclarationOrThrow("FAILURE_REASON_POLICY");
+    const literal = table.getInitializerIfKindOrThrow(SyntaxKind.ObjectLiteralExpression);
+    switchLabels = literal
+      .getProperties()
+      .map((p) => (p.isKind(SyntaxKind.PropertyAssignment) ? p.getName() : ""))
+      .filter((name) => name !== "");
   });
 
   beforeEach(() => {
@@ -84,10 +94,12 @@ describe("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: 12-element failure reason 
     );
   });
 
-  it("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: SSOT has exactly 12 values per Plan v3 T3-Backfill V1 §3.1 axis B", () => {
-    // 12 値は IO Plan Decision §13.5 U-T3B-5 + ADR-0007 Amendment 1 §A1.2.3
-    // で確定した SSOT array contract。追加 / 削除は Prisma migration を伴う。
-    expect(ssotValues).toHaveLength(12);
+  it("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: SSOT has exactly 13 values per Plan v3 T3-Backfill V1 §3.1 axis B", () => {
+    // 12 値（V1）は IO Plan Decision §13.5 U-T3B-5 + ADR-0007 Amendment 1 §A1.2.3
+    // で確定した SSOT array contract（2026-11-10 に job_exception を追加して 13 値）。
+    // 列は TEXT で CHECK 制約が無いため、追加に migration は要らない。削除には既存行の
+    // データ移行が要る。
+    expect(ssotValues).toHaveLength(13);
 
     // Each expected value must be present and distinct.
     for (const expectedValue of EXPECTED_FAILURE_REASONS) {
@@ -101,7 +113,7 @@ describe("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: 12-element failure reason 
   });
 
   it("INV-BACKFILL-FAILURE-REASON-EXHAUSTIVE-006: Strategy dispatcher classifyFailureReasonPolicy() exhaustive switch covers every SSOT value", () => {
-    // classifyFailureReasonPolicy() が 12 値を全網羅すること。SSOT に新値が
+    // classifyFailureReasonPolicy() が 13 値を全網羅すること。SSOT に新値が
     // 追加された場合、本 test で検知される (compile 時の never check と併用した
     // 2 重防御)。
     const diff = setDifference(ssotValues, switchLabels);

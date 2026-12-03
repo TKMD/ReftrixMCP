@@ -14,6 +14,7 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { EMBEDDING_BACKFILL_LOCK_DURATION_MS } from "../../src/queues/embedding-backfill-queue";
 
 describe("EmbeddingBackfillWorker (v0.4.0 PR4)", () => {
   const workerPath = path.resolve(__dirname, "../../src/workers/embedding-backfill-worker.ts");
@@ -56,8 +57,12 @@ describe("EmbeddingBackfillWorker (v0.4.0 PR4)", () => {
     });
 
     it("should set lockDuration >= 10 minutes for DINOv2 inference", () => {
-      // Default lock duration: 600_000 ms = 10 minutes
-      expect(workerSource).toContain("const DEFAULT_LOCK_DURATION = 600_000");
+      // Default lock duration: the shared constant (also the reconciliation
+      // queue-progress window), 600_000 ms = 10 minutes.
+      expect(workerSource).toContain(
+        "const DEFAULT_LOCK_DURATION = EMBEDDING_BACKFILL_LOCK_DURATION_MS"
+      );
+      expect(EMBEDDING_BACKFILL_LOCK_DURATION_MS).toBeGreaterThanOrEqual(600_000);
     });
   });
 
@@ -96,7 +101,7 @@ describe("EmbeddingBackfillWorker (v0.4.0 PR4)", () => {
 
     it("should transition to failed only on final attempt", () => {
       expect(workerSource).toContain("isFinalAttempt");
-      expect(workerSource).toContain("job.attemptsMade >= (job.opts.attempts ?? 1)");
+      expect(workerSource).toContain("isFinalBackfillAttempt(job.attemptsMade, job.opts.attempts)");
     });
   });
 
@@ -259,7 +264,7 @@ describe("EmbeddingBackfillWorker (v0.4.0 PR4)", () => {
 
       // Failed-transition logic remains inside finalizeBackfillJob
       expect(body).toContain("isFinalAttempt");
-      expect(body).toContain("job.attemptsMade >= (job.opts.attempts ?? 1)");
+      expect(body).toContain("isFinalBackfillAttempt(job.attemptsMade, job.opts.attempts)");
 
       // Plan v1.1 candidate B: legacy references must be absent
       expect(body).not.toContain("_workerInstanceRef.pause(true)");

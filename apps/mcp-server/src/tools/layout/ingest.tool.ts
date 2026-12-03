@@ -40,6 +40,12 @@ import {
   type SourceInfoOutput,
 } from "./schemas";
 import { createHash } from "crypto";
+import {
+  sanitizePageMetaText,
+  PAGE_TITLE_MAX_CHARS,
+  PAGE_DESCRIPTION_MAX_CHARS,
+  PAGE_SUPPLIED_TEXT_NOTE,
+} from "../../utils/page-meta-text";
 import type { SectionInfo, LayoutInspectData } from "./inspect";
 import {
   getLayoutAnalyzerService,
@@ -759,9 +765,14 @@ export async function layoutIngestHandler(
         const savedPage = await prisma.webPage.upsert({
           where: { url: normalizedDbUrl },
           create: {
+            // UUIDv7 like the page.analyze save paths; the DB default is
+            // gen_random_uuid() (v4), and a v4 row created here was later
+            // returned by page.analyze's URL upsert (2026-11-10 e2e flake).
+            // page.analyze の保存経路と同じく UUIDv7。DB の既定値は v4。
+            id: uuidv7(),
             url: normalizedDbUrl,
-            title: metadata.title || null,
-            description: metadata.description || null,
+            title: sanitizePageMetaText(metadata.title, PAGE_TITLE_MAX_CHARS),
+            description: sanitizePageMetaText(metadata.description, PAGE_DESCRIPTION_MAX_CHARS),
             sourceType: ingestResult.source.type,
             usageScope: ingestResult.source.usageScope,
             htmlContent: sanitizedHtml,
@@ -774,8 +785,8 @@ export async function layoutIngestHandler(
             analysisStatus: "pending",
           },
           update: {
-            title: metadata.title || null,
-            description: metadata.description || null,
+            title: sanitizePageMetaText(metadata.title, PAGE_TITLE_MAX_CHARS),
+            description: sanitizePageMetaText(metadata.description, PAGE_DESCRIPTION_MAX_CHARS),
             htmlContent: sanitizedHtml,
             htmlHash,
             metadata: {
@@ -1253,7 +1264,9 @@ export async function layoutIngestHandler(
 export const layoutIngestToolDefinition = {
   name: "layout.ingest",
   description:
-    "Fetch HTML/screenshot from URL for layout analysis. SSRF protection blocks private IPs/metadata services. HTML is sanitized.",
+    "Fetch HTML/screenshot from URL for layout analysis. SSRF protection blocks private IPs/metadata services. HTML is sanitized." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Layout Ingest",
     readOnlyHint: false,

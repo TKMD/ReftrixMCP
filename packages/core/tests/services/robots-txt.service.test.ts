@@ -144,6 +144,12 @@ describe("RobotsTxtService", () => {
   });
 
   afterEach(() => {
+    // 初回も各リダイレクト hop も、接続時の名前解決を固定する dispatcher 付きで fetch する
+    // (INV-SEC-SSRF-EGRESS-GUARD-001) / every fetch, initial or redirect hop, carries the dispatcher
+    for (const call of mockFetch.mock.calls) {
+      expect(call[1]).toEqual(expect.objectContaining({ dispatcher: expect.anything() }));
+    }
+
     // サービスの定期クリーンアップタイマーを解放
     service.dispose();
 

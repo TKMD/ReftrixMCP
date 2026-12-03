@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { MOTION_DETECTION_TIMEOUT_CAP_MS } from "../../src/workers/phases/phase-time-caps";
 
 describe("PageAnalyzeWorker - Configuration", () => {
   const orchestratorPath = path.resolve(__dirname, "../../src/workers/page-analyze-worker.ts");
@@ -61,7 +62,10 @@ describe("PageAnalyzeWorker - Configuration", () => {
     });
 
     it("should cap motionTimeout at 600000ms (10 minutes)", () => {
-      expect(workerSource).toContain("600000 // 最大10分");
+      // 上限は phase-time-caps.ts の定数（進捗 watchdog の順序 assert と共有）
+      // The cap is the phase-time-caps.ts constant (shared with the progress-watchdog ordering assert)
+      expect(workerSource).toContain("MOTION_DETECTION_TIMEOUT_CAP_MS // 最大10分");
+      expect(MOTION_DETECTION_TIMEOUT_CAP_MS).toBe(600000);
     });
 
     it("should use Math.min for motionTimeout calculation", () => {

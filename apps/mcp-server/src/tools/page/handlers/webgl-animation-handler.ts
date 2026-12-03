@@ -8,6 +8,12 @@
  * @module tools/page/handlers/webgl-animation-handler
  */
 
+import {
+  onMotionAbort,
+  rethrowIfMotionAborted,
+  throwIfMotionAborted,
+} from "../../../services/motion/motion-abort";
+import { newLeasedContext } from "../../../services/shared-browser-manager";
 import { browserUserAgent } from "../../../utils/browser-user-agent";
 import { type Browser, type Page } from "playwright";
 import { logger, isDevelopment } from "../../../utils/logger";
@@ -27,6 +33,7 @@ import type {
   IPageAnalyzePrismaClient,
 } from "./types";
 import { launchChromium } from "../../../utils/launch-chromium";
+import { installLiveMotionHook } from "../../../services/motion/live-motion-capture";
 
 // =====================================================
 // 型定義
@@ -138,7 +145,8 @@ export async function executeWebGLAnimationDetection(
   enabled?: boolean,
   options?: WebGLAnimationOptionsInput,
   context?: WebGLAnimationContext,
-  _sharedBrowser?: Browser
+  _sharedBrowser?: Browser,
+  abortSignal?: AbortSignal
 ): Promise<WebGLAnimationModeResult> {
   // 無効化されている場合は空の結果を返す
   if (enabled === false) {
@@ -151,6 +159,7 @@ export async function executeWebGLAnimationDetection(
   const startTime = Date.now();
   let browser: Browser | null = null;
   let page: Page | null = null;
+  let stopWatchingAbort: () => void = () => undefined;
   // WebGL検出には常にGPU有効化専用ブラウザを起動するため、shared browserは使わない
   // shared browserは --disable-gpu で起動されるため canvas.getContext('webgl') が null を返す
   const usingSharedBrowser = false;
@@ -171,14 +180,25 @@ export async function executeWebGLAnimationDetection(
       headless: true,
       args: [...WEBGL_BROWSER_ARGS],
     });
+    // 中断されたら専用ブラウザを閉じる（返らない evaluate も止まる）。起動中に中断されていれば
+    // すぐ閉じて投げる。/ Close the dedicated browser on abort (also stops a hung evaluate);
+    // if aborted during launch, close now and throw.
+    const launched = browser;
+    stopWatchingAbort = onMotionAbort(abortSignal, () => {
+      launched.close().catch(() => {});
+    });
+    throwIfMotionAborted(abortSignal);
 
-    const browserContext = await browser.newContext({
+    const browserContext = await newLeasedContext(browser, {
       viewport: { width: 1440, height: 900 },
       userAgent: browserUserAgent(browser),
       // v0.1.0: 本番環境ではHTTPS証明書エラーを無視しない
       ignoreHTTPSErrors: process.env.NODE_ENV === "development",
     });
 
+    // WebGL の判定は live-motion hook の記録を読むので、ページを開く前に入れる（ADR-0057）
+    // WebGL checks read the live-motion hook record, so install it before opening the page (ADR-0057)
+    await installLiveMotionHook(browserContext);
     page = await browserContext.newPage();
 
     // ページ読み込み
@@ -206,11 +226,17 @@ export async function executeWebGLAnimationDetection(
     const summary = createSummary(fullResult);
 
     // DB保存が有効な場合、Embeddingを生成して保存
+    // 保存を始める前に中断されていれば保存しない。すでに始まった 1 件の保存は終わる。
+    // Not saved when aborted before the save starts; a save of one item already in progress completes.
+    throwIfMotionAborted(abortSignal);
     if (context?.prisma && context?.saveToDb !== false && fullResult.patterns.length > 0) {
       try {
         const embeddingService = new WebGLAnimationEmbeddingService();
 
         for (const pattern of detectionResult.patterns) {
+          // 保存の途中で中断されたら残りを保存しない（1 件ごとに確かめる）
+          // Stop saving once aborted mid-save (checked per pattern)
+          throwIfMotionAborted(abortSignal);
           // Detector結果をEmbeddingService用の型に変換
           const embeddingInput = {
             id: `webgl-pattern-${pattern.canvasSelector}`,
@@ -252,6 +278,9 @@ export async function executeWebGLAnimationDetection(
           });
         }
       } catch (dbError) {
+        // 中断は保存の失敗ではない（外の catch が失敗として返す）
+        // An abort is not a save failure (the outer catch reports the detection as failed)
+        rethrowIfMotionAborted(dbError);
         // DB保存エラーは警告のみ、検出結果は返す
         logger.warn("[webgl-animation-handler] Failed to save WebGL animation embeddings", {
           error: dbError instanceof Error ? dbError.message : "Unknown error",
@@ -259,6 +288,8 @@ export async function executeWebGLAnimationDetection(
       }
     }
 
+    // 保存の途中で中断されたら、結果を返さず失敗にする / Aborted during the save: fail instead of returning the result
+    throwIfMotionAborted(abortSignal);
     const processingTimeMs = Date.now() - startTime;
 
     if (isDevelopment()) {
@@ -289,6 +320,7 @@ export async function executeWebGLAnimationDetection(
       },
     };
   } finally {
+    stopWatchingAbort();
     // リソースのクリーンアップ
     if (page) {
       try {

@@ -57,14 +57,14 @@ const INITIAL_MIGRATION_PATH = path.resolve(
   REPO_ROOT,
   "packages/database/prisma/migrations/20260524192012_add_section_visual_skip_reason/migration.sql"
 );
-// ADR-0018 Amendment 13 additive migration: re-creates the CHECK constraint with
-// the 7-value SSOT-derived WRITABLE set (adds `screenshot_truncated` +
-// `screenshot_truncated_expired` to the prior 5). The CHECK allowed-values
+// transient-recapture-convergence additive migration (ADR-0018 Amendment 13 addendum):
+// re-creates the CHECK constraint with the 8-value SSOT-derived WRITABLE set (adds
+// `section_visual_recapture_transient` to the Amendment 13 7). The CHECK allowed-values
 // assertions read this file (it is the ACTIVE CHECK definition; it supersedes the
-// secvisual-blank-terminal 5-value CHECK).
+// Amendment 13 7-value CHECK of `20260608120000_add_screenshot_truncated_skip_reasons`).
 const CHECK_MIGRATION_PATH = path.resolve(
   REPO_ROOT,
-  "packages/database/prisma/migrations/20260608120000_add_screenshot_truncated_skip_reasons/migration.sql"
+  "packages/database/prisma/migrations/20261203120000_add_section_visual_recapture_transient/migration.sql"
 );
 
 /**
@@ -114,20 +114,26 @@ describe("INV-SCHEMA-ENUM-004: vision_skip_reason 4-site sync (PR-BT-2 additive,
     );
   });
 
-  it("INV-SCHEMA-ENUM-004: TS writable set == terminal subset ∪ {screenshot_truncated} (SSOT-derived)", () => {
+  it("INV-SCHEMA-ENUM-004: TS writable set == terminal subset ∪ {screenshot_truncated, section_visual_recapture_transient} (SSOT-derived)", () => {
     const expectedWritable = [
       ...EMBEDDING_SECTION_VISUAL_SKIP_REASONS,
       "screenshot_truncated",
+      "section_visual_recapture_transient",
     ].sort();
+    // `section_visual_recapture_transient` is NON-terminal: it must NOT be in the
+    // terminal subset (the pending predicate keeps such rows pending).
+    expect(EMBEDDING_SECTION_VISUAL_SKIP_REASONS as readonly string[]).not.toContain(
+      "section_visual_recapture_transient"
+    );
     expect([...EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS].sort()).toEqual(expectedWritable);
     for (const reason of EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS) {
       expect(EMBEDDING_SKIP_REASONS as readonly string[]).toContain(reason);
     }
   });
 
-  it("INV-SCHEMA-ENUM-004: Prisma migration CHECK constraint allowed values == TS writable set (Amendment 13 additive 7-value)", () => {
-    // The ACTIVE CHECK is the Amendment 13 additive migration (it re-creates the
-    // constraint with the 7-value SSOT-derived WRITABLE set).
+  it("INV-SCHEMA-ENUM-004: Prisma migration CHECK constraint allowed values == TS writable set (transient-recapture additive 8-value)", () => {
+    // The ACTIVE CHECK is the transient-recapture additive migration (it re-creates the
+    // constraint with the 8-value SSOT-derived WRITABLE set).
     const migrationSql = fs.readFileSync(CHECK_MIGRATION_PATH, "utf8");
     const checkValues = extractCheckConstraintValues(migrationSql).sort();
     const writableValues = [...EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS].sort();
@@ -156,8 +162,8 @@ describe("INV-SCHEMA-ENUM-004: vision_skip_reason 4-site sync (PR-BT-2 additive,
     expect(migrationSql).toMatch(/WHERE\s+"vision_skip_reason"\s+IS NOT NULL/i);
   });
 
-  it("INV-SCHEMA-ENUM-004: Amendment 13 migration additively re-creates the CHECK (DROP CONSTRAINT IF EXISTS + ADD CONSTRAINT, non-breaking)", () => {
-    // The Amendment 13 additive migration widens the CHECK to 7 values via the
+  it("INV-SCHEMA-ENUM-004: transient-recapture migration additively re-creates the CHECK (DROP CONSTRAINT IF EXISTS + ADD CONSTRAINT, non-breaking)", () => {
+    // The transient-recapture additive migration widens the CHECK to 8 values via the
     // DROP/ADD CONSTRAINT idiom (mirrors the precedent migration); existing rows
     // are unaffected (NULL + prior 5 values stay valid → non-breaking).
     const migrationSql = fs.readFileSync(CHECK_MIGRATION_PATH, "utf8");
@@ -165,7 +171,8 @@ describe("INV-SCHEMA-ENUM-004: vision_skip_reason 4-site sync (PR-BT-2 additive,
       /DROP CONSTRAINT IF EXISTS\s+"section_embeddings_vision_skip_reason_check"/i
     );
     expect(migrationSql).toMatch(/ADD CONSTRAINT\s+"section_embeddings_vision_skip_reason_check"/i);
-    // The active CHECK must carry the full 7-value set (the 2 new + 5 prior).
+    // The active CHECK must carry the full 8-value set (1 new + 7 prior).
+    expect(migrationSql).toContain("section_visual_recapture_transient");
     expect(migrationSql).toContain("screenshot_truncated");
     expect(migrationSql).toContain("screenshot_truncated_expired");
     expect(migrationSql).toContain("section_visual_blank");
@@ -178,9 +185,10 @@ describe("INV-SCHEMA-ENUM-004: vision_skip_reason 4-site sync (PR-BT-2 additive,
     const checkValues = extractCheckConstraintValues(migrationSql);
     // SSOT-derived: lines below auto-follow the SSOT lengths (do NOT hardcode).
     expect(checkValues).toHaveLength(EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS.length);
-    // terminal subset 6 (prior 5 + screenshot_truncated_expired) + screenshot_truncated = 7 writable.
+    // terminal subset 6 (prior 5 + screenshot_truncated_expired) + screenshot_truncated
+    // + section_visual_recapture_transient = 8 writable.
     expect(EMBEDDING_SECTION_VISUAL_SKIP_REASONS).toHaveLength(6);
-    expect(EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS).toHaveLength(7);
+    expect(EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS).toHaveLength(8);
   });
 
   it("INV-SCHEMA-ENUM-004: PR-C4 migration Privacy block declares enum-only no-PII + CASCADE + Art.17 subsumption (precedent mirror)", () => {

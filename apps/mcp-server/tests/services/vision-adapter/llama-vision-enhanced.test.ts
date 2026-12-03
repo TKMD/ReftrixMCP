@@ -43,6 +43,7 @@ import {
 import type { ColorExtractionResult } from "@/services/visual-extractor/color-extractor.service";
 import type { ThemeDetectionResult } from "@/services/visual-extractor/theme-detector.service";
 import type { DensityCalculationResult } from "@/services/visual-extractor/density-calculator.service";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // =============================================================================
 // Mocks
@@ -84,16 +85,13 @@ function createTagsResponse(models: string[]) {
  * Create mock Ollama /api/generate response
  */
 function createGenerateResponse(response: string, totalDuration = 5000000000) {
-  return {
-    ok: true,
-    json: async () => ({
-      model: "llama3.2-vision",
-      response,
-      done: true,
-      total_duration: totalDuration,
-      eval_count: 150,
-    }),
-  };
+  return ollamaGenerateResponse({
+    model: "llama3.2-vision",
+    response,
+    done: true,
+    total_duration: totalDuration,
+    eval_count: 150,
+  });
 }
 
 /**

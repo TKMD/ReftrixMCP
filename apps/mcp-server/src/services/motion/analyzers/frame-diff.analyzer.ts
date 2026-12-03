@@ -20,6 +20,7 @@
 import * as fs from "node:fs";
 import pixelmatch from "pixelmatch";
 import sharp from "../../../utils/sharp-safe";
+import { FRAME_SHARP_INPUT_OPTIONS } from "../../../utils/image-format-gate";
 import { logger, isDevelopment } from "../../../utils/logger";
 
 // =====================================================
@@ -280,7 +281,7 @@ export class FrameDiffAnalyzer {
     buffer: Buffer
   ): Promise<{ data: Buffer; width: number; height: number }> {
     try {
-      const result = await sharp(buffer)
+      const result = await sharp(buffer, FRAME_SHARP_INPUT_OPTIONS)
         .ensureAlpha() // アルファチャンネルを確保
         .raw()
         .toBuffer({ resolveWithObject: true });

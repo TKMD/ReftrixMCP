@@ -6,9 +6,9 @@
  *
  * ADR-0018 §Decision 2 / §Decision 3 Amendment / §Decision 1 Supplement S3 +
  * PR-V3-T1a §3.4.1 + PR-BT-2 + PR-C4 + secvisual-blank-terminal + ADR-0018
- * Amendment 13 で `EMBEDDING_SKIP_REASONS` が 12 → ... → 25 値 (本 PR 後 27 値)
- * に拡張されたことを verify する (TDA-RE2-L-01 co-landing: executable
- * `toHaveLength(27)` が T1、本 JSDoc は説明文ゆえ executable に追従)。本 test は
+ * Amendment 13 + 13 §8.12 で `EMBEDDING_SKIP_REASONS` が 12 → ... → 25 値 → 27 値 (Amendment 13)
+ * → 28 値 (§8.12、`section_visual_recapture_transient`) に拡張されたことを verify する (TDA-RE2-L-01 co-landing: executable
+ * `toHaveLength(28)` が T1、本 JSDoc は説明文ゆえ executable に追従)。本 test は
  * 既存 `inv-schema-enum-004.test.ts` を置き換えるものではなく、各 PR で追加された
  * 値の semantic を明示する追加 guard。
  *
@@ -19,17 +19,18 @@
  *      `partial_chunked_<n>_of_<total>`)、Plan v3 T3-Vision 2 値、PR-BT-2 2 値
  *      (`section_visual_uncroppable` / `section_visual_duplicate`)、PR-C4 1 値
  *      (`section_visual_pii_excluded`)、secvisual-blank-terminal 2 値、ADR-0018
- *      Amendment 13 2 値 (`screenshot_truncated` / `screenshot_truncated_expired`)
- *      が named 値として TS SSOT `EMBEDDING_SKIP_REASONS` に存在すること (27 値)
+ *      Amendment 13 2 値 (`screenshot_truncated` / `screenshot_truncated_expired`)、
+ *      §8.12 1 値 (`section_visual_recapture_transient`)
+ *      が named 値として TS SSOT `EMBEDDING_SKIP_REASONS` に存在すること (28 値)
  *   2. それぞれが `skipReasonToBackfillStatus()` の exhaustive switch で
  *      明示的な case 節として存在すること
- *   3. 新値が配列末尾 (index 12 〜 22) に append されており、
+ *   3. 新値が配列末尾 (index 12 〜 27) に append されており、
  *      既存 12 値の順序が保持されていること
  *   4. index-based assertion により既存値の前/中間への誤挿入を即座に検出する
  *
  * Guards the ADR-0018 + PR-V3-T1a + PR-BT-2 + PR-C4 + secvisual-blank-terminal +
- * ADR-0018 Amendment 13 expansion of `EMBEDDING_SKIP_REASONS` to 25 (then 27)
- * values (executable `toHaveLength(27)` is T1; this JSDoc is descriptive and
+ * ADR-0018 Amendment 13 / §8.12 expansion of `EMBEDDING_SKIP_REASONS` to 25 (then 27, then 28)
+ * values (executable `toHaveLength(28)` is T1; this JSDoc is descriptive and
  * follows the executable assertion). Complements (does NOT replace)
  * `inv-schema-enum-004.test.ts`.
  *
@@ -141,6 +142,17 @@ const SCREENSHOT_TRUNCATED_ADDITIONS = [
   "screenshot_truncated_expired",
 ] as const;
 
+/**
+ * transient-recapture-convergence (ADR-0018 Amendment 13 addendum) で追加される 1 値
+ * (index 27)。section 専用の non-terminal マーカー: backfill の動的 Fallback 再capture が
+ * 一時的な理由で失敗した section を、pending のまま「一時失敗」と印を付けて残す。NON-PII。
+ *
+ * One value added by the transient-recapture-convergence addendum (index 27). Section-only
+ * NON-terminal marker: a section whose backfill dynamic-fallback re-capture failed for a
+ * transient reason stays pending but carries this marker. NON-PII.
+ */
+const SECTION_RECAPTURE_TRANSIENT_ADDITIONS = ["section_visual_recapture_transient"] as const;
+
 const ALL_ENUM_ADDITIONS = [
   ...ADR_0018_ADDITIONS,
   ...PLAN_V3_T3_VISION_ADDITIONS,
@@ -148,9 +160,10 @@ const ALL_ENUM_ADDITIONS = [
   ...SECTION_VISUAL_ADDITIONS,
   ...SECVISUAL_BLANK_ADDITIONS,
   ...SCREENSHOT_TRUNCATED_ADDITIONS,
+  ...SECTION_RECAPTURE_TRANSIENT_ADDITIONS,
 ] as const;
 
-describe("INV-SCHEMA-ENUM-004: ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-BT-2 + PR-C4 + secvisual-blank-terminal + Amendment 13 truncated enum expansion (27 values)", () => {
+describe("INV-SCHEMA-ENUM-004: ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-BT-2 + PR-C4 + secvisual-blank-terminal + Amendment 13 truncated enum expansion + transient-recapture addendum (28 values)", () => {
   let ssotValues: string[];
   let switchLabels: string[];
 
@@ -166,8 +179,8 @@ describe("INV-SCHEMA-ENUM-004: ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-
     assertInvName(expect.getState().currentTestName ?? "", "INV-SCHEMA-ENUM-004");
   });
 
-  it("INV-SCHEMA-ENUM-004: SSOT contains ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-BT-2 + PR-C4 + secvisual-blank-terminal + Amendment 13 additions (27 values total)", () => {
-    expect(ssotValues).toHaveLength(27);
+  it("INV-SCHEMA-ENUM-004: SSOT contains ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-BT-2 + PR-C4 + secvisual-blank-terminal + Amendment 13 additions (28 values total)", () => {
+    expect(ssotValues).toHaveLength(28);
     for (const value of ALL_ENUM_ADDITIONS) {
       expect(ssotValues, `Enum addition \`${value}\` is missing from SSOT`).toContain(value);
     }
@@ -240,6 +253,9 @@ describe("INV-SCHEMA-ENUM-004: ADR-0018 + Plan v3 T3-Vision V1 + PR-V3-T1a + PR-
     // at index 25 / 26.
     expect(ssotValues.indexOf("screenshot_truncated")).toBe(25);
     expect(ssotValues.indexOf("screenshot_truncated_expired")).toBe(26);
+    // transient-recapture-convergence (ADR-0018 Amendment 13 addendum) tail addition
+    // at index 27.
+    expect(ssotValues.indexOf("section_visual_recapture_transient")).toBe(27);
 
     // Additional: existing 12 values' indices remain stable (spot-check).
     // 既存 12 値の index が変動していないことを確認 (drift detection).

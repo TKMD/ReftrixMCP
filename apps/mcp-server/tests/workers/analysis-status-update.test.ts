@@ -24,12 +24,18 @@ describe("PageAnalyzeWorker - analysisStatus DB Update", () => {
   const orchestratorPath = path.resolve(__dirname, "../../src/workers/page-analyze-worker.ts");
   const phase0Path = path.resolve(__dirname, "../../src/workers/phases/phase-0-ingest.ts");
 
+  // W0 / W1 の upsert 引数は web-page-ingest-writes.ts に切り出した（tracked-issues testing.md §58 L-3）
+  // The W0 / W1 upsert arguments live in web-page-ingest-writes.ts (§58 L-3)
+  const writesPath = path.resolve(__dirname, "../../src/workers/phases/web-page-ingest-writes.ts");
+
   let orchestratorSource: string;
   let phase0Source: string;
+  let writesSource: string;
 
   beforeAll(() => {
     orchestratorSource = fs.readFileSync(orchestratorPath, "utf8");
     phase0Source = fs.readFileSync(phase0Path, "utf8");
+    writesSource = fs.readFileSync(writesPath, "utf8");
   });
 
   describe("Phase 0: Initial Status", () => {
@@ -53,8 +59,8 @@ describe("PageAnalyzeWorker - analysisStatus DB Update", () => {
       // to `createData.analysisStatus = "pending"` /
       // `updateData.analysisStatus = "pending"` assignments to support the
       // conditional branch. Static check now matches either form.
-      const objectLiteralMatches = phase0Source.match(/analysisStatus:\s*"pending"/g) ?? [];
-      const assignmentMatches = phase0Source.match(/\.analysisStatus\s*=\s*"pending"/g) ?? [];
+      const objectLiteralMatches = writesSource.match(/analysisStatus:\s*"pending"/g) ?? [];
+      const assignmentMatches = writesSource.match(/\.analysisStatus\s*=\s*"pending"/g) ?? [];
       const totalMatches = objectLiteralMatches.length + assignmentMatches.length;
       // Should appear at least twice (once for create payload, once for update)
       expect(totalMatches).toBeGreaterThanOrEqual(2);
@@ -64,8 +70,11 @@ describe("PageAnalyzeWorker - analysisStatus DB Update", () => {
       // The Phase 0 Early INSERT feature flag must be honored in Phase 0.5
       // Phase 0.5 は phase0EarlyInsertEnabled フラグを尊重して W1 の
       // analysisStatus 書込をスキップする必要がある。
-      expect(phase0Source).toContain("phase0EarlyInsertEnabled");
-      expect(phase0Source).toMatch(/if\s*\(\s*!phase0EarlyInsertEnabled\s*\)/);
+      // phase-0-ingest は W1 の引数を作る関数にフラグを渡し、分岐は引数を作る側にある
+      // phase-0-ingest passes the flag to the W1 argument builder; the branch is in the builder
+      expect(phase0Source).toContain("buildPhase05UpsertArgs");
+      expect(phase0Source).toMatch(/phase0EarlyInsertEnabled,?\s*\}\)/);
+      expect(writesSource).toMatch(/if\s*\(\s*!params\.phase0EarlyInsertEnabled\s*\)/);
     });
   });
 
@@ -190,12 +199,12 @@ describe("PageAnalyzeWorker - analysisStatus DB Update", () => {
       // Plan v3 T4 UNBLOCK-T4-02 catch block widening: 4000 → 6000.
       const catchSection = orchestratorSource.slice(catchStart, catchStart + 6000);
       // The catch block must re-throw to let BullMQ record the failure
-      expect(catchSection).toContain("throw error");
+      expect(catchSection).toContain("throw toJobFailureError(error)");
     });
 
     it("should not call pause(true) in the failure path", () => {
       const catchStart = orchestratorSource.indexOf("Job failed with exception");
-      const rethrowPos = orchestratorSource.indexOf("throw error", catchStart);
+      const rethrowPos = orchestratorSource.indexOf("throw toJobFailureError(error)", catchStart);
       expect(rethrowPos).toBeGreaterThan(-1);
 
       const catchSection = orchestratorSource.slice(catchStart, rethrowPos);

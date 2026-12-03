@@ -51,6 +51,7 @@ const mockPage: {
 };
 
 const mockContext = {
+  on: vi.fn(), // 貸し出し（ADR-0058 Amendment 3）が close イベントを購読する
   newPage: vi.fn(),
   close: vi.fn(),
 };
@@ -287,7 +288,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
           });
         }
         // WebGLコンテキスト確認（waitForWebGLモード用）
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(true); // WebGLコンテキストあり
         }
         // WebGL検出（adaptiveWebGLWaitモード用）
@@ -363,7 +364,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
         if (typeof script === "string" && script.includes("MutationObserver")) {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(true);
         }
         if (typeof script === "string" && script.includes("canvases")) {
@@ -420,7 +421,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
         if (typeof script === "string" && script.includes("MutationObserver")) {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(true);
         }
         if (typeof script === "string" && script.includes("canvases")) {
@@ -477,7 +478,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
         if (typeof script === "string" && script.includes("MutationObserver")) {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(true);
         }
         if (typeof script === "string" && script.includes("canvases")) {
@@ -585,7 +586,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
         if (typeof script === "string" && script.includes("MutationObserver")) {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(true);
         }
         // WebGL検出（adaptiveWebGLWait用）
@@ -649,8 +650,8 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
         if (typeof script === "string" && script.includes("MutationObserver")) {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
-        // WebGLコンテキスト確認
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        // WebGLコンテキスト確認（live-motion hook の記録を読む script、ADR-0057）
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           webglContextCheckCalled = true;
           return Promise.resolve(true);
         }
@@ -706,7 +707,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
         // WebGLコンテキストなし（2D Canvasのみ）
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.resolve(false);
         }
         if (typeof script === "string" && script.includes("canvases")) {
@@ -784,7 +785,7 @@ describe("PageIngestAdapter 待機戦略最適化", () => {
           return Promise.resolve({ stable: true, mutations: 0, waitTime: 100 });
         }
         // WebGLコンテキスト確認でエラー
-        if (typeof script === "string" && script.includes("canvas.getContext")) {
+        if (typeof script === "string" && script.includes("contextOf(canvas)")) {
           return Promise.reject(new Error("Evaluate failed"));
         }
         if (typeof script === "string" && script.includes("canvases")) {

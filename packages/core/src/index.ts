@@ -25,6 +25,7 @@ export {
   safeFetch,
   getEgressDispatcher,
   egressLookup,
+  EGRESS_MAX_HEADER_SIZE_BYTES,
   EgressBlockedError,
   setEgressResolverForTesting,
   clearEgressCacheForTesting,

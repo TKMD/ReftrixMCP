@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- 合成 fixture: 最初のビューポートで始まる低いカルーセル（高さ 340px、ビューポートの約 31%）が hero。
+     その下の高いお知らせの帯を hero にしない。
+     Synthetic fixture: a short carousel (340px, about 31% of the viewport) starting in the first
+     viewport is the hero; the tall news band below it must not become the hero. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Short carousel hero</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .kv {
+        position: relative;
+        height: 340px;
+        overflow: hidden;
+      }
+      .kv .track {
+        display: flex;
+        height: 340px;
+      }
+      .kv .slide {
+        width: 1920px;
+        height: 340px;
+        flex: 0 0 auto;
+        background: #456;
+      }
+      .updates {
+        height: 900px;
+        padding: 60px 40px;
+        box-sizing: border-box;
+      }
+      .about {
+        height: 600px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 240px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">A</a><a href="/b">B</a><a href="/c">C</a></nav>
+    </header>
+    <div class="kv" aria-roledescription="carousel" data-eval-label="hero">
+      <div class="track">
+        <div class="slide" aria-roledescription="slide"><a href="/p1">Spring sale</a></div>
+        <div class="slide" aria-roledescription="slide"><a href="/p2">New arrivals</a></div>
+        <div class="slide" aria-roledescription="slide"><a href="/p3">Members</a></div>
+      </div>
+    </div>
+    <section class="updates" data-eval-label="stories">
+      <h2>News</h2>
+      <ul>
+        <li><a href="/n1">Store opening hours change</a></li>
+        <li><a href="/n2">Spring catalogue is out</a></li>
+        <li><a href="/n3">Repair service reopens</a></li>
+      </ul>
+    </section>
+    <section class="about" data-eval-label="about">
+      <h2>About us</h2>
+      <p>We make things since 1999.</p>
+    </section>
+    <footer data-eval-label="footer"><p>&copy; 2026 Example</p></footer>
+  </body>
+</html>

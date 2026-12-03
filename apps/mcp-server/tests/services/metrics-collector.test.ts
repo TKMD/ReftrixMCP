@@ -556,12 +556,12 @@ describe("MetricsCollectorService", () => {
         service.incrementActiveConnections();
         service.incrementRequestCount();
 
-        // レスポンス時間をランダムに生成（10-500ms）
-        const responseTime = Math.random() * 490 + 10;
+        // レスポンス時間を決定的に生成（10-490ms）。乱数は偶然落ちるので使わない
+        const responseTime = 10 + (i % 50) * 9.8;
         service.recordResponseTime(responseTime);
 
-        // 10%の確率でエラー
-        if (Math.random() < 0.1) {
+        // ちょうど 10% がエラー（10 件に 1 件）
+        if (i % 10 === 0) {
           service.incrementErrorCount();
         }
 
@@ -571,7 +571,7 @@ describe("MetricsCollectorService", () => {
       // Assert
       expect(service.getRequestCount()).toBe(100);
       expect(service.getErrorRate()).toBeGreaterThan(0);
-      expect(service.getErrorRate()).toBeLessThan(0.2); // ~10%のエラー率
+      expect(service.getErrorRate()).toBeCloseTo(0.1, 5); // ちょうど 10% のエラー率
       expect(service.getAverageResponseTime()).toBeGreaterThan(0);
       expect(service.getActiveConnections()).toBe(0); // すべて処理完了
     });

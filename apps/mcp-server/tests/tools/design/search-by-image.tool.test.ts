@@ -537,6 +537,30 @@ describe("design.search_by_image", () => {
       expect(mockDinov2.generateEmbedding).toHaveBeenCalled();
     });
 
+    it("L-5: a data URI without ;base64 (data:image/png,<b64>) is rejected", async () => {
+      const result = await designSearchByImageHandler({
+        image: `data:image/png,${VALID_BASE64_PNG}`,
+      });
+      expect(result.success).toBe(false);
+      expect(mockDinov2.generateEmbedding).not.toHaveBeenCalled();
+    });
+
+    it("a data URI with an upper-case prefix is accepted (shared normalizer)", async () => {
+      const result = await designSearchByImageHandler({
+        image: `DATA:IMAGE/PNG;BASE64,${VALID_BASE64_PNG}`,
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it("SEC L-2: image longer than the base64 cap is rejected by the schema, and advertised", () => {
+      const over = designSearchByImageInputSchema.safeParse({ image: "A".repeat(14_000_000) });
+      expect(over.success).toBe(false);
+      const props = designSearchByImageToolDefinition.inputSchema.properties as {
+        image: { maxLength?: number };
+      };
+      expect(props.image.maxLength).toBe(13_981_272);
+    });
+
     it("should correctly decode raw base64 string", async () => {
       const result = await designSearchByImageHandler({
         image: VALID_BASE64_PNG,
@@ -554,14 +578,22 @@ describe("design.search_by_image", () => {
     });
 
     it("should reject image exceeding 10MB", async () => {
-      // 10MB超のbase64文字列を生成（14MBのbase64 ≒ ~10.5MBバイナリ）
-      const largeBase64 = Buffer.alloc(11 * 1024 * 1024).toString("base64");
+      // 10 MiB + 1 byte（base64 長は schema の上限内なので、decode 後のサイズ検査で拒否される）
+      const largeBase64 = Buffer.alloc(10 * 1024 * 1024 + 1).toString("base64");
       const result = await designSearchByImageHandler({
         image: largeBase64,
       });
       expect(result.success).toBe(false);
       // sanitizeErrorMessageがメッセージをサニタイズするため、エラーコードで検証
       expect(result.error).toContain(DESIGN_SEARCH_ERROR_CODES.IMAGE_DECODE_FAILED);
+    });
+
+    it("should reject an image whose base64 length exceeds the schema cap before decoding", async () => {
+      const largeBase64 = Buffer.alloc(11 * 1024 * 1024).toString("base64");
+      const result = await designSearchByImageHandler({ image: largeBase64 });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("INVALID_INPUT");
+      expect(mockDinov2.generateEmbedding).not.toHaveBeenCalled();
     });
 
     it("should reject empty decoded buffer", async () => {

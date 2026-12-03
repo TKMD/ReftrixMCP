@@ -16,6 +16,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { OllamaVisionClient } from "../../../src/services/vision/ollama-vision-client.js";
 import { VisionAnalysisError } from "../../../src/services/vision/vision.errors.js";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // グローバルfetchをモック
 const mockFetch = vi.fn();
@@ -128,10 +129,7 @@ describe("OllamaVisionClient", () => {
           status: 500,
           statusText: "Internal Server Error",
         })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({ response: "success" }),
-        });
+        .mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       const result = await client.generate("base64image", "test prompt");
       expect(result).toBe("success");
@@ -222,10 +220,7 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "" }));
 
       await expect(client.generate("base64image", "test prompt")).rejects.toMatchObject({
         code: "INVALID_RESPONSE",
@@ -238,10 +233,7 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "not a json response" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "not a json response" }));
 
       await expect(client.generateJSON("base64image", "test prompt")).rejects.toMatchObject({
         code: "INVALID_RESPONSE",
@@ -292,13 +284,12 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: "Analysis result from Ollama",
           done: true,
-        }),
-      });
+        })
+      );
 
       const result = await client.generate("base64image", "analyze this image");
 
@@ -319,10 +310,7 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "result" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "result" }));
 
       await client.generate("base64image", "prompt");
 
@@ -341,12 +329,11 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: '{"key": "value", "number": 42}',
-        }),
-      });
+        })
+      );
 
       const result = await client.generateJSON<{ key: string; number: number }>(
         "base64image",
@@ -361,12 +348,11 @@ describe("OllamaVisionClient", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: 'Here is the analysis:\n{"result": "success"}\nEnd of analysis.',
-        }),
-      });
+        })
+      );
 
       const result = await client.generateJSON<{ result: string }>("base64image", "return json");
 
@@ -405,10 +391,7 @@ describe("OllamaVisionClient - Default Retry Behavior", () => {
         status: 500,
         statusText: "Internal Server Error",
       })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success after retry" }),
-      });
+      .mockResolvedValueOnce(ollamaGenerateResponse({ response: "success after retry" }));
 
     const result = await client.generate("base64image", "test prompt");
 
@@ -432,10 +415,7 @@ describe("OllamaVisionClient - Default Retry Behavior", () => {
       () =>
         new Promise((resolve) => {
           setTimeout(() => {
-            resolve({
-              ok: true,
-              json: async () => ({ response: "result" }),
-            });
+            resolve(ollamaGenerateResponse({ response: "result" }));
           }, 50);
         })
     );
@@ -488,10 +468,7 @@ describe("OllamaVisionClient - JSON Format Option", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: '{"key": "value"}' }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: '{"key": "value"}' }));
 
       await client.generateJSON("base64image", "test prompt");
 
@@ -506,10 +483,7 @@ describe("OllamaVisionClient - JSON Format Option", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "plain text response" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "plain text response" }));
 
       await client.generate("base64image", "test prompt");
 
@@ -527,13 +501,12 @@ describe("OllamaVisionClient - JSON Format Option", () => {
       });
 
       // 複数JSONを含むレスポンス（コード例付き）
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response:
             'Here is the result: {"first": "object"} And here is another example: {"second": "object"}',
-        }),
-      });
+        })
+      );
 
       const result = await client.generateJSON<{ first: string }>("base64image", "test prompt");
 
@@ -546,17 +519,16 @@ describe("OllamaVisionClient - JSON Format Option", () => {
       });
 
       // Pythonコード例を含むレスポンス
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: `Here is the analysis:
 {"moodCategory": "professional", "confidence": 0.85}
 
 You could also use Python:
 result = {"type": "example"}
 print(result)`,
-        }),
-      });
+        })
+      );
 
       const result = await client.generateJSON<{ moodCategory: string; confidence: number }>(
         "base64image",
@@ -571,12 +543,11 @@ print(result)`,
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValueOnce(
+        ollamaGenerateResponse({
           response: '{"outer": {"inner": "value"}, "array": [1, 2, 3]}',
-        }),
-      });
+        })
+      );
 
       const result = await client.generateJSON<{ outer: { inner: string }; array: number[] }>(
         "base64image",
@@ -603,10 +574,7 @@ print(result)`,
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: '{"key": "value"}' }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: '{"key": "value"}' }));
 
       await client.generateJSONWithImageSize("base64image", "test prompt", 100_000);
 
@@ -630,10 +598,7 @@ print(result)`,
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "plain text response" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "plain text response" }));
 
       await client.generateWithImageSize("base64image", "test prompt", 100_000);
 
@@ -693,10 +658,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
       });
 
       // 成功レスポンスをモック
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // 画像サイズ付きで呼び出し（600KB = 大きい画像）
       const result = await client.generateWithImageSize("base64image", "test prompt", 600_000);
@@ -723,10 +685,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
       });
 
       // 成功レスポンスをモック
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // 小さい画像（50KB）
       const result = await client.generateWithImageSize("base64image", "test prompt", 50_000);
@@ -750,10 +709,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // 中サイズ画像（200KB）
       const result = await client.generateWithImageSize("base64image", "test prompt", 200_000);
@@ -776,10 +732,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // 大きい画像（1MB）
       const result = await client.generateWithImageSize("base64image", "test prompt", 1_000_000);
@@ -800,10 +753,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // エラーでもデフォルトタイムアウトで動作継続
       const result = await client.generateWithImageSize("base64image", "test prompt", 200_000);
@@ -816,10 +766,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: "success" }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: "success" }));
 
       // generateWithImageSizeはHardwareDetectorなしでも動作
       const result = await client.generateWithImageSize("base64image", "test prompt", 200_000);
@@ -844,10 +791,7 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
         enableRetry: false,
       });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ response: '{"key": "value"}' }),
-      });
+      mockFetch.mockResolvedValueOnce(ollamaGenerateResponse({ response: '{"key": "value"}' }));
 
       const result = await client.generateJSONWithImageSize<{ key: string }>(
         "base64image",
@@ -857,5 +801,74 @@ describe("OllamaVisionClient - Dynamic Timeout (Phase 2)", () => {
 
       expect(result).toEqual({ key: "value" });
     });
+  });
+});
+
+// =============================================================================
+// Per-attempt callback (INV-WORKER-PROGRESS-WATCHDOG-001: Phase 2.5 marks job progress per attempt)
+// 試行ごとの callback（Phase 2.5 は試行ごとに job の進捗を記録する）
+// =============================================================================
+
+describe("OllamaVisionClient - onAttempt", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const serverError = { ok: false, status: 500, statusText: "Internal Server Error" };
+  const success = ollamaGenerateResponse({ response: '{"ok":true}' });
+
+  it("calls onAttempt once at the start of every attempt, retries included", async () => {
+    const client = new OllamaVisionClient();
+    mockFetch
+      .mockResolvedValueOnce(serverError)
+      .mockResolvedValueOnce(serverError)
+      .mockResolvedValueOnce(success);
+    const sentBeforeAttempt: number[] = [];
+    const onAttempt = vi.fn(() => {
+      sentBeforeAttempt.push(mockFetch.mock.calls.length);
+    });
+
+    const pending = client.generateJSONWithImageSize("base64image", "prompt", 100_000, {
+      onAttempt,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await expect(pending).resolves.toEqual({ ok: true });
+    expect(onAttempt).toHaveBeenCalledTimes(3);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    // Each call comes before its attempt is sent / 各呼び出しは試行の送信より前
+    expect(sentBeforeAttempt).toEqual([0, 1, 2]);
+  });
+
+  it("a throwing onAttempt does not break the call", async () => {
+    const client = new OllamaVisionClient({ enableRetry: false });
+    mockFetch.mockResolvedValueOnce(success);
+    const onAttempt = vi.fn(() => {
+      throw new Error("observer failed");
+    });
+
+    await expect(
+      client.generateWithImageSize("base64image", "prompt", 100_000, { onAttempt })
+    ).resolves.toBe('{"ok":true}');
+    expect(onAttempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("without options the retry behaviour is unchanged (4 attempts on repeated server errors)", async () => {
+    const client = new OllamaVisionClient();
+    mockFetch.mockResolvedValue(serverError);
+
+    const pending = client
+      .generateWithImageSize("base64image", "prompt", 100_000)
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(await pending).toBeInstanceOf(VisionAnalysisError);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
   });
 });

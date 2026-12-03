@@ -42,6 +42,7 @@ import {
   type BatchAnalyzeOutput,
   type BatchMetadata,
 } from "./batch-analyze.schemas";
+import { truncateAuditTargetId } from "../../services/audit-log.service";
 
 // ============================================================================
 // Constants
@@ -297,8 +298,8 @@ export async function pageBatchAnalyzeHandler(input: unknown): Promise<BatchAnal
 
       if (enqueueResult.outcome !== "enqueued_new") {
         logger.warn("[page.batch_analyze] Non-standard enqueue outcome", {
-          batchId: batchId.slice(0, 8) + "...",
-          webPageId: item.webPageId.slice(0, 8) + "...",
+          batchId: truncateAuditTargetId(batchId),
+          webPageId: truncateAuditTargetId(item.webPageId),
           outcome: enqueueResult.outcome,
           collision: enqueueResult.collision,
           jobId: enqueueResult.jobId,
@@ -320,7 +321,7 @@ export async function pageBatchAnalyzeHandler(input: unknown): Promise<BatchAnal
 
     if (isDevelopment()) {
       logger.info("[page.batch_analyze] Batch submitted", {
-        batchId: batchId.slice(0, 8) + "...",
+        batchId: truncateAuditTargetId(batchId),
         totalUrls: validated.urls.length,
         validUrls: validatedUrls.length,
         skippedUrls: skippedUrls.length,
@@ -337,7 +338,7 @@ export async function pageBatchAnalyzeHandler(input: unknown): Promise<BatchAnal
         skippedUrls: skippedUrls.length,
         jobIds,
         message:
-          `Batch ${batchId.slice(0, 8)}... submitted: ${validatedUrls.length} URL(s) queued` +
+          `Batch ${truncateAuditTargetId(batchId)} submitted: ${validatedUrls.length} URL(s) queued` +
           (skippedUrls.length > 0 ? `, ${skippedUrls.length} skipped (SSRF/robots.txt)` : "") +
           `. Use page.getJobStatus with batch_id to check progress.`,
       },
@@ -347,7 +348,7 @@ export async function pageBatchAnalyzeHandler(input: unknown): Promise<BatchAnal
   } catch (error) {
     logger.warn("[page.batch_analyze] Failed to submit batch jobs", {
       error: (error as Error).message,
-      batchId: batchId.slice(0, 8) + "...",
+      batchId: truncateAuditTargetId(batchId),
     });
     await closeQueue(queue);
     return createErrorResponseWithRequestId(

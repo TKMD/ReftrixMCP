@@ -233,10 +233,20 @@ describe("WebGLサイト E2Eテスト", () => {
   // ==========================================================================
 
   describe("実際のWebサイトテスト", () => {
-    // 環境変数でスキップ可能
-    const SKIP_REAL_SITE_TESTS = process.env.SKIP_REAL_SITE_TESTS === "true";
+    // 実サイト（stripe.com / supabase.com）に外部ネットワークで接続するため、明示の opt-in
+    // （`RUN_REAL_SITE_TESTS=true`）がある実行だけで走らせる。`SKIP_REAL_SITE_TESTS=true`（CI）は
+    // opt-in があっても優先して止める。判定は環境変数だけで行う: 以前の `!prisma` は収集時に評価され、
+    // その時点の `prisma` は `beforeAll` 前の null なので suite が常に skip されていた
+    // （tracked-issues testing.md §54）。この 2 つの suite は `saveToDb: false` で DB を使わない。
+    // These suites hit real sites over the external network, so they run only on an explicit opt-in
+    // (`RUN_REAL_SITE_TESTS=true`); `SKIP_REAL_SITE_TESTS=true` (CI) wins over the opt-in. The decision
+    // uses the environment only: the old `!prisma` was evaluated at collection time, when `prisma` was
+    // still null (before `beforeAll`), so the suites always skipped (tracked-issues testing.md §54).
+    // These two suites use `saveToDb: false` and need no database.
+    const SKIP_REAL_SITE_TESTS =
+      process.env.SKIP_REAL_SITE_TESTS === "true" || process.env.RUN_REAL_SITE_TESTS !== "true";
 
-    describe.skipIf(SKIP_REAL_SITE_TESTS || !prisma)("stripe.com (medium tier)", () => {
+    describe.skipIf(SKIP_REAL_SITE_TESTS)("stripe.com (medium tier)", () => {
       it(
         "page.analyzeが成功する（save_to_db=false）",
         async () => {
@@ -281,7 +291,7 @@ describe("WebGLサイト E2Eテスト", () => {
       );
     });
 
-    describe.skipIf(SKIP_REAL_SITE_TESTS || !prisma)("supabase.com (medium tier)", () => {
+    describe.skipIf(SKIP_REAL_SITE_TESTS)("supabase.com (medium tier)", () => {
       it(
         "page.analyzeが成功する（save_to_db=false）",
         async () => {
@@ -399,6 +409,19 @@ describe("WebGLサイト E2Eテスト", () => {
   // ==========================================================================
 
   describe("パフォーマンス", () => {
+    /** fn を warm-up 後に N 回計測し、中央値(ms)を返す。外れ値(GC・runner 競合)に強い。 */
+    const medianDurationMs = (fn: () => unknown, runs = 101): number => {
+      fn();
+      const samples: number[] = [];
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        fn();
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return samples[Math.floor(samples.length / 2)] ?? Number.POSITIVE_INFINITY;
+    };
+
     it("SiteTier検出は1ms以内", () => {
       const urls = [
         "https://resn.co.nz",
@@ -408,11 +431,10 @@ describe("WebGLサイト E2Eテスト", () => {
       ];
 
       for (const url of urls) {
-        const start = performance.now();
-        detectSiteTier(url);
-        const duration = performance.now() - start;
+        // 単発の壁時計は共有 runner で揺れるため、N 回の中央値で見る
+        const median = medianDurationMs(() => detectSiteTier(url));
 
-        expect(duration).toBeLessThan(1);
+        expect(median).toBeLessThan(1);
       }
     });
 
@@ -425,11 +447,10 @@ describe("WebGLサイト E2Eテスト", () => {
       ];
 
       for (const url of urls) {
-        const start = performance.now();
-        preDetectWebGL(url);
-        const duration = performance.now() - start;
+        // 単発の壁時計は共有 runner で揺れるため、N 回の中央値で見る
+        const median = medianDurationMs(() => preDetectWebGL(url));
 
-        expect(duration).toBeLessThan(1);
+        expect(median).toBeLessThan(1);
       }
     });
 

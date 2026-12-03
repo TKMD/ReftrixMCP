@@ -6,7 +6,8 @@
  * design.verify_reproduction: 候補 HTML/CSS をオフライン・スクリプト無効で描画する。
  *
  * Security boundary (INV-SEC-VERIFY-REPRO-OFFLINE-001 / INV-SEC-VERIFY-REPRO-NO-JS-001):
- * - the browser is started with `launchChromium()` (egress guard proxy stays on);
+ * - the browser is started with `launchChromium()` (egress guard proxy stays on) and, because the page runs
+ *   no JS and needs no WebGL, with NO_WEBGL_SANDBOXED_ARGS (the GPU process is sandboxed too, SEC M-2);
  * - a fresh context with `javaScriptEnabled: false` and `offline: true`;
  * - every request that is not a `data:` URL is aborted and only COUNTED (host names are
  *   never kept: the candidate is not echoed, stored or logged);
@@ -18,7 +19,9 @@
  * @module services/design/reproduction-render.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import type { Browser, BrowserContext } from "playwright";
+import { NO_WEBGL_SANDBOXED_ARGS } from "../../utils/gpu-browser-args";
 import { launchChromium } from "../../utils/launch-chromium";
 import { partBboxLaunchSemaphore } from "../../utils/launch-semaphore";
 import { logger } from "../../utils/logger";
@@ -143,7 +146,8 @@ export async function renderCandidate(
     Math.min(MAX_RENDER_WIDTH_PX, Math.round(input.width))
   );
   const height = Math.max(1, Math.min(MAX_RENDER_HEIGHT_PX, Math.round(input.height)));
-  const launch = deps.launch ?? ((): Promise<Browser> => launchChromium());
+  const launch =
+    deps.launch ?? ((): Promise<Browser> => launchChromium({ args: [...NO_WEBGL_SANDBOXED_ARGS] }));
 
   const deadlineMs = deps.deadlineMs ?? RENDER_DEADLINE_MS;
 
@@ -160,7 +164,7 @@ export async function renderCandidate(
       throw new Error("render deadline exceeded");
     }
     browser = launched;
-    const context: BrowserContext = await browser.newContext({
+    const context: BrowserContext = await newLeasedContext(browser, {
       javaScriptEnabled: false,
       offline: true,
       viewport: { width, height },

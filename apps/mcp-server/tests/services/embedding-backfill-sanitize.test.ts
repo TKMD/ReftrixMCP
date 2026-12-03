@@ -36,27 +36,27 @@ describe("embedding-backfill.service — SEC-S-01 + FIND-SEC-01 sanitize (9 loc)
     expect(source).not.toMatch(/error instanceof Error \? error\.message : String\(error\)/);
   });
 
-  it("section[...] loc uses row.id.slice(0, 8) + sanitizeErrorMessage", () => {
+  it("section[...] loc uses truncateAuditTargetId(row.id) + sanitizeErrorMessage", () => {
     expect(source).toMatch(
-      /section\[\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}\]: \$\{sanitizeErrorMessage\(error\)\}/
+      /section\[\$\{truncateAuditTargetId\(row\.id\)\}\]: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 
   it("motion[...] loc uses row.id truncation + sanitize", () => {
     expect(source).toMatch(
-      /motion\[\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}\]: \$\{sanitizeErrorMessage\(error\)\}/
+      /motion\[\$\{truncateAuditTargetId\(row\.id\)\}\]: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 
   it("background[...] loc uses row.id truncation + sanitize", () => {
     expect(source).toMatch(
-      /background\[\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}\]: \$\{sanitizeErrorMessage\(error\)\}/
+      /background\[\$\{truncateAuditTargetId\(row\.id\)\}\]: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 
   it("jsAnimation[...] loc uses row.id truncation + sanitize", () => {
     expect(source).toMatch(
-      /jsAnimation\[\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}\]: \$\{sanitizeErrorMessage\(error\)\}/
+      /jsAnimation\[\$\{truncateAuditTargetId\(row\.id\)\}\]: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 
@@ -66,7 +66,7 @@ describe("embedding-backfill.service — SEC-S-01 + FIND-SEC-01 sanitize (9 loc)
 
   it("responsive-<row> loc uses row.id truncation + sanitize", () => {
     expect(source).toMatch(
-      /responsive-\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}: \$\{sanitizeErrorMessage\(error\)\}/
+      /responsive-\$\{truncateAuditTargetId\(row\.id\)\}: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 
@@ -76,7 +76,7 @@ describe("embedding-backfill.service — SEC-S-01 + FIND-SEC-01 sanitize (9 loc)
 
   it("part[...] loc uses row.id truncation + sanitize", () => {
     expect(source).toMatch(
-      /part\[\$\{row\.id\.slice\(0, 8\) \+ "\.\.\."\}\]: \$\{sanitizeErrorMessage\(error\)\}/
+      /part\[\$\{truncateAuditTargetId\(row\.id\)\}\]: \$\{sanitizeErrorMessage\(error\)\}/
     );
   });
 

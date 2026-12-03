@@ -6,7 +6,11 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
 
-import { clearEgressCacheForTesting, setEgressResolverForTesting } from "@reftrixmcp/core";
+import {
+  clearEgressCacheForTesting,
+  EGRESS_MAX_HEADER_SIZE_BYTES,
+  setEgressResolverForTesting,
+} from "@reftrixmcp/core";
 import {
   getEgressGuardProxyServer,
   resolveEgressTarget,
@@ -215,6 +219,80 @@ describe("egress guard proxy server", () => {
       lookupMock.mockReset();
       clearEgressCacheForTesting();
     }
+  });
+
+  describe("INV-SEC-SSRF-EGRESS-GUARD-001: header size cap on the plain-http path", () => {
+    const PAD = 7_000;
+    let big: http.Server;
+    let bigPort = 0;
+
+    beforeAll(async () => {
+      // ?bytes=N の応答ヘッダを返す / answers with about N bytes of response headers
+      big = http.createServer({ maxHeaderSize: 4 * EGRESS_MAX_HEADER_SIZE_BYTES }, (req, res) => {
+        const bytes = Number(new URL(req.url ?? "/", "http://x").searchParams.get("bytes") ?? 0);
+        for (let i = 0; i < Math.ceil(bytes / PAD); i += 1)
+          res.setHeader(`x-pad-${i}`, "a".repeat(PAD));
+        res.writeHead(200, { "content-type": "text/plain" }).end("BIG");
+      });
+      await new Promise<void>((r) => big.listen(0, "127.0.0.1", r));
+      bigPort = (big.address() as AddressInfo).port;
+    });
+
+    afterAll(async () => {
+      await new Promise<void>((r) => big.close(() => r()));
+    });
+
+    /** 手元のクライアントは上限を十分大きくし、プロキシの上限だけを測る / client cap is generous */
+    function bigGet(
+      url: string,
+      headers: Record<string, string> = {}
+    ): Promise<{ status: number; body: string }> {
+      return new Promise((resolve) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            method: "GET",
+            path: url,
+            headers,
+            maxHeaderSize: 4 * EGRESS_MAX_HEADER_SIZE_BYTES,
+          },
+          (res) => {
+            let body = "";
+            res.on("data", (c: Buffer) => (body += c.toString()));
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+            res.on("error", () => resolve({ status: 0, body: "" }));
+          }
+        );
+        req.on("error", () => resolve({ status: 0, body: "" }));
+        req.end();
+      });
+    }
+
+    it("forwards an http:// response with about 20 KB of headers", async () => {
+      setEgressGuardAllowlistForTesting([`127.0.0.1:${bigPort}`]);
+      expect(await bigGet(`http://127.0.0.1:${bigPort}/?bytes=20000`)).toEqual({
+        status: 200,
+        body: "BIG",
+      });
+    });
+
+    it("fails closed when the upstream headers exceed the cap", async () => {
+      setEgressGuardAllowlistForTesting([`127.0.0.1:${bigPort}`]);
+      const bytes = EGRESS_MAX_HEADER_SIZE_BYTES + 4 * PAD;
+      const r = await bigGet(`http://127.0.0.1:${bigPort}/?bytes=${bytes}`);
+      expect(r.status).toBe(0);
+      expect(r.body).not.toContain("BIG");
+    });
+
+    it("reads a browser request with about 20 KB of headers", async () => {
+      setEgressGuardAllowlistForTesting([`127.0.0.1:${bigPort}`]);
+      const cookie = Array.from({ length: 5 }, (_, i) => `c${i}=${"b".repeat(4_000)}`).join("; ");
+      expect(await bigGet(`http://127.0.0.1:${bigPort}/`, { cookie })).toEqual({
+        status: 200,
+        body: "BIG",
+      });
+    });
   });
 
   it("rejects malformed requests", async () => {

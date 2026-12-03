@@ -92,6 +92,7 @@ import {
 // Section Merge/Split Post-Processor（過剰分割修正 + 巨大セクション再分割）
 import { postProcessSections } from "../services/page/section-postprocessor.service";
 import { sanitizeErrorMessage } from "../utils/sanitize-error";
+import { JobFailureError, toJobFailureError, type JobFailure } from "../utils/job-failure";
 // Plan v3 Track T4 (PR-V3-T4) — Pre-Return Pause failure-path race closure
 // Plan v3 Track T4 (PR-V3-T4) — Pre-Return Pause failure-path race closure
 import {
@@ -151,6 +152,7 @@ import { saveFrameAnalysisToDb } from "../services/motion/frame-analysis-save.he
 // PR-B (v0.4.0 PR7e P4): Phase 0 Early INSERT (feature-flagged).
 // W0 uses the same URL normalizer as W1 for deterministic upsert keys.
 import { normalizeUrlForStorage } from "../utils/url-normalizer";
+import { buildEarlyInsertUpsertArgs } from "./phases/web-page-ingest-writes";
 
 // ============================================================================
 // Phase Module Imports (TDA-C1 refactoring)
@@ -179,6 +181,7 @@ import {
   generateJsAnimationTextRepresentation,
   unloadOllamaVisionModel,
   truncateSkipDetail,
+  warnIfLockNotLongerThanWatchdog,
 } from "./phases/types";
 import { processIngestPhase } from "./phases/phase-0-ingest";
 // v0.4.0 PR7e-α (バグ④ fix): PhasedDbHandler で analysisPhaseStatus /
@@ -196,6 +199,8 @@ import {
   applyPostJobMemoryGate,
   registerCompletedListenerAndExit,
 } from "./shared/post-job-lifecycle";
+import { requestPlannedRestart } from "./shared/planned-restart-request";
+import { exitUnlessShutdownArrives } from "./shared/restart-safety-exit";
 import { processLayoutPhase } from "./phases/phase-1-layout";
 import { processMotionPhase } from "./phases/phase-2-motion";
 import { processQualityPhase } from "./phases/phase-3-quality";
@@ -277,6 +282,10 @@ import {
 // PR-V3-T1a: parent_rss_ceiling_scaled audit action SSOT constant
 import { AUDIT_ACTION_PARENT_RSS_CEILING_SCALED } from "../audit/audit-actions";
 import { trimParentRssAndDecide } from "./phases/phase5-parent-rss-trim";
+import {
+  buildNewRunBackfillStatusData,
+  resetBackfillRetryBudgetForNewRun,
+} from "./phases/backfill-status-update";
 
 // ============================================================================
 // Embedding DI factories initialization
@@ -336,6 +345,37 @@ const gpuResourceManager = GpuResourceManager.getInstance();
  * When 0, the gate is disabled (unlimited jobs per process).
  */
 const _preReturnPauseEnabled = safeParseInt(process.env.WORKER_MAX_JOBS_BEFORE_RESTART, 1) > 0;
+
+/**
+ * Set by {@link createPageAnalyzeWorker}: starts `worker.close()` without awaiting it, so BullMQ's
+ * `moveToFailed` runs with `fetchNext=false` (it checks `closing`) and no waiting job is pulled into a
+ * process that is about to restart. `createPageAnalyzeWorker` が設定する。`worker.close()` を待たずに
+ * 始め、BullMQ の `moveToFailed` が `fetchNext=false` で動くようにする（再起動するプロセスに次の job を
+ * 取り込まない）。
+ */
+let _stopFetchingBeforeRestart: (() => void) | null = null;
+
+/**
+ * After a progress-watchdog fire: ask the supervisor for the planned restart (same as
+ * `maxJobsBeforeRestart`), and when it was sent, stop fetching before the processor throws.
+ * This is not the pause INV-NEXT-JOB-RACE-001 forbids: that invariant keeps an ordinary failure from
+ * leaving a paused worker that nothing restarts. Here the restart is already requested, the hung body
+ * may still hold resources, and a job fetched now would be killed with the process. `close()` lets the
+ * failing job settle first and is idempotent with the supervisor's shutdown. Without an IPC channel
+ * (no supervisor) nothing would restart the process, so it keeps fetching. A sent request can still
+ * be dropped by the supervisor, so after the close the process exits (code 1) when no `shutdown`
+ * arrives in time (`exitUnlessShutdownArrives`).
+ * 進捗 watchdog の発火後: supervisor に計画的再起動を求め、送れたら processor が throw する前に取得を
+ * 止める。INV-NEXT-JOB-RACE-001 が禁じる pause（普通の失敗で誰も再起動しない paused worker を残す）とは
+ * 違う。再起動は要求済みで、止まった本体は資源を持ちうるので、ここで取った job はプロセスと一緒に
+ * 殺される。IPC が無い（supervisor 外）ときは再起動されないので取得を続ける。送れた要求も supervisor が
+ * 捨てうるので、close の後に `shutdown` が間に合わなければ code 1 で終了する（`exitUnlessShutdownArrives`）。
+ */
+function restartAfterWatchdog(): void {
+  if (requestPlannedRestart("page", "progress_watchdog")) {
+    _stopFetchingBeforeRestart?.();
+  }
+}
 
 /**
  * Plan v1.1 candidate B / ADR-0034 Amendment 5: the module-level
@@ -836,7 +876,7 @@ async function dispatchBackfillJobsForPage(params: {
  * `embedding-backfill` Queue へ一括 enqueue する。
  *
  * 流れ / Flow:
- *   1. retry cap (`SKIP_RECOVERY_RETRY_CAP`) 確認 — 超過なら `failed` 固定 + audit log
+ *   1. 現在の retry 回数を読む（`retryCountAfter` を返すため。上限の判定はしない。下記）
  *   2. back-pressure (`checkBackfillQueueBackPressure`) 確認 — 超過なら `skipped_*` のまま残し cron 補完
  *   3. CAS guard (`updateMany` WHERE `skipped_*` / `in_progress`) で `queued` 遷移 +
  *      `embeddingBackfillRetryCount` インクリメント
@@ -847,18 +887,31 @@ async function dispatchBackfillJobsForPage(params: {
  * `embedding-backfill` Queue when full Phase 5 skip is detected.
  *
  * Steps:
- *   1. Check retry cap; pin to `failed` + audit log if exceeded
+ *   1. Read the current retry count (for `retryCountAfter`; no cap check, see below)
  *   2. Check back-pressure; leave `skipped_*` for cron recovery if exceeded
  *   3. CAS guard transitions to `queued` and increments retry count
  *   4. Enqueue all 7 categories (screenshot-required categories check path)
  *   5. memory_pressure path adds initial `delay`; exponential backoff is applied
  *      independently on retry
  *
+ * retry 上限をここで見ない理由 / Why there is no retry-cap check here:
+ *   retry 回数は解析 1 回あたりの予算で（ADR-0008 §8 追記）、この関数を呼ぶ前に同じ解析が
+ *   解析の開始（`resetBackfillRetryBudgetForNewRun`）と skipped_* の書き込み
+ *   （`buildNewRunBackfillStatusData`）で 0 に戻している。ここは解析の最初の再投入なので
+ *   上限には届かない。以前あった上限の分岐（`failed` 固定 + `backfill_retry_exhausted`）は
+ *   到達しない分岐だったので削除した。上限は再投入を繰り返す reconciliation cron が見る。
+ *   The retry count is a per-analysis budget (ADR-0008 §8 addendum) that the same
+ *   analysis resets to 0 at its start (`resetBackfillRetryBudgetForNewRun`) and in
+ *   its skipped_* write (`buildNewRunBackfillStatusData`) before this runs. This is
+ *   the analysis's first re-enqueue, so it can never be at the cap; the former cap
+ *   branch (pin `failed` + `backfill_retry_exhausted`) was unreachable and is
+ *   removed. The reconciliation cron, which repeats re-enqueues, enforces the cap.
+ *
  * 戻り値 / Returns:
- * - `enqueuedCategories`: 実際に enqueue したカテゴリ一覧（CAS 失敗 / cap 超過時は空配列）
- *   Categories actually enqueued (empty on CAS failure / retry cap exceeded).
- * - `reason`: 非 enqueue パスの原因（`retry_cap_exceeded` / `cas_failed` 等）。enqueue 成功時は null。
- *   Non-enqueue reason (`retry_cap_exceeded` / `cas_failed` / etc). null on enqueue success.
+ * - `enqueuedCategories`: 実際に enqueue したカテゴリ一覧（CAS 失敗等の非 enqueue パスでは空配列）
+ *   Categories actually enqueued (empty on CAS failure and the other non-enqueue paths).
+ * - `reason`: 非 enqueue パスの原因（`cas_failed` / `concurrent_transition` 等）。enqueue 成功時は null。
+ *   Non-enqueue reason (`cas_failed` / `concurrent_transition` / etc). null on enqueue success.
  * - `retryCountAfter`: CAS increment 後の retry count（enqueue パスのみ有効、それ以外は undefined）。
  *   PR7b (ADR-0008 #7): `backfillPending.skip_recovery.retryCount` に露出するため返却。
  *   Retry count after CAS increment (enqueue path only). PR7b (ADR-0008 #7): returned
@@ -884,7 +937,7 @@ async function dispatchSkipRecoveryBackfill(params: {
 }> {
   const { webPageId, skipReason, backfillStatus, screenshotStoragePath } = params;
 
-  // -- Step 1: Retry cap (SEC HIGH-1) ----------------------------------------
+  // -- Step 1: Current retry count (for retryCountAfter) ---------------------
   let currentRetryCount = 0;
   try {
     const row = await prisma.webPage.findUnique({
@@ -898,45 +951,6 @@ async function dispatchSkipRecoveryBackfill(params: {
       webPageId: truncateAuditTargetId(webPageId),
     });
     return { enqueuedCategories: [], reason: "retry_count_fetch_failed" };
-  }
-
-  if (currentRetryCount >= SKIP_RECOVERY_RETRY_CAP) {
-    // 5 回超過: failed 固定 + audit log
-    // Exceeded 5 retries: pin to failed + audit log
-    try {
-      await prisma.webPage.updateMany({
-        where: { id: webPageId, embeddingBackfillStatus: { in: [backfillStatus] } },
-        data: { embeddingBackfillStatus: "failed", embeddingBackfillStartedAt: null },
-      });
-    } catch (updateError) {
-      logger.warn("[PageAnalyzeWorker] Failed to pin embeddingBackfillStatus to failed", {
-        error: sanitizeErrorMessage(updateError),
-        webPageId: truncateAuditTargetId(webPageId),
-      });
-    }
-    try {
-      await getAuditLogService().log({
-        action: "backfill_retry_exhausted",
-        actor: "page-analyze-worker",
-        targetType: "web_page",
-        targetId: webPageId,
-        details: {
-          retryCount: currentRetryCount,
-          retryCap: SKIP_RECOVERY_RETRY_CAP,
-          skipReason,
-          backfillStatus,
-        },
-        result: "denied",
-      });
-    } catch {
-      /* audit log 失敗は致命的でない / non-fatal */
-    }
-    logger.warn("[PageAnalyzeWorker] Skip recovery retry cap exceeded — pinned to failed", {
-      webPageId: truncateAuditTargetId(webPageId),
-      retryCount: currentRetryCount,
-      retryCap: SKIP_RECOVERY_RETRY_CAP,
-    });
-    return { enqueuedCategories: [], reason: "retry_cap_exceeded" };
   }
 
   // -- Step 2: Back-pressure (SEC HIGH-2) ------------------------------------
@@ -1322,6 +1336,10 @@ function skipReasonToBackfillStatus(reason: EmbeddingSkipReason): EmbeddingBackf
     case "vision_probe_failed_at_phase5_start":
     case "partial_chunked_<n>_of_<total>":
     case "screenshot_truncated":
+    case "section_visual_recapture_transient":
+      // transient-recapture-convergence (ADR-0018 Amendment 13 addendum):
+      // `section_visual_recapture_transient` (section-only, NON-terminal) shares the
+      // `skipped_fork_error` retry bucket with `screenshot_truncated`.
       // ADR-0018 Amendment 13 (truncated-screenshot data-loss fix, Plan §5.4):
       // `screenshot_truncated` is the NON-terminal bounded-retryable reason for a
       // part/section off-screen ONLY because the persisted screenshot was
@@ -1505,15 +1523,9 @@ async function updateEmbeddingBackfillStatus(
   context: { url: string; reason?: EmbeddingSkipReason | undefined }
 ): Promise<void> {
   try {
-    const isActive = status === "queued" || status === "in_progress";
-    const isSkipped = status === "skipped_fork_error" || status === "skipped_memory_pressure";
     await prisma.webPage.update({
       where: { id: webPageId },
-      data: {
-        embeddingBackfillStatus: status,
-        embeddingBackfillStartedAt: isActive ? new Date() : null,
-        embeddingBackfillSkippedAt: isSkipped ? new Date() : null,
-      },
+      data: buildNewRunBackfillStatusData(status, new Date()),
     });
   } catch (updateError) {
     logger.warn("[PageAnalyzeWorker] Failed to update embeddingBackfillStatus", {
@@ -1522,6 +1534,23 @@ async function updateEmbeddingBackfillStatus(
       status,
       reason: context.reason,
       url: context.url,
+    });
+  }
+}
+
+/**
+ * 解析の開始時に `web_pages.embeddingBackfillRetryCount` を 0 に戻す
+ * （{@link resetBackfillRetryBudgetForNewRun}）。DB エラーは致命的でないので warn のみ。
+ * Resets `web_pages.embeddingBackfillRetryCount` to 0 at the start of an analysis
+ * ({@link resetBackfillRetryBudgetForNewRun}). DB errors are non-fatal (warn only).
+ */
+async function resetBackfillRetryBudgetAtRunStart(webPageId: string): Promise<void> {
+  try {
+    await resetBackfillRetryBudgetForNewRun(prisma, webPageId);
+  } catch (resetError) {
+    logger.warn("[PageAnalyzeWorker] Failed to reset embeddingBackfillRetryCount at run start", {
+      error: sanitizeErrorMessage(resetError),
+      webPageId: truncateAuditTargetId(webPageId),
     });
   }
 }
@@ -1593,6 +1622,9 @@ async function processPageAnalyzeJob(
       //       (lock lost / post-stall retry / missing BullMQ Redis hash).
       //       The catch does not rethrow, so this stays fire-and-forget —
       //       only the sanitized warn log is recorded.
+      // A status change is progress: it resets the no-progress watchdog (PROGRESS_WATCHDOG_MS).
+      // 状態の変化は進捗。進捗 watchdog（PROGRESS_WATCHDOG_MS）を戻す。
+      lockExtender.markProgress();
       job.updateProgress(progress).catch((err: unknown) => {
         logger.warn("[PageAnalyzeWorker] Failed to update job progress", {
           jobId: job.id,
@@ -1657,96 +1689,81 @@ async function processPageAnalyzeJob(
   // open); worker-level lock TTL handles cleanup.
   let phasedDb: PhasedDbHandler | null = null;
 
-  // =====================================================
-  // PR-B (v0.4.0 PR7e P4): Phase 0 Early INSERT (feature-flagged, default OFF)
-  // =====================================================
-  // `PHASE0_EARLY_INSERT=true` の場合、`processIngestPhase` を呼ぶ前に
-  // `web_pages` の最小行を upsert する (W0)。これにより Phase 0 の早期
-  // 失敗 (robots.txt block / SSRF / DNS NXDOMAIN 等) でも DB 行が残り、
-  // failure-path の `markAnalysisFailed` / inline update が P2025 で空振り
-  // しなくなる。W0 の本旨は `actualWebPageId` を確定することであり、
-  // `htmlContent` / `htmlHash` は Phase 0.5 (W1) まで書き込まない。
-  //
-  // When `PHASE0_EARLY_INSERT=true`, upsert a minimal `web_pages` row BEFORE
-  // `processIngestPhase` starts (W0). This ensures that early Phase 0
-  // failures (robots.txt / SSRF / DNS) still leave a DB row, so the
-  // failure-path `markAnalysisFailed` / inline update no longer no-ops on
-  // P2025. W0 only resolves `actualWebPageId`; html content is still
-  // written later by Phase 0.5 (W1).
-  //
-  // =============================================================
-  // SAVETODB SEMANTICS — UNIFIED CONTRACT (FIND-PR-B-009)
-  // =============================================================
-  // `options.layoutOptions?.saveToDb !== false` is the canonical gate for
-  // ALL `web_pages` upsert writes in the ingest path. This condition is
-  // intentionally symmetric at two call sites:
-  //   - W0: page-analyze-worker.ts (this block) — early INSERT under
-  //         `PHASE0_EARLY_INSERT=true`, writes `analysisStatus='pending'`.
-  //   - W1: phase-0-ingest.ts:~201 — html/hash/crawledAt upsert after
-  //         `processIngestPhase` succeeds (does NOT overwrite
-  //         `analysisStatus` when W0 already set it).
-  //
-  // Contract:
-  //   - `saveToDb === undefined` (default) → PERSIST (treated as enabled).
-  //   - `saveToDb === true` → PERSIST.
-  //   - `saveToDb === false` → SKIP (explicit opt-out; transient analysis).
-  //
-  // Both sites MUST use `!== false` (not `=== true`) to preserve the default
-  // behavior. Flipping one site to `=== true` will desynchronize W0/W1 and
-  // break INV-PAGE-QUEUE-001-C (PHASE0_EARLY_INSERT failure-path persistence).
-  // Any future change to this semantics requires an ADR amendment.
-  // =============================================================
-  const phase0EarlyInsertEnabled = isPhase0EarlyInsertEnabled();
-  if (phase0EarlyInsertEnabled && options.layoutOptions?.saveToDb !== false) {
-    try {
-      const normalizedUrlForEarlyInsert = normalizeUrlForStorage(url);
-      const earlyUpsert = await prisma.webPage.upsert({
-        where: { url: normalizedUrlForEarlyInsert },
-        create: {
-          id: webPageId,
-          url: normalizedUrlForEarlyInsert,
-          title: null,
-          description: null,
-          sourceType: "user_provided",
-          usageScope: "inspiration_only",
-          crawledAt: new Date(),
-          analysisStatus: "pending",
-        },
-        update: {
-          // 既存行は `analysisStatus='pending'` に戻すだけ (retry 想定)。
-          // `htmlContent` / `htmlHash` は Phase 0.5 (W1) で書き換える。
-          // Existing row: reset `analysisStatus='pending'` only (retry flow).
-          // `htmlContent` / `htmlHash` are refreshed later by Phase 0.5 (W1).
-          analysisStatus: "pending",
-          analysisError: null,
-          analysisCompletedAt: null,
-          lastAnalyzedPhase: null,
-        },
-        select: { id: true },
-      });
-      state.actualWebPageId = earlyUpsert.id;
-      if (isDevelopment()) {
-        logger.debug("[PageAnalyzeWorker] Phase 0 Early INSERT complete", {
-          requestedWebPageId: truncateAuditTargetId(webPageId),
-          actualWebPageId: truncateAuditTargetId(state.actualWebPageId),
+  // The job body. It runs raced against the progress watchdog (`lockExtender.watchdog`): a body that
+  // makes no progress for PROGRESS_WATCHDOG_MS is failed with JOB_STALLED through the catch below.
+  // job の本体。進捗 watchdog（`lockExtender.watchdog`）と race させ、PROGRESS_WATCHDOG_MS の間
+  // 進捗が無ければ下の catch を通して JOB_STALLED で失敗にする。
+  const runPipeline = async (): Promise<PageAnalyzeJobResult> => {
+    // =====================================================
+    // PR-B (v0.4.0 PR7e P4): Phase 0 Early INSERT (feature-flagged, default OFF)
+    // =====================================================
+    // `PHASE0_EARLY_INSERT=true` の場合、`processIngestPhase` を呼ぶ前に
+    // `web_pages` の最小行を upsert する (W0)。これにより Phase 0 の早期
+    // 失敗 (robots.txt block / SSRF / DNS NXDOMAIN 等) でも DB 行が残り、
+    // failure-path の `markAnalysisFailed` / inline update が P2025 で空振り
+    // しなくなる。W0 の本旨は `actualWebPageId` を確定することであり、
+    // `htmlContent` / `htmlHash` は Phase 0.5 (W1) まで書き込まない。
+    //
+    // When `PHASE0_EARLY_INSERT=true`, upsert a minimal `web_pages` row BEFORE
+    // `processIngestPhase` starts (W0). This ensures that early Phase 0
+    // failures (robots.txt / SSRF / DNS) still leave a DB row, so the
+    // failure-path `markAnalysisFailed` / inline update no longer no-ops on
+    // P2025. W0 only resolves `actualWebPageId`; html content is still
+    // written later by Phase 0.5 (W1).
+    //
+    // =============================================================
+    // SAVETODB SEMANTICS — UNIFIED CONTRACT (FIND-PR-B-009)
+    // =============================================================
+    // `options.layoutOptions?.saveToDb !== false` is the canonical gate for
+    // ALL `web_pages` upsert writes in the ingest path. This condition is
+    // intentionally symmetric at two call sites:
+    //   - W0: page-analyze-worker.ts (this block) — early INSERT under
+    //         `PHASE0_EARLY_INSERT=true`, writes `analysisStatus='pending'`.
+    //   - W1: phase-0-ingest.ts:~201 — html/hash/crawledAt upsert after
+    //         `processIngestPhase` succeeds (does NOT overwrite
+    //         `analysisStatus` when W0 already set it).
+    //
+    // Contract:
+    //   - `saveToDb === undefined` (default) → PERSIST (treated as enabled).
+    //   - `saveToDb === true` → PERSIST.
+    //   - `saveToDb === false` → SKIP (explicit opt-out; transient analysis).
+    //
+    // Both sites MUST use `!== false` (not `=== true`) to preserve the default
+    // behavior. Flipping one site to `=== true` will desynchronize W0/W1 and
+    // break INV-PAGE-QUEUE-001-C (PHASE0_EARLY_INSERT failure-path persistence).
+    // Any future change to this semantics requires an ADR amendment.
+    // =============================================================
+    const phase0EarlyInsertEnabled = isPhase0EarlyInsertEnabled();
+    if (phase0EarlyInsertEnabled && options.layoutOptions?.saveToDb !== false) {
+      try {
+        const normalizedUrlForEarlyInsert = normalizeUrlForStorage(url);
+        // 引数は web-page-ingest-writes.ts で組み立てる（常設テストも同じ関数を使う、§58 L-3）
+        // Arguments are built in web-page-ingest-writes.ts (the standing test uses the same function)
+        const earlyUpsert = await prisma.webPage.upsert(
+          buildEarlyInsertUpsertArgs({ webPageId, normalizedUrl: normalizedUrlForEarlyInsert })
+        );
+        state.actualWebPageId = earlyUpsert.id;
+        if (isDevelopment()) {
+          logger.debug("[PageAnalyzeWorker] Phase 0 Early INSERT complete", {
+            requestedWebPageId: truncateAuditTargetId(webPageId),
+            actualWebPageId: truncateAuditTargetId(state.actualWebPageId),
+            url,
+          });
+        }
+      } catch (earlyUpsertError) {
+        // fail-open: Early INSERT 失敗は non-fatal で続行する。
+        // 後続の Phase 0.5 (W1) が通常経路で行を作る想定。
+        //
+        // fail-open: Early INSERT failure is non-fatal; continue so Phase 0.5
+        // (W1) can create the row along the legacy path.
+        logger.warn("[PageAnalyzeWorker] Phase 0 Early INSERT failed (non-fatal, continuing)", {
+          error: sanitizeErrorMessage(earlyUpsertError),
+          webPageId: truncateAuditTargetId(webPageId),
           url,
         });
       }
-    } catch (earlyUpsertError) {
-      // fail-open: Early INSERT 失敗は non-fatal で続行する。
-      // 後続の Phase 0.5 (W1) が通常経路で行を作る想定。
-      //
-      // fail-open: Early INSERT failure is non-fatal; continue so Phase 0.5
-      // (W1) can create the row along the legacy path.
-      logger.warn("[PageAnalyzeWorker] Phase 0 Early INSERT failed (non-fatal, continuing)", {
-        error: sanitizeErrorMessage(earlyUpsertError),
-        webPageId: truncateAuditTargetId(webPageId),
-        url,
-      });
     }
-  }
 
-  try {
     // =====================================================
     // Phase 0: Ingest (HTML取得) + Phase 0.5: WebPage DB Save
     // =====================================================
@@ -1788,6 +1805,12 @@ async function processPageAnalyzeJob(
       });
       phasedDb = null;
     }
+
+    // 新しい解析は新しい retry の予算で始める（ADR-0008 §8 追記）。Phase 5 の状態を
+    // 書かずに終わる解析でも、前回までの回数を残さない。
+    // A new analysis starts with a fresh retry budget (ADR-0008 §8 addendum), also
+    // when it ends without writing a Phase 5 status.
+    await resetBackfillRetryBudgetAtRunStart(state.actualWebPageId);
 
     // =====================================================
     // Plan v3 Track T4 (PR-V3-T4) UNBLOCK-T4-02 — INV-WORKER-PID-IDENTITY-005
@@ -3108,6 +3131,12 @@ async function processPageAnalyzeJob(
       }
     }
 
+    return result;
+  };
+
+  try {
+    const result = await Promise.race([runPipeline(), lockExtender.watchdog]);
+
     // =====================================================
     // Post-job Memory Gate (success path, Plan v1.1 candidate B)
     // ADR-0034 Amendment 5 (Stage 2 `worker.pause(true)` formal removal)
@@ -3160,125 +3189,35 @@ async function processPageAnalyzeJob(
       processingTimeMs,
     });
 
-    // =====================================================
-    // Update analysisStatus to "failed" in DB
-    // Phase 0 で "pending" に設定された analysisStatus を失敗状態に更新する。
-    // actualWebPageId が設定されている場合のみ更新（Phase 0 前の失敗では未設定の可能性）。
-    //
-    // Plan v3 Track T4 (PR-V3-T4) Contract 1 — DB-write-before-exit ordering
-    // invariant: `markFailedAndAuditAtomic` runs `web_pages` UPDATE +
-    // `audit_logs` INSERT in a single Prisma transaction so the failure row
-    // and the audit_log entry commit atomically before any process.exit can
-    // fire. The phaseN is derived from `state.completedPhases` (highest +
-    // 1 → in-flight phase identifier).
-    //
-    // Plan v3 T4 Contract 1: atomic markFailedAndAuditAtomic via Prisma
-    // $transaction (DB-write-before-exit ordering invariant).
-    //
-    // UNBLOCK-T4-09 closure (analysis-status-update.test.ts +3): the local
-    // const is named `errorMessage` (not `sanitizedErrorMessage`) so the
-    // PR7e-α PhasedDbHandler test contracts continue to pass. The unsanitized
-    // raw form used for the outer logger call is renamed to `rawErrorMessage`.
-    // =====================================================
+    // Plan v3 T4 Contract 1: `markFailedAndAuditAtomic` commits the `web_pages` UPDATE and the
+    // `audit_logs` INSERT in one transaction before any exit (phaseN from `completedPhases`); the
+    // legacy fallback and the paired `release` row are in `finishFailedPageMark`. The local is
+    // named `errorMessage` (UNBLOCK-T4-09). Only when Phase 0 set `actualWebPageId`.
     if (state.actualWebPageId) {
       const errorMessage = sanitizeErrorMessage(error).slice(0, 500);
-      // Derive phaseN from state.completedPhases (highest completed → in-flight
-      // is next phase). Map AnalysisPhase → PhaseN identifier.
       const phaseN: PhaseN = derivePhaseNFromCompletedPhases(state.completedPhases);
-
       const t4Result = await markFailedAndAuditAtomic(
         prisma as unknown as FailurePathPrismaClient,
         {
           webPageId: state.actualWebPageId,
-          // PR-INGEST-FAIL-ROW / ADR-0016 Amendment 6 §Decision 2: pass the
-          // url-key so the upsert can create the terminal `failed` row when
-          // W0 did not (NOROW closure) and converge concurrent retries.
+          // PR-INGEST-FAIL-ROW / ADR-0016 Amendment 6 §Decision 2: url-key for the NOROW upsert
           normalizedUrl: state.normalizedUrl,
           errorMessage,
           phaseN,
           childPid: process.pid,
         }
       );
-
-      if (!t4Result.committed) {
-        logger.warn(
-          "[PageAnalyzeWorker] markFailedAndAuditAtomic did not commit; falling back to legacy update",
-          {
-            reason: t4Result.reason,
-            webPageId: truncateAuditTargetId(state.actualWebPageId),
-          }
-        );
-        // Legacy fallback: phasedDb.markAnalysisFailed() (preserves
-        // pre-existing PR7e-α behaviour for the transaction_aborted path).
-        if (phasedDb) {
-          try {
-            await phasedDb.markAnalysisFailed(errorMessage);
-          } catch (statusError) {
-            logger.warn(
-              "[PageAnalyzeWorker] PhasedDbHandler.markAnalysisFailed failed (non-fatal)",
-              {
-                error: sanitizeErrorMessage(statusError),
-                webPageId: truncateAuditTargetId(state.actualWebPageId),
-              }
-            );
-          }
-        } else {
-          try {
-            await prisma.webPage.update({
-              where: { id: state.actualWebPageId },
-              data: {
-                analysisStatus: "failed",
-                analysisError: errorMessage,
-                analysisCompletedAt: new Date(),
-              },
-            });
-          } catch (statusError) {
-            logger.warn("[PageAnalyzeWorker] Failed to update analysisStatus to failed", {
-              error: sanitizeErrorMessage(statusError),
-              webPageId: truncateAuditTargetId(state.actualWebPageId),
-            });
-          }
-        }
-      }
-
-      // =====================================================
-      // Plan v3 Track T4 (PR-V3-T4) UNBLOCK-T4-02 — INV-WORKER-PID-IDENTITY-005
-      //   Sub-B clear hook (failure path): record paired `release` event row.
-      // =====================================================
-      // Even on failure, record the release event so the supervisor backfill
-      // can distinguish "child reached catch tail and committed" from "true
-      // orphan (SIGKILL/OOM/segfault)". Fire-and-forget; failure to write is
-      // logged and ignored.
-      //
-      // UNBLOCK-T4-02 Sub-B clear hook (failure path, fire-and-forget).
-      if (state.workerSpawnTimeMs !== undefined) {
-        try {
-          await recordWorkerRelease(prisma as unknown as WorkerJobLifecyclePrismaClient, {
-            webPageId: state.actualWebPageId,
-            workerPid: process.pid,
-            workerSpawnTime: new Date(state.workerSpawnTimeMs),
-            workerType: "page",
-            nonce: process.env.REFTRIX_WORKER_SUPERVISOR_BOOT_TOKEN_PAGE ?? randomUUID(),
-          });
-        } catch (recordReleaseError) {
-          logger.warn(
-            "[PageAnalyzeWorker] recordWorkerRelease (failure path) outer catch (non-fatal)",
-            {
-              error: sanitizeErrorMessage(recordReleaseError),
-              webPageId: truncateAuditTargetId(state.actualWebPageId),
-            }
-          );
-        }
-      }
+      await finishFailedPageMark(t4Result, errorMessage, state, phasedDb);
     }
 
-    // Note: failure path では pause(true) を呼ばない。
-    // success path の pause は 'completed' → IPC 'job-completed' → 計画的再起動の
-    // フローで安全だが、failure path では 'failed' イベントが IPC を送信しないため、
-    // pause すると Worker が永久停止する。autorun: false で起動時レースは防止済み。
-    // Re-throw to let BullMQ record the failure
-    // Note: BullMQ will capture the error message from the thrown error
-    throw error;
+    // Watchdog fired: restart and stop fetching (restartAfterWatchdog) / watchdog 発火時は再起動
+    if (lockExtender.isStalled()) {
+      restartAfterWatchdog();
+    }
+
+    // Note: failure path では pause(true) を呼ばない（'failed' は IPC を送らず Worker が永久停止する）。
+    // Re-throw for BullMQ as a typed JobFailureError (code only; raw error in `cause`, ADR-0060).
+    throw toJobFailureError(error);
   } finally {
     // Always stop the lock extender to prevent leaked intervals
     lockExtender.stop();
@@ -3297,6 +3236,82 @@ async function processPageAnalyzeJob(
     //   throw, so no try/catch needed).
     if (state.screenshotPngPath) {
       delete state.screenshotPngPath;
+    }
+  }
+}
+
+/** Failure path, continued (moved from the catch): legacy fallback, then the `release` row / 失敗経路の続き */
+async function finishFailedPageMark(
+  t4Result: Awaited<ReturnType<typeof markFailedAndAuditAtomic>>,
+  errorMessage: string,
+  state: PipelineState,
+  phasedDb: PhasedDbHandler | null
+): Promise<void> {
+  if (!t4Result.committed) {
+    logger.warn(
+      "[PageAnalyzeWorker] markFailedAndAuditAtomic did not commit; falling back to legacy update",
+      {
+        reason: t4Result.reason,
+        webPageId: truncateAuditTargetId(state.actualWebPageId),
+      }
+    );
+    // Legacy fallback: phasedDb.markAnalysisFailed() (preserves
+    // pre-existing PR7e-α behaviour for the transaction_aborted path).
+    if (phasedDb) {
+      try {
+        await phasedDb.markAnalysisFailed(errorMessage);
+      } catch (statusError) {
+        logger.warn("[PageAnalyzeWorker] PhasedDbHandler.markAnalysisFailed failed (non-fatal)", {
+          error: sanitizeErrorMessage(statusError),
+          webPageId: truncateAuditTargetId(state.actualWebPageId),
+        });
+      }
+    } else {
+      try {
+        await prisma.webPage.update({
+          where: { id: state.actualWebPageId },
+          data: {
+            analysisStatus: "failed",
+            analysisError: errorMessage,
+            analysisCompletedAt: new Date(),
+          },
+        });
+      } catch (statusError) {
+        logger.warn("[PageAnalyzeWorker] Failed to update analysisStatus to failed", {
+          error: sanitizeErrorMessage(statusError),
+          webPageId: truncateAuditTargetId(state.actualWebPageId),
+        });
+      }
+    }
+  }
+
+  // =====================================================
+  // Plan v3 Track T4 (PR-V3-T4) UNBLOCK-T4-02 — INV-WORKER-PID-IDENTITY-005
+  //   Sub-B clear hook (failure path): record paired `release` event row.
+  // =====================================================
+  // Even on failure, record the release event so the supervisor backfill
+  // can distinguish "child reached catch tail and committed" from "true
+  // orphan (SIGKILL/OOM/segfault)". Fire-and-forget; failure to write is
+  // logged and ignored.
+  //
+  // UNBLOCK-T4-02 Sub-B clear hook (failure path, fire-and-forget).
+  if (state.workerSpawnTimeMs !== undefined) {
+    try {
+      await recordWorkerRelease(prisma as unknown as WorkerJobLifecyclePrismaClient, {
+        webPageId: state.actualWebPageId,
+        workerPid: process.pid,
+        workerSpawnTime: new Date(state.workerSpawnTimeMs),
+        workerType: "page",
+        nonce: process.env.REFTRIX_WORKER_SUPERVISOR_BOOT_TOKEN_PAGE ?? randomUUID(),
+      });
+    } catch (recordReleaseError) {
+      logger.warn(
+        "[PageAnalyzeWorker] recordWorkerRelease (failure path) outer catch (non-fatal)",
+        {
+          error: sanitizeErrorMessage(recordReleaseError),
+          webPageId: truncateAuditTargetId(state.actualWebPageId),
+        }
+      );
     }
   }
 }
@@ -3335,7 +3350,15 @@ export function createPageAnalyzeWorker(
 
   const worker = new Worker<PageAnalyzeJobData, PageAnalyzeJobResult>(
     PAGE_ANALYZE_QUEUE_NAME,
-    processPageAnalyzeJob,
+    // Every failure that leaves the processor is typed (ADR-0060): the raw error stays in `cause`.
+    // processor を出る失敗は全て型付き（生のエラーは `cause` に残る）。
+    async (job, token) => {
+      try {
+        return await processPageAnalyzeJob(job, token);
+      } catch (error) {
+        throw toJobFailureError(error);
+      }
+    },
     {
       // BullMQ 公式必須: Worker 接続では `maxRetriesPerRequest: null` を強制する
       // (BZPOPMIN blocking command が N 回失敗で中断されるのを防ぐ)。
@@ -3421,6 +3444,22 @@ export function createPageAnalyzeWorker(
   // enforced in CI for helper-routed listeners as well.
   registerCompletedListenerAndExit(worker, "page-analyze");
 
+  // Progress watchdog (INV-WORKER-PROGRESS-WATCHDOG-001): stop fetching before a stalled job fails,
+  // and warn when an env-derived lock duration is not longer than the watchdog.
+  // 進捗 watchdog: 止まった job を失敗にする前に取得を止める。lock 期間が watchdog 以下なら warn。
+  // If the supervisor drops the restart request, exit after a bounded wait so it restarts us.
+  // supervisor が再起動の要求を捨てたら、上限付きの待ちの後に終了して再起動させる。
+  _stopFetchingBeforeRestart = (): void => {
+    exitUnlessShutdownArrives(
+      worker.close().catch((closeError: unknown) => {
+        logger.warn("[PageAnalyzeWorker] Worker close after the progress watchdog failed", {
+          error: closeError instanceof Error ? closeError.message : String(closeError),
+        });
+      })
+    );
+  };
+  warnIfLockNotLongerThanWatchdog(lockDuration);
+
   worker.on("failed", (job, error) => {
     // PR7c F3: CWE-209 統一 — sanitizeErrorMessage で PII/内部構造漏洩を防御
     // PR7c F3: CWE-209 unification — sanitizeErrorMessage prevents PII / internal structure leakage
@@ -3454,7 +3493,11 @@ export function createPageAnalyzeWorker(
           webPageId: job.data?.webPageId ?? "",
           url: job.data?.url ?? "",
         },
-        moveToFailed: async (err: Error, token: string, fetchNext?: boolean): Promise<void> => {
+        moveToFailed: async (
+          err: JobFailureError,
+          token: string,
+          fetchNext?: boolean
+        ): Promise<void> => {
           await job.moveToFailed(err, token, fetchNext);
         },
         moveToCompleted: async (
@@ -3465,6 +3508,12 @@ export function createPageAnalyzeWorker(
           await job.moveToCompleted(returnValue as PageAnalyzeJobResult, token, fetchNext);
         },
         getState: async (): Promise<string> => job.getState(),
+        // The lock key itself (`<prefix>:<queue>:<jobId>:lock`), not processedOn.
+        // ロックキーそのもので処理中の worker がいるかを判定する。
+        isLocked: async (): Promise<boolean> => {
+          const client = await recoveryQueue.client;
+          return (await client.exists(recoveryQueue.toKey(`${stalledJobId}:lock`))) === 1;
+        },
       };
     },
   };
@@ -3507,10 +3556,10 @@ export function createPageAnalyzeWorker(
       }));
   };
 
-  const moveToFailedFn = async (failJobId: string, reason: string): Promise<void> => {
+  const moveToFailedFn = async (failJobId: string, reason: JobFailure): Promise<void> => {
     const job = await recoveryQueue.getJob(failJobId);
     if (job) {
-      await job.moveToFailed(new Error(reason), "0", false);
+      await job.moveToFailed(new JobFailureError(reason), "0", false);
     }
   };
 
@@ -3627,6 +3676,10 @@ export {
   // v0.4.0 PR7b: Test-only exports — disposePhase4Memory / SKIP_RECOVERY_RETRY_CAP
   disposePhase4Memory,
   SKIP_RECOVERY_RETRY_CAP,
+  // テスト用 export（INV-BACKFILL-RETRY-RESET-ON-NEW-RUN-001 の prisma mock テスト）
+  // Test-only exports (prisma-mock test of INV-BACKFILL-RETRY-RESET-ON-NEW-RUN-001)
+  updateEmbeddingBackfillStatus,
+  resetBackfillRetryBudgetAtRunStart,
 };
 // PR-BACKFILL-TERMINAL (系統A): `resolveBackfillDispatchCategories` is exported
 // inline at its declaration (drift-proof dispatch category resolver, pinned by

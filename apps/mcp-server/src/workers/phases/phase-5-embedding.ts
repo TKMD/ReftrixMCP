@@ -74,6 +74,7 @@ import {
   truncateSkipDetail,
   partVisualPendingExclusionPredicate,
   sectionVisualPendingExclusionPredicate,
+  SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON,
   type PartVisualWritableSkipReason,
   type SectionVisualWritableSkipReason,
 } from "./types";
@@ -1623,6 +1624,8 @@ interface SectionVisualEmbeddingLoopParams {
   recheckRobotsTxt?: boolean | undefined;
   /** PR-B: robots.txt 尊重オーバーライド (recheckRobotsTxt 時のみ参照)。 */
   respectRobotsTxt?: boolean | undefined;
+  /** backfill の run なら true（`markUnresolvedDynamicFallbackSections`）/ true on a backfill run */
+  backfillTerminalMarkers?: boolean | undefined;
 }
 
 /**
@@ -1767,6 +1770,7 @@ async function processSectionVisualEmbeddingLoop(
     rawScreenshotMeta,
     recheckRobotsTxt = false,
     respectRobotsTxt,
+    backfillTerminalMarkers,
   } = loopParams;
 
   const SECTION_FALLBACK_TIMEOUT_MS = 300_000; // 300s cumulative timeout
@@ -1843,7 +1847,7 @@ async function processSectionVisualEmbeddingLoop(
         await prisma.$executeRawUnsafe(
           `UPDATE section_embeddings
              SET vision_skip_reason = $1
-           WHERE id = $2::uuid AND vision_skip_reason IS NULL`,
+           WHERE id = $2::uuid AND ${SECTION_MARKER_WRITABLE_GUARD}`,
           "screenshot_truncated_expired",
           section.id
         );
@@ -2050,6 +2054,13 @@ async function processSectionVisualEmbeddingLoop(
       recheckRobotsTxt,
       respectRobotsTxt,
     });
+    await markUnresolvedDynamicFallbackSections({
+      prisma,
+      backfillTerminalMarkers: backfillTerminalMarkers === true,
+      isTruncatedRun,
+      imgHeight,
+      batchResult: dynamicResult,
+    });
 
     // 3. DINOv2 post-fallback re-init
     // DINO-3: 事前解決済みのdinov2Service.modelPathを再利用（process.env再読み込みしない）
@@ -2111,7 +2122,7 @@ async function processSectionVisualEmbeddingLoop(
 /**
  * 単一セクションのビジュアルエンベディング処理パラメータ
  */
-interface SingleSectionVisualParams {
+export interface SingleSectionVisualParams {
   section: { id: string; section_pattern_id: string };
   sectionPositionMap: Map<
     string,
@@ -2189,7 +2200,9 @@ interface SingleSectionVisualResult {
  * is non-fatal (logged); the `reason` is the SSOT-derived terminal subset type so a
  * non-terminal reason cannot be passed.
  */
-async function writeSectionVisionSkipReason(
+// Exported for the standing test INV-BACKFILL-RESIDUAL-TRANSIENT-RECAPTURE-020 (the in-loop
+// terminal writer must be able to finalise a row left transient by an earlier run).
+export async function writeSectionVisionSkipReason(
   p: SingleSectionVisualParams,
   // ADR-0018 Amendment 13: widened to the writable set (terminal subset ∪
   // {screenshot_truncated}) so the bounded-retryable non-terminal marker can be
@@ -2198,10 +2211,14 @@ async function writeSectionVisionSkipReason(
   reason: SectionVisualWritableSkipReason
 ): Promise<void> {
   try {
+    // transient-recapture-convergence (ADR-0018 Amendment 13 §8.12): a row carrying only the
+    // non-terminal `section_visual_recapture_transient` marker from an earlier run may still be
+    // finalised here (blank / uncroppable / no_position / duplicate), or it would stay pending
+    // and burn the page's retries. 前の run の一時失敗の印だけを持つ行は、ここで終端の印に確定できる。
     await p.prisma.$executeRawUnsafe(
       `UPDATE section_embeddings
          SET vision_skip_reason = $1
-       WHERE id = $2::uuid AND vision_skip_reason IS NULL`,
+       WHERE id = $2::uuid AND ${SECTION_MARKER_WRITABLE_GUARD}`,
       reason,
       p.section.id
     );
@@ -2722,7 +2739,7 @@ async function processSingleSectionVisualEmbedding(
 /**
  * 動的Fallbackバッチ処理パラメータ
  */
-interface DynamicFallbackBatchParams {
+export interface DynamicFallbackBatchParams {
   dynamicFallbackSections: Array<{
     sectionEmbeddingId: string;
     sectionPatternId: string;
@@ -2752,22 +2769,126 @@ interface DynamicFallbackBatchParams {
 /**
  * 動的Fallbackバッチ処理結果
  */
-interface DynamicFallbackBatchResult {
+export interface DynamicFallbackBatchResult {
   generated: number;
   dynamicCount: number;
   capturedCount: number;
+  /** 再キャプチャを試した section（容量で切った後）/ Sections sent to the re-capture (after the capacity cut) */
+  batch: Array<{ sectionEmbeddingId: string; sectionPatternId: string; startY: number }>;
+  /** 重複で保存しなかった section（sectionEmbeddingId）/ Sections not saved as duplicates (sectionEmbeddingId) */
+  duplicates: Set<string>;
+  /**
+   * 恒久的な理由で再キャプチャできなかった section（sectionEmbeddingId）。
+   * それ以外（一時的な失敗・成功）は入らない（`classifyPermanentCaptureFailures`）。
+   * Sections the re-capture failed for a permanent reason (sectionEmbeddingId); transient
+   * failures and successes are never in it (`classifyPermanentCaptureFailures`).
+   */
+  permanentFailures: Set<string>;
+  /**
+   * 一時的な理由で再キャプチャできなかった section（sectionEmbeddingId）= 保存されず、重複でも
+   * 恒久的な失敗でもない batch の section（429 / 503 などの status、`navigated` が立たない、
+   * 恒久的でないセクションの skip、DINOv2 / 保存の失敗、memory による中断）。backfill の run は
+   * `section_visual_recapture_transient` の印を書く（pending のまま、後の成功で消える）。
+   * Sections whose re-capture failed for a transient reason (sectionEmbeddingId): batch sections
+   * that were neither saved nor duplicates nor permanent failures. A backfill run marks them
+   * `section_visual_recapture_transient` (stays pending; cleared by a later success).
+   */
+  transientFailures: Set<string>;
+}
+
+/**
+ * `section_visual_recapture_transient` の印を書き換えてよい行か（印が無い、または一時失敗の印だけ）。
+ * 一時失敗の印は、後の run で重複や恒久的な失敗に確定したときに上書きできなければ、その section が
+ * 永久に pending になるので、終端の印だけがこの印を上書きできる（SQL 断片、enum 定数のみ・実行時の値なし）。
+ * SQL fragment: a row whose marker may be (re)written — unmarked, or carrying only the transient
+ * marker. A final marker must be able to overwrite the transient one, or the section would stay
+ * pending forever after a later duplicate / permanent outcome. Enum literals only.
+ */
+const SECTION_MARKER_WRITABLE_GUARD =
+  `(vision_skip_reason IS NULL ` +
+  `OR vision_skip_reason = '${SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON}')`;
+
+/**
+ * 再キャプチャで恒久的に失敗した、とみなす HTTP status とセクションの skip 理由。
+ * 403 / 404 / 410 はサイトがこのクライアントに返す確定の答え、height_too_small /
+ * invalid_coordinates / clip_height_zero はセクションの形の問題で、再試行しても変わらない。
+ * 503 / 429 などの他の status、navigation の例外・timeout・起動の失敗（`navigated` が
+ * 立たない）、cumulative_timeout / memory_* / capture_failed は一時的とみなし印を書かない。
+ *
+ * HTTP statuses and per-section skip reasons treated as a permanent re-capture failure.
+ * Everything else (other statuses such as 503 / 429, navigation exceptions, timeouts or launch
+ * failures, cumulative_timeout / memory_* / capture_failed) is transient and left unmarked.
+ */
+export const PERMANENT_CAPTURE_HTTP_STATUSES: ReadonlySet<number> = new Set([403, 404, 410]);
+export const PERMANENT_CAPTURE_SKIP_REASONS: ReadonlySet<string> = new Set([
+  "height_too_small",
+  "invalid_coordinates",
+  "clip_height_zero",
+]);
+
+/**
+ * 再キャプチャの結果から、恒久的に失敗した section（sectionEmbeddingId）を選ぶ。
+ * Pick the sections (by sectionEmbeddingId) whose re-capture failed for a permanent reason.
+ */
+export function classifyPermanentCaptureFailures(
+  batch: ReadonlyArray<{ sectionEmbeddingId: string; sectionPatternId: string }>,
+  capture: {
+    navigated?: boolean | undefined;
+    httpStatus?: number | undefined;
+    results: ReadonlyArray<{
+      sectionId: string;
+      skipped: boolean;
+      skipReason?: string | undefined;
+    }>;
+  }
+): Set<string> {
+  if (capture.httpStatus !== undefined && PERMANENT_CAPTURE_HTTP_STATUSES.has(capture.httpStatus)) {
+    return new Set(batch.map((s) => s.sectionEmbeddingId));
+  }
+  if (capture.navigated !== true) return new Set();
+  const permanentPatternIds = new Set(
+    capture.results
+      .filter((r) => r.skipped && PERMANENT_CAPTURE_SKIP_REASONS.has(r.skipReason ?? ""))
+      .map((r) => r.sectionId)
+  );
+  return new Set(
+    batch
+      .filter((s) => permanentPatternIds.has(s.sectionPatternId))
+      .map((s) => s.sectionEmbeddingId)
+  );
 }
 
 /**
  * 白画像検出セクションのバッチ再キャプチャ→DINOv2→DB保存処理
  */
-async function processDynamicFallbackBatch(
+export async function processDynamicFallbackBatch(
   p: DynamicFallbackBatchParams
 ): Promise<DynamicFallbackBatchResult> {
-  const result: DynamicFallbackBatchResult = { generated: 0, dynamicCount: 0, capturedCount: 0 };
-
   const remainingCapacity = Math.max(0, 50 - p.sectionFallbackCapturedCount);
   const dynamicBatch = p.dynamicFallbackSections.slice(0, remainingCapacity);
+  const result: DynamicFallbackBatchResult = {
+    generated: 0,
+    dynamicCount: 0,
+    capturedCount: 0,
+    batch: dynamicBatch,
+    duplicates: new Set<string>(),
+    permanentFailures: new Set<string>(),
+    transientFailures: new Set<string>(),
+  };
+  const saved = new Set<string>();
+  // 保存されず、重複でも恒久的な失敗でもない section = 一時的な失敗。
+  // Not saved, not a duplicate, not a permanent failure = a transient failure.
+  const settleTransientFailures = (): void => {
+    for (const s of dynamicBatch) {
+      if (
+        !saved.has(s.sectionEmbeddingId) &&
+        !result.duplicates.has(s.sectionEmbeddingId) &&
+        !result.permanentFailures.has(s.sectionEmbeddingId)
+      ) {
+        result.transientFailures.add(s.sectionEmbeddingId);
+      }
+    }
+  };
 
   if (dynamicBatch.length === 0) return result;
 
@@ -2777,6 +2898,7 @@ async function processDynamicFallbackBatch(
       rssMb: memCheckDynamic.rssMb,
       dynamicFallbackCount: dynamicBatch.length,
     });
+    settleTransientFailures();
     return result;
   }
 
@@ -2817,7 +2939,7 @@ async function processDynamicFallbackBatch(
           await p.prisma.$executeRawUnsafe(
             `UPDATE section_embeddings
                SET vision_skip_reason = $1
-             WHERE id = $2::uuid AND vision_skip_reason IS NULL`,
+             WHERE id = $2::uuid AND ${SECTION_MARKER_WRITABLE_GUARD}`,
             "screenshot_truncated_expired",
             ds.sectionEmbeddingId
           );
@@ -2835,10 +2957,17 @@ async function processDynamicFallbackBatch(
         "[PageAnalyzeWorker] robots.txt Disallow on dynamic fallback; converged sections to screenshot_truncated_expired",
         { sectionCount: dynamicBatch.length }
       );
+      // A section whose expired write failed above is still unmarked: mark it transient (the
+      // guard never touches the rows that did get `screenshot_truncated_expired`).
+      settleTransientFailures();
       return result;
     }
 
     result.capturedCount = dynamicFallbackResult.capturedCount;
+    result.permanentFailures = classifyPermanentCaptureFailures(
+      dynamicBatch,
+      dynamicFallbackResult
+    );
 
     for (const fbResult of dynamicFallbackResult.results) {
       if (fbResult.skipped || !fbResult.screenshotBuffer) continue;
@@ -2868,6 +2997,7 @@ async function processDynamicFallbackBatch(
         });
 
         if (isDuplicateVector) {
+          result.duplicates.add(matchingSection.sectionEmbeddingId);
           logger.warn(
             "[PageAnalyzeWorker] Duplicate vision embedding (dynamic fallback), skipping",
             {
@@ -2899,6 +3029,7 @@ async function processDynamicFallbackBatch(
           matchingSection.sectionEmbeddingId
         );
 
+        saved.add(matchingSection.sectionEmbeddingId);
         result.dynamicCount++;
         result.generated++;
       } catch (dynamicEmbeddingError) {
@@ -2923,7 +3054,113 @@ async function processDynamicFallbackBatch(
     });
   }
 
+  settleTransientFailures();
   return result;
+}
+
+/**
+ * backfill の動的 Fallback で embedding を作れなかった section に印を書く。
+ *
+ * PR-B（#58）で backfill も fallback を有効にしたため、本ループの終端の印（blank など）は
+ * 「後で動的 Fallback が拾う」として書かれなくなった。backfill の動的 Fallback が恒久的な理由
+ * （HTTP 403 など、robots 以外）で再キャプチャできないと、その section は印の無い NULL のまま
+ * 永久に pending に残り、ページが終端に着かない（2026-11-29 の再解析で 8 ページ中 4 ページ）。
+ * 終端の印を書くのは次の 2 つだけ:
+ *   - 重複（`duplicates`）→ `section_visual_duplicate`
+ *   - 恒久的な失敗（`permanentFailures`、`classifyPermanentCaptureFailures`）→ 永続 screenshot
+ *     の外（`startY >= imgHeight`）で screenshot が truncated の run は `screenshot_truncated`
+ *     （part と同じ有限回の再試行、上限で `screenshot_truncated_expired`）、それ以外は
+ *     `section_visual_blank`（#58 以前の backfill と同じ終端）
+ * 一時的な失敗（503 / 429 などの status、navigation の例外・timeout、起動の失敗、memory /
+ * timeout によるセクションの skip、DINOv2 / 保存の失敗、memory による中断）は、非終端の
+ * `section_visual_recapture_transient`（ADR-0018 Amendment 13 §8.12）を書く。pending のまま再試行され、
+ * 後の成功で消える。成功は印を書かない。Phase 5 proper（`backfillTerminalMarkers` が false）は
+ * 何もしない（INV-007 Block D）。
+ * 書き込みは `vision_embedding IS NULL` の行で、印の無い行（`vision_skip_reason IS NULL`）が対象。
+ * 終端の印（重複 / blank / truncated）は一時失敗の印の行も上書きできる（後の run で確定した section が
+ * 永久に pending にならないため）。一時失敗の印は印の無い行にだけ書き、終端の印は上書きしない。失敗は warn のみ。
+ *
+ * Mark the sections a backfill's dynamic fallback could not embed. Duplicates
+ * (`section_visual_duplicate`) and permanent re-capture failures (off-screen of a truncated run
+ * → `screenshot_truncated`, otherwise `section_visual_blank`) get their final marker; transient
+ * failures (other statuses, navigation exceptions / timeouts, launch failures, memory / timeout
+ * skips, DINOv2 / save failures, memory abort) get the non-terminal
+ * `section_visual_recapture_transient` (ADR-0018 Amendment 13 §8.12): the row stays pending and is
+ * retried, and a later success clears it. Successes write nothing. No-op on Phase 5 proper.
+ * Writes target `vision_embedding IS NULL` rows that are unmarked; a final marker may also
+ * overwrite a row carrying only the transient marker (else a later duplicate / permanent outcome
+ * would stay pending forever), while the transient marker is written to unmarked rows only and
+ * never overwrites a final one. Failures only warn.
+ */
+export async function markUnresolvedDynamicFallbackSections(args: {
+  prisma: EmbeddingPhasePrismaClient;
+  backfillTerminalMarkers: boolean;
+  isTruncatedRun: boolean;
+  imgHeight: number;
+  batchResult: Pick<
+    DynamicFallbackBatchResult,
+    "batch" | "duplicates" | "permanentFailures" | "transientFailures"
+  >;
+}): Promise<number> {
+  if (!args.backfillTerminalMarkers) return 0;
+  let marked = 0;
+  for (const s of args.batchResult.batch) {
+    const reason = unresolvedDynamicSectionReason(s, args);
+    if (reason === null) continue;
+    try {
+      // 終端の印は一時失敗の印を上書きできる。一時失敗の印は印の無い行にだけ書く（同じ印の
+      // 書き直しで件数を水増ししない）。/ A final marker may overwrite the transient one; the
+      // transient marker is only written to an unmarked row (no re-write inflating the count).
+      const guard =
+        reason === SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON
+          ? "vision_skip_reason IS NULL"
+          : SECTION_MARKER_WRITABLE_GUARD;
+      marked += await args.prisma.$executeRawUnsafe(
+        `UPDATE section_embeddings
+           SET vision_skip_reason = $1
+         WHERE id = $2::uuid AND vision_embedding IS NULL AND ${guard}`,
+        reason,
+        s.sectionEmbeddingId
+      );
+    } catch (markerError) {
+      logger.warn(
+        "[PageAnalyzeWorker] Failed to write dynamic-fallback section marker (non-fatal)",
+        {
+          sectionId: truncateAuditTargetId(s.sectionPatternId),
+          reason,
+          error: markerError instanceof Error ? markerError.message : String(markerError),
+        }
+      );
+    }
+  }
+  if (marked > 0) {
+    logger.info("[PageAnalyzeWorker] Marked unresolved dynamic-fallback sections (backfill)", {
+      markedCount: marked,
+    });
+  }
+  return marked;
+}
+
+/** 印の種類（null は印を書かない）/ The marker for one section (null = leave pending) */
+function unresolvedDynamicSectionReason(
+  s: { sectionEmbeddingId: string; startY: number },
+  args: {
+    isTruncatedRun: boolean;
+    imgHeight: number;
+    batchResult: Pick<
+      DynamicFallbackBatchResult,
+      "duplicates" | "permanentFailures" | "transientFailures"
+    >;
+  }
+): SectionVisualWritableSkipReason | null {
+  if (args.batchResult.duplicates.has(s.sectionEmbeddingId)) return "section_visual_duplicate";
+  if (!args.batchResult.permanentFailures.has(s.sectionEmbeddingId)) {
+    return args.batchResult.transientFailures.has(s.sectionEmbeddingId)
+      ? SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON
+      : null;
+  }
+  const offScreen = Math.max(0, Math.round(s.startY)) >= args.imgHeight;
+  return offScreen && args.isTruncatedRun ? "screenshot_truncated" : "section_visual_blank";
 }
 
 // ============================================================================
@@ -3203,6 +3440,13 @@ export interface VisualEmbeddingSubPhaseParams {
   recheckRobotsTxt?: boolean | undefined;
   /** PR-B: robots.txt 尊重オーバーライド (recheckRobotsTxt 時のみ参照、undefined で env flag)。 */
   respectRobotsTxt?: boolean | undefined;
+  /**
+   * backfill の run なら true。動的 Fallback で作れなかった section に印を書く
+   * （`markUnresolvedDynamicFallbackSections`）。Phase 5 proper は省略。
+   * True on a backfill run: the sections the dynamic fallback could not embed are marked.
+   * Phase 5 proper omits it.
+   */
+  backfillTerminalMarkers?: boolean | undefined;
   dinov2ModelPath: string;
   prisma: EmbeddingPhasePrismaClient;
   onLockExtend: (label: string) => void;
@@ -3490,6 +3734,7 @@ export async function runVisualEmbeddingSubPhases(
             rawScreenshotMeta,
             recheckRobotsTxt: vParams.recheckRobotsTxt,
             respectRobotsTxt: vParams.respectRobotsTxt,
+            backfillTerminalMarkers: vParams.backfillTerminalMarkers,
           });
 
           screenshotBuffer = sectionVisualLoop.screenshotBuffer;

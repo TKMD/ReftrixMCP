@@ -307,6 +307,58 @@ describe("responsive.capture MCPツール", () => {
     });
   });
 
+  describe("viewport ごとの error のサニタイズ / per-viewport error sanitisation", () => {
+    it("Playwright の生エラー（Call log・redirect 先 URL・path）は応答に出ない", async () => {
+      const raw =
+        'page.goto: net::ERR_CONNECTION_REFUSED at https://internal.corp.example/admin\nCall log:\n  - navigating to "https://internal.corp.example/admin"\n  at node_modules/playwright-core/lib/page.js:55';
+      const emptyCapture = (
+        name: string,
+        width: number,
+        error?: string
+      ): Record<string, unknown> => ({
+        viewport: { name, width, height: 800 },
+        sections: [],
+        documentHeight: 0,
+        viewportWidth: width,
+        viewportHeight: 800,
+        screenshotSize: 0,
+        ...(error ? { error } : {}),
+      });
+      const mockService = {
+        captureAllDevices: vi.fn().mockResolvedValue({
+          url: "https://example.com",
+          captures: [
+            emptyCapture("desktop", 1920),
+            emptyCapture("tablet", 768, raw),
+            emptyCapture("mobile", 375, raw),
+          ],
+          captureTimeMs: 10,
+        }),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      setResponsiveCaptureServiceFactory(
+        () => mockService as never,
+        () => ({ computeDiff: vi.fn().mockReturnValue({ score: 0, changes: [] }) }) as never
+      );
+
+      const result = (await responsiveCaptureHandler({
+        url: "https://example.com",
+      })) as ResponsiveCaptureOutput;
+
+      expect(result.success).toBe(true);
+      const serialised = JSON.stringify(result);
+      expect(serialised).not.toMatch(/internal\.corp|Call log|\/home\/|playwright-core/);
+      if (result.success) {
+        const failed = result.data.captures.filter((c) => c.error);
+        expect(failed).toHaveLength(2);
+        for (const c of failed) expect(typeof c.error).toBe("string");
+        // net::ERR のコードは取り込みと同じ固定文言で残る / the net::ERR code survives as the ingest message
+        for (const c of failed)
+          expect(c.error).toBe("Navigation failed (net::ERR_CONNECTION_REFUSED)");
+      }
+    });
+  });
+
   // ============================================================================
   // SSRF防御の検証（Defense-in-Depth: ツールハンドラー層）
   // ============================================================================

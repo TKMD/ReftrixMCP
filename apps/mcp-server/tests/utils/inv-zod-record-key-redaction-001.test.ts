@@ -39,18 +39,15 @@ import {
 } from "../../src/utils/issue-path";
 
 import { ECHO_SENTINEL } from "./support/zod-error-cases";
-import { accessName, walkTsFiles } from "./support/zod-scan-common";
+import {
+  ZOD_SCAN_ROOTS,
+  accessName,
+  walkTsFiles,
+  walkUnscannedSourceFiles,
+} from "./support/zod-scan-common";
 
-const SRC_ROOT = path.resolve(__dirname, "../../src");
-const PACKAGES_ROOT = path.resolve(__dirname, "../../../../packages");
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
-const SCAN_ROOTS = [
-  SRC_ROOT,
-  ...fs
-    .readdirSync(PACKAGES_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(PACKAGES_ROOT, d.name, "src")))
-    .map((d) => path.join(PACKAGES_ROOT, d.name, "src")),
-];
+const SCAN_ROOTS = ZOD_SCAN_ROOTS;
 
 interface RecordSite {
   name: string;
@@ -201,6 +198,10 @@ describe("INV-ZOD-RECORD-KEY-REDACTION-001 (a) the registry equals the record fi
     expect([...RECORD_KEY_FIELD_NAMES].sort()).toEqual(
       [...new Set(sites.map((s) => s.name))].sort()
     );
+  });
+
+  it("the scan roots hold no .tsx / .mts / .cts / .jsx file (the scanners read .ts only)", () => {
+    expect(SCAN_ROOTS.flatMap((root) => walkUnscannedSourceFiles(root))).toEqual([]);
   });
 
   it("the scan reaches packages/<pkg>/src and is not vacuous", () => {

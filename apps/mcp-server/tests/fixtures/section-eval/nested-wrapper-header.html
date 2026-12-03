@@ -1,0 +1,114 @@
+<!doctype html>
+<!-- 合成 fixture: ページ全体の wrapper の中に header、BEM の l-header / p-card__header / section-header を含む。
+     Synthetic fixture: header inside a page wrapper, plus BEM l-header / p-card__header / section-header. -->
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>Nested wrapper</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      .l-header {
+        height: 96px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 48px;
+      }
+      .l-header nav a {
+        margin-left: 24px;
+      }
+      .p-hero {
+        height: 760px;
+        padding: 120px 48px;
+        box-sizing: border-box;
+        background: #234;
+        color: #fff;
+      }
+      .p-cards {
+        padding: 96px 48px;
+      }
+      .p-cards .section-header {
+        margin-bottom: 40px;
+      }
+      .p-cards ul {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 32px;
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .p-card {
+        height: 360px;
+        background: #f2f2f2;
+      }
+      .p-card__header {
+        padding: 16px;
+        font-weight: bold;
+      }
+      .p-cta {
+        height: 320px;
+        padding: 80px 48px;
+        box-sizing: border-box;
+        background: #fe5;
+        text-align: center;
+      }
+      .l-footer {
+        height: 280px;
+        padding: 48px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ccc;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="l-wrapper">
+      <header class="l-header" data-eval-label="navigation">
+        <a href="/" class="logo">Brand</a>
+        <nav>
+          <a href="/a">Service</a><a href="/b">Works</a><a href="/c">Company</a
+          ><a href="/d">Contact</a>
+        </nav>
+      </header>
+      <main class="l-container">
+        <section class="p-hero" data-eval-label="hero">
+          <h1>Make hiring simple</h1>
+          <p>A short lead line under the main copy.</p>
+          <a href="/start" class="c-button">Get started</a>
+        </section>
+        <section class="p-cards" data-eval-label="feature">
+          <header class="section-header">
+            <h2>What we do</h2>
+            <p>Three things.</p>
+          </header>
+          <ul>
+            <li class="p-card">
+              <div class="p-card__header">Recruiting</div>
+              <p>Find people.</p>
+            </li>
+            <li class="p-card">
+              <div class="p-card__header">Training</div>
+              <p>Teach people.</p>
+            </li>
+            <li class="p-card">
+              <div class="p-card__header">Support</div>
+              <p>Keep people.</p>
+            </li>
+          </ul>
+        </section>
+        <section class="p-cta" data-eval-label="cta">
+          <h2>Talk to us</h2>
+          <a href="/contact" class="c-button">Contact</a>
+        </section>
+      </main>
+      <footer class="l-footer" data-eval-label="footer">
+        <nav><a href="/a">Service</a><a href="/b">Works</a><a href="/privacy">Privacy</a></nav>
+        <p>&copy; 2026 Example Inc.</p>
+      </footer>
+    </div>
+  </body>
+</html>

@@ -487,13 +487,15 @@ describe("html-to-jsx-converter", () => {
       });
 
       it("特殊文字をエスケープできる", () => {
-        // JSDOMは自動的にHTMLエンティティをデコードするため、
-        // 結果にはデコードされた文字が含まれる
+        // JSDOM は実体参照を復号するので、そのまま出すと `<tag>` が要素になる。
+        // 出力では `&` `<` `>` を実体参照に戻す（SEC M-1 of layout PR-4）
+        // JSDOM decodes entities, so emitting them raw would turn `<tag>` into an element;
+        // the output escapes `&` `<` `>` again
         const html = "<div>Text with &amp; and &lt;tag&gt;</div>";
         const result = convertHtmlToJsx(html);
-        // デコードされた状態で含まれることを確認
-        expect(result).toContain("&");
-        expect(result).toContain("<tag>");
+        expect(result).toContain("&amp;");
+        expect(result).toContain("&lt;tag&gt;");
+        expect(result).not.toContain("<tag>");
       });
 
       it("無効なHTMLも最善の努力で処理できる", () => {

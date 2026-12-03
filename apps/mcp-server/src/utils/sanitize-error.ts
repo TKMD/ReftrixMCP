@@ -13,7 +13,23 @@
  * @module utils/sanitize-error
  */
 
-import { BROWSER_MISSING_MESSAGE, isBrowserMissingError } from "./browser-missing";
+import { BROWSER_LAUNCH_FAILED_MESSAGE } from "./browser-launch-error";
+import { BROWSER_BUSY_MESSAGE, BROWSER_VRAM_CAP_MESSAGE } from "./browser-lease-error";
+import { BROWSER_MISSING_MESSAGE } from "./browser-missing";
+import { BROWSER_SANDBOX_UNAVAILABLE_MESSAGE } from "./browser-sandbox";
+import {
+  EXTERNAL_PRODUCER_LITERALS,
+  JobFailureError,
+  classifyRawError,
+  classifyNavigationMessage,
+  decodeJobFailureWire,
+  knownRobotsFetchErrorDetail,
+  type JobFailure,
+  type JobFailureCode,
+} from "./job-failure";
+
+/** 内部 canonical の T4 reason の接頭辞 / prefix of the internal canonical T4 reason */
+const T4_REASON_PREFIX = "worker_restart_during_inflight_phase_";
 
 // =====================================================
 // Prisma Error Code Mapping / Prismaエラーコードマッピング
@@ -76,50 +92,12 @@ const CATEGORY_MESSAGES = {
  * ```
  */
 export function sanitizeErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    // Prisma known request errors (P2xxx, P1xxx)
-    const prismaError = error as { code?: string };
-    if (prismaError.code && prismaError.code in PRISMA_ERROR_MESSAGES) {
-      return PRISMA_ERROR_MESSAGES[prismaError.code]!;
-    }
-
-    // Prisma-like error codes (Pxxxx pattern) — generic DB message
-    if (prismaError.code && /^P\d{4}$/.test(prismaError.code)) {
-      return CATEGORY_MESSAGES.database;
-    }
-
-    // Browser (Chromium) missing: fixed message, checked before keyword branches
-    // ("doesn't exist" would otherwise be classified generically).
-    // ブラウザ欠如: keyword 分岐より前に固定文言を返す
-    if (isBrowserMissingError(error)) {
-      return BROWSER_MISSING_MESSAGE;
-    }
-
-    // Detect category from error message (keyword-based)
-    const lowerMessage = error.message.toLowerCase();
-
-    if (lowerMessage.includes("timeout") || lowerMessage.includes("timed out")) {
-      return CATEGORY_MESSAGES.timeout;
-    }
-    if (
-      lowerMessage.includes("econnrefused") ||
-      lowerMessage.includes("etimedout") ||
-      lowerMessage.includes("enotfound") ||
-      lowerMessage.includes("fetch failed")
-    ) {
-      return CATEGORY_MESSAGES.network;
-    }
-    if (lowerMessage.includes("not found") || lowerMessage.includes("does not exist")) {
-      return CATEGORY_MESSAGES.not_found;
-    }
-  }
-
-  // Error code string (from domain-specific error code enums)
-  if (typeof error === "string") {
+  try {
+    if (error instanceof JobFailureError) return renderJobFailureForClient(error.failure);
+    return renderJobFailureForClient(classifyRawError(error));
+  } catch {
     return CATEGORY_MESSAGES.internal;
   }
-
-  return CATEGORY_MESSAGES.internal;
 }
 
 /**
@@ -163,13 +141,22 @@ export function sanitizeErrorCode(
  *     `audit_logs.metadata.failed_known_reason`. Used for operator dashboards
  *     and supervisor backfill `findOrphanWebPageIds` matching only.
  *   - **Client-facing generic**: `analysis_pipeline_interrupted` literal
- *     surfaced through `data.export`, `audit.query` (raw), and
- *     `page.getJobStatus` (`failedReason` field). Phase number is redacted.
+ *     surfaced through `data.export` and `audit.query` (raw). Phase number is
+ *     redacted. (`page.getJobStatus` decodes BullMQ's `failedReason` with
+ *     {@link decodeJobFailure}; a T4 string there is INTERNAL_ERROR since the
+ *     ADR-0060 legacy reader was removed.)
  *
  * Plan v3 Track T4 (PR-V3-T4) SEC H-01 client-facing sanitiser. Maps
  * `worker_restart_during_inflight_phase_<N>` → `analysis_pipeline_interrupted`
  * (1:1 generic mapping per OQ-T4-SEC-01 IO ruling) to prevent CWE-209
  * information exposure of internal phase taxonomy.
+ *
+ * **Consumers / 使用箇所**: `audit.query`（`details.failed_known_reason`）と GDPR export（DB の
+ * `failed_with_known_reason` の enum 値）だけ。これらは enum 値を扱うので T4 以外を通す契約（INV-SEC-H-01）。
+ * 非同期ジョブの `failedReason`（BullMQ の生のエラー）には使わない: {@link clientFailureFromReason}。
+ * Used only by `audit.query` (`details.failed_known_reason`) and the GDPR export (the DB enum column),
+ * which carry enum values, hence the pass-through contract for non-T4 reasons (INV-SEC-H-01). Never use
+ * it for an async job's `failedReason` (BullMQ's raw error): use {@link clientFailureFromReason}.
  *
  * @param internalReason - Internal canonical reason (FailedKnownReason enum
  *   value or arbitrary string) or null
@@ -186,12 +173,155 @@ export function sanitizeAnalysisErrorForClient(
   if (typeof internalReason !== "string") {
     return null;
   }
-  if (internalReason.startsWith("worker_restart_during_inflight_phase_")) {
+  if (internalReason.startsWith(T4_REASON_PREFIX)) {
     // 1:1 generic mapping per OQ-T4-SEC-01 IO ruling — CWE-209 defense.
     return "analysis_pipeline_interrupted";
   }
-  // Pass-through for non-T4 reasons (legacy errors, BullMQ messages, etc.).
+  // Other values of the DB column pass through unchanged. BullMQ `failedReason`
+  // never comes here: it is decoded by `decodeJobFailure` (ADR-0060).
   return internalReason;
+}
+
+// =====================================================
+// Typed job failure: renderer and decoder (ADR-0060) / 型付きジョブ失敗の文言と decoder
+// =====================================================
+
+function robotsBlockedText(
+  url: string,
+  domain: string,
+  reason: string,
+  detail: string | undefined
+): string {
+  // detail は検証済みの enum 値だけ (生のエラー文は入らない) / detail is a validated enum value only
+  const shownReason = detail === undefined ? reason : `${reason} (${detail})`;
+  return (
+    `Blocked by robots.txt: ${url} (domain: ${domain}, reason: ${shownReason}). ` +
+    `Use respect_robots_txt: false to override. ` +
+    `Note: Overriding robots.txt may have legal implications depending on jurisdiction (e.g., EU DSM Directive Article 4).`
+  );
+}
+
+function databaseErrorText(prismaCode: string | undefined): string {
+  if (prismaCode !== undefined && Object.hasOwn(PRISMA_ERROR_MESSAGES, prismaCode)) {
+    return PRISMA_ERROR_MESSAGES[prismaCode] ?? CATEGORY_MESSAGES.database;
+  }
+  return CATEGORY_MESSAGES.database;
+}
+
+type FailureRenderers = {
+  [C in JobFailureCode]: (failure: Extract<JobFailure, { code: C }>) => string;
+};
+
+/**
+ * Client text per failure code. A `Record` over the failure union: a new code without text does not compile.
+ * code ごとの client 文言。新しい code に文言が無いとコンパイルエラー。
+ */
+const RENDERERS: FailureRenderers = {
+  NO_RESPONSE: () => "No response received from page",
+  PAGE_LOAD_TIMEOUT: () => "Page load timeout",
+  NAVIGATION_FAILED: (f) => `Navigation failed (net::${f.netErr})`,
+  BLOCKED_URL: () => "Navigation ended at a blocked URL",
+  // 既知の detail だけ表示する (将来の値は出さない) / show only a known detail
+  ROBOTS_BLOCKED: (f) =>
+    robotsBlockedText(f.url, f.domain, f.reason, knownRobotsFetchErrorDetail(f.detail)),
+  INGEST_REJECTED: (f) => `Ingest rejected (${f.mcpCode})`,
+  FETCH_HTML_FAILED: () => "Failed to fetch HTML content",
+  BROWSER_NOT_INSTALLED: () => BROWSER_MISSING_MESSAGE,
+  BROWSER_SANDBOX_UNAVAILABLE: () => BROWSER_SANDBOX_UNAVAILABLE_MESSAGE,
+  BROWSER_LAUNCH_FAILED: () => BROWSER_LAUNCH_FAILED_MESSAGE,
+  BROWSER_BUSY: () => BROWSER_BUSY_MESSAGE,
+  BROWSER_VRAM_CAP: () => BROWSER_VRAM_CAP_MESSAGE,
+  WORKER_RESTART_DURING_PROCESSING: (f) =>
+    `Worker restarted during processing (progress: ${f.progress}%). Job was orphaned and recovered by stall recovery.`,
+  WORKER_RESTART_BEFORE_PROCESSING: () =>
+    "Worker restarted before processing started. Job was orphaned and recovered by stall recovery.",
+  WORKER_STARTUP_RESTART_BEFORE_PROCESSING: () =>
+    "Worker restarted before processing started. Job will be retried automatically.",
+  WORKER_STARTUP_RESTART_DURING_PROCESSING: (f) =>
+    `Worker restarted during processing (progress: ${f.progress}%). Job orphaned at startup recovery.`,
+  WORKER_RESTART_DURING_BACKFILL: (f) =>
+    `Worker restarted during backfill (progress: ${f.progress}%). Job orphaned at startup recovery.`,
+  WORKER_RESTART_BEFORE_BACKFILL: () =>
+    "Worker restarted before backfill completed. Retrying automatically.",
+  ORPHANED_ACTIVE_JOB_CLEANED_UP: () => "Orphaned active job cleaned up",
+  JOB_STALLED: () => "Job stalled and was not recovered",
+  INVALID_JOB_DATA: () => "Job data failed validation",
+  DATABASE_ERROR: (f) => databaseErrorText(f.prismaCode),
+  TIMEOUT: () => CATEGORY_MESSAGES.timeout,
+  NETWORK_ERROR: () => CATEGORY_MESSAGES.network,
+  NOT_FOUND: () => CATEGORY_MESSAGES.not_found,
+  INTERNAL_ERROR: () => CATEGORY_MESSAGES.internal,
+};
+
+/** Codes the renderer covers (for the exhaustiveness invariant) / renderer が持つ code */
+export const JOB_FAILURE_RENDERER_CODES: readonly JobFailureCode[] = Object.keys(
+  RENDERERS
+) as JobFailureCode[];
+
+/**
+ * The client text of a failure. A failure that is not in the table (malformed input) is the generic text.
+ * 失敗の client 文言。表に無い（壊れた）失敗は汎用文言。
+ */
+export function renderJobFailureForClient(failure: JobFailure): string {
+  if (!Object.hasOwn(RENDERERS, failure.code)) return CATEGORY_MESSAGES.internal;
+  return (RENDERERS[failure.code] as (f: JobFailure) => string)(failure);
+}
+
+/** Client text for Playwright navigation text (timeout / `net::ERR_*` only); null otherwise */
+export function toClientNavigationMessage(raw: string): string | null {
+  const failure = classifyNavigationMessage(raw);
+  return failure === null ? null : renderJobFailureForClient(failure);
+}
+
+/**
+ * Decode any `failedReason` into a typed failure. Total: malformed, unknown-version, unknown-code and
+ * unrecognised input (including a string written before ADR-0060) is INTERNAL_ERROR, never an exception
+ * and never raw text.
+ * 任意の `failedReason` を型付き失敗にする。total（壊れた入力・ADR-0060 より前の文字列は INTERNAL_ERROR、生の文は出ない）。
+ *
+ * Order: typed wire string -> exact third-party literals (BullMQ) -> INTERNAL_ERROR. The legacy reader
+ * for pre-ADR-0060 strings was removed after its 7-day window (ADR-0060 Amendment 1).
+ */
+export function decodeJobFailure(reason: string): JobFailure {
+  try {
+    const wire = decodeJobFailureWire(reason);
+    if (wire !== null) return wire;
+    if (Object.hasOwn(EXTERNAL_PRODUCER_LITERALS, reason)) {
+      return EXTERNAL_PRODUCER_LITERALS[reason] ?? { code: "INTERNAL_ERROR" };
+    }
+    return { code: "INTERNAL_ERROR" };
+  } catch {
+    return { code: "INTERNAL_ERROR" };
+  }
+}
+
+/**
+ * Tool-boundary form of {@link clientFailureFromReason}: a status that the queue boundary already decoded
+ * (it carries `errorCode`) is passed through as is; anything else is decoded here (defense in depth, so a
+ * raw `error` from any other source still cannot reach the client).
+ * tool 境界用: queue 境界が decode 済み（`errorCode` あり）ならそのまま、そうでなければここで decode する。
+ */
+export function clientFailureFromStatus(status: {
+  error?: string | undefined;
+  errorCode?: JobFailureCode | undefined;
+}): { text: string; code: JobFailureCode } | null {
+  if (typeof status.error === "string" && status.errorCode !== undefined) {
+    return { text: status.error, code: status.errorCode };
+  }
+  return clientFailureFromReason(status.error);
+}
+
+/**
+ * The client-facing failure of an async job (page.getJobStatus, single and batch): text looked up from a
+ * typed code, plus the code. Null when there is no reason. The raw text stays in the worker log.
+ * 非同期ジョブの client 向け失敗: 型付き code から引いた文言と code。理由が無ければ null。
+ */
+export function clientFailureFromReason(
+  reason: string | null | undefined
+): { text: string; code: JobFailureCode } | null {
+  if (typeof reason !== "string" || reason.length === 0) return null;
+  const failure = decodeJobFailure(reason);
+  return { text: renderJobFailureForClient(failure), code: failure.code };
 }
 
 /**

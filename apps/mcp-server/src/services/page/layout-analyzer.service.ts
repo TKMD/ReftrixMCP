@@ -19,6 +19,7 @@
 import {
   SectionDetector,
   type DetectedSection as CoreDetectedSection,
+  type SectionMeasuredGeometry,
   CssVariableResolver,
   isValidColorValue,
 } from "@reftrixmcp/webdesign-core";
@@ -54,18 +55,36 @@ export interface SectionElement {
   classes?: string[];
   /** 要素ID */
   id?: string;
+  /**
+   * 取り込み時の要素番号（`data-reftrix-pid`）。実測位置との結合用。実測を渡したときだけ入る。
+   * Element number assigned at ingest, used to join measured geometry (only with geometry).
+   */
+  pid?: number;
+  /**
+   * 大きなブロックを帯に分けたときの、この帯の番号（1 から）と帯の総数（ADR-0056 Amendment 6）。
+   * 帯のセクションは根の `pid` を持ち、`position` は帯の実測、`selector` は根の selector + `::band(n)`。
+   * 1-based band index and band count when a large block was split into bands (ADR-0056 Amendment
+   * 6). A band keeps the root `pid`; `position` is the band's measurement and `selector` the root
+   * selector plus `::band(n)`.
+   */
+  band?: { index: number; of: number };
 }
 
 /**
  * セクション位置情報
  */
 export interface SectionPosition {
-  /** 開始Y座標（推定） */
+  /** 開始Y座標（実測または推定）/ Start y (measured or estimated) */
   startY: number;
-  /** 終了Y座標（推定） */
+  /** 終了Y座標（実測または推定）/ End y (measured or estimated) */
   endY: number;
-  /** 高さ（推定） */
+  /** 高さ（実測または推定）/ Height (measured or estimated) */
   height: number;
+  /**
+   * 実測なら true、推定なら false。実測を渡さなかったときは未設定。
+   * true when measured, false when estimated; unset when no geometry was given.
+   */
+  measured?: boolean;
 }
 
 /**
@@ -292,6 +311,11 @@ export interface LayoutAnalysisOptions {
    * 設定すると、セクションのhtmlSnippetにインラインスタイルとして適用される
    */
   computedStyles?: ComputedStyleInfo[];
+  /**
+   * 取り込み時に実測した要素の位置。渡すとセクションの位置に実測を使う（無ければ推定）。
+   * Element geometry measured at ingest; when given, section positions use it (else estimate).
+   */
+  measuredGeometry?: SectionMeasuredGeometry;
 }
 
 /**
@@ -2082,6 +2106,44 @@ function detectCssVariables(html: string): CssVariablesDetection {
  * @param computedStyles - Computed Styles配列（オプション）
  * @returns 変換されたDetectedSection（computed styles適用済みの場合はhtmlSnippetにインラインスタイル含む）
  */
+/**
+ * 位置情報を変換する（実測かどうかの印も写す）/ Converts the position (keeps the measured flag)
+ */
+function toSectionPosition(position: CoreDetectedSection["position"]): SectionPosition {
+  const out: SectionPosition = {
+    startY: position.startY,
+    endY: position.endY,
+    height: position.height,
+  };
+  if (position.measured !== undefined) {
+    out.measured = position.measured;
+  }
+  return out;
+}
+
+/**
+ * 要素情報を変換する（exactOptionalPropertyTypes 対応）/ Converts the element info
+ */
+function toSectionElement(element: CoreDetectedSection["element"]): SectionElement {
+  const out: SectionElement = { tagName: element.tagName };
+  if (element.selector !== undefined) {
+    out.selector = element.selector;
+  }
+  if (element.classes !== undefined) {
+    out.classes = element.classes;
+  }
+  if (element.id !== undefined) {
+    out.id = element.id;
+  }
+  if (element.pid !== undefined) {
+    out.pid = element.pid;
+  }
+  if (element.band !== undefined) {
+    out.band = { index: element.band.index, of: element.band.of };
+  }
+  return out;
+}
+
 function convertSection(
   coreSection: CoreDetectedSection,
   includeContent: boolean,
@@ -2093,27 +2155,10 @@ function convertSection(
     id: uuidv7(),
     type: coreSection.type,
     confidence: coreSection.confidence,
-    position: {
-      startY: coreSection.position.startY,
-      endY: coreSection.position.endY,
-      height: coreSection.position.height,
-    },
+    position: toSectionPosition(coreSection.position),
   };
 
-  // 要素情報 - exactOptionalPropertyTypes対応
-  const element: SectionElement = {
-    tagName: coreSection.element.tagName,
-  };
-  if (coreSection.element.selector !== undefined) {
-    element.selector = coreSection.element.selector;
-  }
-  if (coreSection.element.classes !== undefined) {
-    element.classes = coreSection.element.classes;
-  }
-  if (coreSection.element.id !== undefined) {
-    element.id = coreSection.element.id;
-  }
-  section.element = element;
+  section.element = toSectionElement(coreSection.element);
 
   // コンテンツ情報（オプション）- exactOptionalPropertyTypes対応
   if (includeContent && coreSection.content) {
@@ -2255,7 +2300,9 @@ export class LayoutAnalyzerService {
       // セクション検出（@reftrixmcp/webdesign-core使用）
       let coreSections: CoreDetectedSection[];
       try {
-        coreSections = await this.sectionDetector.detect(html);
+        coreSections = await this.sectionDetector.detect(html, {
+          measuredGeometry: options.measuredGeometry,
+        });
       } catch (detectionError) {
         // 検出エラーでも続行（空の配列で続ける）
         logger.warn("[LayoutAnalyzerService] Section detection error", {

@@ -1,0 +1,110 @@
+<!doctype html>
+<!-- 合成 fixture: 上端に固定した div のヘッダー（`<header>` ではない、h1 のロゴ）と、本文と footer を
+     まとめて包む低い包み（ビューポートの 2 倍・文書の 90% のどちらにも届かない）。固定の帯は 1 つの
+     ブロックとして集め、ページの footer で閉じる包みは高さによらず wrapper として分ける（ADR-0056
+     Amendment 12）。
+     Synthetic fixture: a header div fixed to the top (not `<header>`, an h1 logo) and a short wrapper
+     holding the main area and the footer together (under two viewports and under 90% of the
+     document). The fixed bar is collected as a block, and a wrapper that closes with the page footer
+     is split whatever its height (ADR-0056 Amendment 12). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixed header and wrapped footer</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      #site_header {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 100px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        box-sizing: border-box;
+        background: #fff;
+        z-index: 10;
+      }
+      #site_header h1 {
+        margin: 0;
+        font-size: 24px;
+      }
+      .kv {
+        margin-top: 100px;
+        height: 400px;
+        padding: 150px 40px 0;
+        box-sizing: border-box;
+        background: #246;
+        color: #fff;
+      }
+      .wrap {
+        padding-top: 60px;
+      }
+      .inner {
+        width: 1040px;
+        margin: 0 auto;
+      }
+      .news {
+        height: 500px;
+      }
+      .products {
+        height: 600px;
+        margin-top: 60px;
+      }
+      .picks {
+        height: 500px;
+        margin-top: 60px;
+      }
+      h2 {
+        margin: 0 0 16px;
+      }
+      #footer {
+        height: 140px;
+        margin-top: 60px;
+        padding: 30px 40px;
+        box-sizing: border-box;
+        background: #0056b9;
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="site_header" data-eval-label="navigation">
+      <h1>Example Industries</h1>
+      <a href="/company">Company</a><a href="/products">Products</a><a href="/ir">Investors</a
+      ><a href="/careers">Careers</a><a href="/contact">Contact</a>
+    </div>
+    <div class="kv" data-eval-label="hero">
+      <p>Motion control and robotics for every factory.</p>
+    </div>
+    <div class="wrap">
+      <div class="inner">
+        <div class="news" data-eval-label="stories">
+          <h2>News</h2>
+          <ul>
+            <li><a href="/n1">2026.11.18 Quarterly report published</a></li>
+            <li><a href="/n2">2026.11.06 New servo drive released</a></li>
+            <li><a href="/n3">2026.10.28 Partnership on welding robots</a></li>
+          </ul>
+        </div>
+        <div class="products" data-eval-label="feature">
+          <h2>Products and solutions</h2>
+          <p>Servo motors, inverters, industrial robots and controllers for automated lines.</p>
+        </div>
+        <div class="picks" data-eval-label="cta">
+          <h2>Recommended</h2>
+          <p><a href="/catalog">Download the product catalogue</a></p>
+        </div>
+      </div>
+      <div id="footer" data-eval-label="footer">
+        <a href="/sitemap">Sitemap</a> <a href="/privacy">Privacy</a> <a href="/terms">Terms</a>
+        <small>&copy; 2026 Example Industries</small>
+      </div>
+    </div>
+  </body>
+</html>

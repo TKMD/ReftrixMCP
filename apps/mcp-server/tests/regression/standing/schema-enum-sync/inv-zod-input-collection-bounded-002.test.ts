@@ -47,7 +47,7 @@ const PENDING_MAX = 0;
 const PENDING_UNBOUNDED_ARRAYS: readonly string[] = [];
 
 const EXPECTED_COUNTS = { array: 25, set: 0, map: 0, record: 1, tuple: 0 } as const;
-const EXPECTED_RECORD_SITES = ["src/tools/page/input.schemas.ts:1023"];
+const EXPECTED_RECORD_SITES = ["src/tools/page/input.schemas.ts:1030"];
 const EXPECTED_TUPLE_SITES: readonly string[] = [];
 
 /** 上限として受理できるか (整数、1 以上、天井以下)。null は fail-closed で不受理。 */

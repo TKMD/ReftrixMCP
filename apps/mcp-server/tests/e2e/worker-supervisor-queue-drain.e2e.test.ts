@@ -18,7 +18,7 @@
  *
  * **Execution environment**: local development only (CI optional per
  * Registry v2 §10 deadline). Requires:
- *   - PostgreSQL 18 + pgvector 0.8 at localhost:26432
+ *   - PostgreSQL 18 + pgvector 0.8 at a throwaway DATABASE_URL (never the development DB on 26432)
  *   - Redis at localhost:27379
  *   - Ollama (for Vision; Phase 5 child uses mocked ONNX models for speed)
  *   - Internet access for a real URL or a localhost fixture page

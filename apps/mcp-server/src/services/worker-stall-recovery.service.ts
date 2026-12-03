@@ -22,6 +22,7 @@
  * @module services/worker-stall-recovery
  */
 
+import { JobFailureError, normalizeProgress, type JobFailure } from "../utils/job-failure";
 import { logger } from "../utils/logger";
 import {
   isOrphanedByLockExpiry,
@@ -92,8 +93,13 @@ export interface StalledJobRecoveryResult {
   jobId: string;
   /** ジョブのカテゴリ（判定可能な場合） */
   category: OrphanedJobCategory | null;
-  /** 実行されたアクション */
-  action: "moved_to_failed" | "completed" | "skipped" | "not_found";
+  /**
+   * 実行されたアクション。`left_for_retry` は active 以外の生きた状態のジョブを
+   * BullMQ の stall retry に任せたことを示す。
+   * Action taken; `left_for_retry` means a non-active live job was left to
+   * BullMQ's stall retry.
+   */
+  action: "moved_to_failed" | "completed" | "skipped" | "not_found" | "left_for_retry";
   /** エラーメッセージ（失敗時） */
   error?: string;
 }
@@ -111,9 +117,18 @@ export interface StalledJobAccessor {
     progress: number;
     processedOn: number | undefined;
     data: { webPageId: string; url: string };
-    moveToFailed: (err: Error, token: string, fetchNext?: boolean) => Promise<void>;
+    moveToFailed: (err: JobFailureError, token: string, fetchNext?: boolean) => Promise<void>;
     moveToCompleted: (returnValue: unknown, token: string, fetchNext?: boolean) => Promise<void>;
     getState: () => Promise<string>;
+    /**
+     * ジョブのロックキー（`<prefix>:<queue>:<jobId>:lock`）が今あるか。processedOn ではなく
+     * ロックそのもので「処理中の worker がいるか」を判定する（token "0" は BullMQ の
+     * removeLock の照合を飛ばすので、呼ぶ側で確かめる必要がある）。
+     * Whether the job's lock key exists now. The lock itself, not processedOn, tells
+     * whether a worker holds the job (token "0" skips BullMQ's removeLock check, so
+     * the caller must check).
+     */
+    isLocked: () => Promise<boolean>;
   } | null>;
 }
 
@@ -180,7 +195,7 @@ export function categorizeOrphanedJob(jobInfo: OrphanedJobInfo): OrphanedJobCate
  */
 export async function recoverOrphanedJobs(
   getActiveJobs: () => Promise<OrphanedJobInfo[]>,
-  moveToFailed: (jobId: string, reason: string) => Promise<void>,
+  moveToFailed: (jobId: string, reason: JobFailure) => Promise<void>,
   moveToCompleted: (jobId: string) => Promise<void>,
   lockDurationMs: number
 ): Promise<RecoveryResult> {
@@ -231,10 +246,10 @@ export async function recoverOrphanedJobs(
 
           case "processing_interrupted": {
             // 処理中断: failedに遷移（再実行可能）
-            await moveToFailed(
-              jobInfo.jobId,
-              `Worker restarted during processing (progress: ${jobInfo.progress}%). Job was orphaned and recovered by stall recovery.`
-            );
+            await moveToFailed(jobInfo.jobId, {
+              code: "WORKER_RESTART_DURING_PROCESSING",
+              progress: normalizeProgress(jobInfo.progress),
+            });
             result.details.push({
               jobId: jobInfo.jobId,
               category,
@@ -246,10 +261,7 @@ export async function recoverOrphanedJobs(
 
           case "never_started": {
             // 未開始: failedに遷移（ユーザーが再試行を判断）
-            await moveToFailed(
-              jobInfo.jobId,
-              "Worker restarted before processing started. Job was orphaned and recovered by stall recovery."
-            );
+            await moveToFailed(jobInfo.jobId, { code: "WORKER_RESTART_BEFORE_PROCESSING" });
             result.details.push({
               jobId: jobInfo.jobId,
               category,
@@ -299,15 +311,60 @@ export async function recoverOrphanedJobs(
 // ============================================================================
 
 /**
+ * stalled ジョブを動かさない理由を返す。動かすべき（active でロックが無い）なら null。
+ * Returns why a stalled job is left as is, or null when it must be moved
+ * (active with no lock).
+ *
+ * - `not_found`: `unknown`（ジョブが消えた）
+ * - `skipped`: completed / failed、または active でロックがある（worker が処理中）
+ * - `left_for_retry`: active 以外の生きた状態（BullMQ の stall retry が再実行する）
+ */
+export function classifyStalledJobState(
+  state: string,
+  lockHeld: boolean
+): "skipped" | "left_for_retry" | "not_found" | null {
+  if (state === "unknown") {
+    return "not_found";
+  }
+  if (state === "completed" || state === "failed") {
+    return "skipped";
+  }
+  if (state !== "active") {
+    return "left_for_retry";
+  }
+  return lockHeld ? "skipped" : null;
+}
+
+/**
  * BullMQ stalled イベントで発火する単一ジョブ回復ハンドラー
  *
- * BullMQ Worker.on('stalled', jobId) から呼ばれ、stalledジョブを
- * progressに基づいて completed または failed に遷移させる。
+ * BullMQ Worker.on('stalled', jobId) から呼ばれる。
  *
- * BullMQ の stalled イベントは、ジョブのロックが既に失効した状態で発火する。
- * この時点でジョブは再び waiting に戻されるか、maxStalledCount 超過で
- * failed に移動される。本ハンドラーは BullMQ の内部処理「後」に追加の
- * 回復アクション（DB保存済みジョブの完了遷移等）を行う。
+ * BullMQ の stalled イベントは、ジョブのロックが失効し BullMQ がジョブを
+ * waiting に戻した（`maxStalledCount` 以内）か failed に移した（超過）「後」に発火する。
+ * `moveToFailed` / `moveToCompleted` は active のジョブにしか効かない（BullMQ の
+ * moveToFinished は active リストから消せないと -3 JobNotInState を返す）ので、
+ * 本ハンドラーが状態を動かすのは「ロックが失効したまま active に残ったジョブ」だけにする:
+ *
+ * - `unknown`: ジョブが消えている（`not_found`）
+ * - completed / failed: 何もしない（`skipped`）
+ * - waiting / prioritized / delayed 等（active 以外の生きた状態）: BullMQ の stall retry
+ *   に任せる（`left_for_retry`）。worker 設定 `maxStalledCount: 3` が上限で、超えた
+ *   ジョブも BullMQ はいったん waiting に戻し、次に取り出したとき processor を実行せずに
+ *   failed にする（その場合ページの analysisStatus は pending のまま残る）。
+ *   再実行されたときはその実行がページの DB 状態を書き直す。
+ * - active でロックキーがある: worker が処理中なので触らない（`skipped`）
+ * - active でロックキーが無い: progress に基づいて completed / failed に遷移させる
+ *
+ * Called from BullMQ `Worker.on('stalled', jobId)`. The event fires after BullMQ
+ * has moved the job back to waiting (within `maxStalledCount`) or to failed. Since
+ * `moveToFailed` / `moveToCompleted` only work on active jobs (moveToFinished returns
+ * -3 JobNotInState otherwise), this handler only moves jobs that are still active
+ * whose lock key is gone; non-active live jobs are left to BullMQ's stall retry
+ * (over `maxStalledCount` BullMQ still moves the job to wait and fails it on the
+ * next fetch without running the processor, leaving analysisStatus pending), and
+ * an active job whose lock key exists is held by a worker and is left alone. The
+ * lock key is checked directly because token "0" skips BullMQ's lock check.
  *
  * @param jobId - stalled となったジョブのID
  * @param accessor - ジョブ操作のDI
@@ -346,15 +403,15 @@ export async function handleStalledJob(
       webPageId: job.data.webPageId,
     });
 
-    // BullMQ may have already moved the job to failed (maxStalledCount exceeded)
-    // or back to waiting (stall retry). Only act on active/waiting jobs.
-    if (state === "completed") {
-      return {
-        success: true,
-        jobId,
-        category: null,
-        action: "skipped",
-      };
+    // Only an active job without a lock can be moved: BullMQ's moveToFinished
+    // rejects any job outside the active list (-3 JobNotInState), and token "0"
+    // skips its lock check, so the lock key is checked here.
+    // ロックの無い active のジョブだけを動かす（active 以外は -3、token "0" はロック照合を飛ばす）。
+    const lockHeld = state === "active" ? await job.isLocked() : false;
+    const skip = classifyStalledJobState(state, lockHeld);
+    if (skip !== null) {
+      logger.info("[StallRecovery] Stalled job left as is", { jobId, state, action: skip });
+      return { success: true, jobId, category: null, action: skip };
     }
 
     // Determine category based on progress
@@ -389,35 +446,24 @@ export async function handleStalledJob(
       };
     }
 
-    // For processing_interrupted and never_started:
-    // BullMQ's built-in stall handler already moves to failed after maxStalledCount.
-    // If the job is still active/waiting, force it to failed for visibility.
-    if (state === "active" || state === "waiting") {
-      const reason =
-        category === "processing_interrupted"
-          ? `worker_restart_during_processing (progress: ${progress}%)`
-          : "worker_restart_before_processing";
-      logger.info("[StallRecovery] Moving stalled job to failed", {
-        jobId,
-        category,
-        progress,
-        reason,
-      });
-      await job.moveToFailed(new Error(`Stall recovery: ${reason}`), "0", false);
-      return {
-        success: true,
-        jobId,
-        category,
-        action: "moved_to_failed",
-      };
-    }
-
-    // Job is already in failed/delayed state — no action needed
+    // For processing_interrupted and never_started: the job is still active with
+    // no lock, so no worker will finish it — force it to failed.
+    const failure: JobFailure =
+      category === "processing_interrupted"
+        ? { code: "WORKER_RESTART_DURING_PROCESSING", progress: normalizeProgress(progress) }
+        : { code: "WORKER_RESTART_BEFORE_PROCESSING" };
+    logger.info("[StallRecovery] Moving stalled job to failed", {
+      jobId,
+      category,
+      progress,
+      reason: failure.code,
+    });
+    await job.moveToFailed(new JobFailureError(failure), "0", false);
     return {
       success: true,
       jobId,
       category,
-      action: "skipped",
+      action: "moved_to_failed",
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -454,7 +500,7 @@ export async function handleStalledJob(
  */
 export function createPeriodicStallCheck(
   getActiveJobs: () => Promise<OrphanedJobInfo[]>,
-  moveToFailed: (jobId: string, reason: string) => Promise<void>,
+  moveToFailed: (jobId: string, reason: JobFailure) => Promise<void>,
   moveToCompleted: (jobId: string) => Promise<void>,
   config: PeriodicStallCheckConfig
 ): { stop: () => void } {

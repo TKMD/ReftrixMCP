@@ -795,6 +795,10 @@ describe("INV-REL-CHANGELOG-COHERENCE-001 (c1)(c2): remainders and dated wording
     ["due", "- due 2026-11-30"],
     ["until", "- kept until 2027-01-01"],
     ["by date", "- fix by 2026-11-30"],
+    ["prose outside a code span", "- `x` has a deadline of next week"],
+    ["date inside a code span", "- `fix by 2026-12-31`"],
+    ["T+N d inside a code span", "- `T+1d`"],
+    ["tracked inside a code span", "- `(tracked, L)`"],
   ];
   const NO_MATCH: [string, string][] = [
     ["by + past event", "- introduced by the 2026-10-21 security release"],
@@ -803,6 +807,8 @@ describe("INV-REL-CHANGELOG-COHERENCE-001 (c1)(c2): remainders and dated wording
     ["plain date", "- released on 2026-10-31"],
     ["plain by", "- by default the cache is off"],
     ["version number", "- bump to 0.7.0"],
+    ["identifier in code span", "- pinned by `INV-MOTION-PHASE-DEADLINE-001`"],
+    ["field in code span", "- passes `deadlineAt` to the probe"],
   ];
   it.each(MATCH)("c2 vocabulary matches: %s", (_n, line) => {
     expect(mod.isDatedCommitment(line)).toBe(true);

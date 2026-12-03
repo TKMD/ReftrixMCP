@@ -1,0 +1,129 @@
+<!doctype html>
+<!-- 合成 fixture（否定例）: 1 つの見出しの下に、カルーセルのカード（見出しは h4 だけ）の帯が 2 つ続き、
+     間に空のスペーサーがある。同じ型・同じ灰色の背景で、見た目は 1 つのセクション。1 つのまま扱うのが正しい。
+     Synthetic fixture (negative case): under one h2, two carousel-card bands (h4 headings only) follow,
+     with an empty spacer between them; same type, same grey background, one section to the eye. It
+     should stay one section. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Carousel run</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      .run {
+        background: #eee;
+      }
+      .interview-list {
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .interview-list.lead {
+        height: 1000px;
+      }
+      .interview-list.more {
+        height: 900px;
+      }
+      .interview-list.spacer {
+        height: 300px;
+        padding: 0;
+      }
+      .interview-list .cards {
+        display: flex;
+        gap: 24px;
+        margin-top: 32px;
+      }
+      .interview-list .card {
+        flex: 1;
+        padding: 24px;
+        border: 1px solid #ccd;
+        border-radius: 8px;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Voices from the team</h1></section>
+    <div class="run" data-eval-label="stories">
+      <section class="interview-list lead">
+        <h2>Cross talk</h2>
+        <div class="cards">
+          <div class="card">
+            <h4>Why we joined</h4>
+            <p>Three members talk about their first year together.</p>
+          </div>
+          <div class="card">
+            <h4>A day at work</h4>
+            <p>From the morning call to the last review of the day.</p>
+          </div>
+          <div class="card">
+            <h4>Looking ahead</h4>
+            <p>What each of us wants to build next year.</p>
+          </div>
+        </div>
+      </section>
+      <section class="interview-list spacer"></section>
+      <section class="interview-list more">
+        <div class="cards">
+          <div class="card">
+            <h4>Team lunch</h4>
+            <p>How a small habit changed the way we talk.</p>
+          </div>
+          <div class="card">
+            <h4>New tools</h4>
+            <p>The tools we tried this year and what stayed.</p>
+          </div>
+          <div class="card">
+            <h4>Open desk</h4>
+            <p>Why anyone can sit next to anyone.</p>
+          </div>
+        </div>
+      </section>
+      <section class="interview-list more">
+        <div class="cards">
+          <div class="card">
+            <h4>Mentors</h4>
+            <p>Pairing new members with someone who has been there.</p>
+          </div>
+          <div class="card">
+            <h4>Reviews</h4>
+            <p>Feedback that is short, kind and specific.</p>
+          </div>
+          <div class="card">
+            <h4>Offsite</h4>
+            <p>Two days away from the screens.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

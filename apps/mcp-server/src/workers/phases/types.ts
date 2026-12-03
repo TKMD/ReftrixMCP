@@ -21,9 +21,24 @@ import type {
 import type { ExecutionStatusTrackerV2 } from "../../tools/page/handlers/execution-status-tracker";
 import type { ScrollCapture } from "../../services/vision/scroll-vision-capture.service";
 import type { PartGeometryMap } from "../../services/part/part-live-geometry";
+import type { PartStylesMap } from "../../services/part/part-style-capture";
+import type { SectionGeometry } from "../../services/section/section-geometry";
+import type { LiveMotionInventory } from "../../services/motion/live-motion-capture";
+import type { LiveMotionFrameDiff } from "../../services/motion/live-motion-frame-diff";
+import type { LiveMotionGpuObservation } from "../../services/motion/live-motion-gpu-probe";
+import type { WebGLDetectionResult } from "../../services/page-ingest-adapter";
 import { logger, isDevelopment } from "../../utils/logger";
 import { isBlankImage } from "../../utils/blank-image-detector";
 import { safeParseInt } from "../../utils/safe-parse-int";
+import { JobFailureError } from "../../utils/job-failure";
+import { MAX_EXTENDED_TIMEOUT } from "../../tools/page/handlers/timeout-constants";
+import {
+  MOTION_DETECTION_TIMEOUT_CAP_MS,
+  PHASE1_BOUNDARY_DETECTION_MAX_MS,
+  PHASE1_PAGE_VISION_CAP_MS,
+  PHASE25_CAPTURE_VISION_TIMEOUT_CAP_MS,
+  PHASE5_VISUAL_CHILD_TIMEOUT_DEFAULT_MS,
+} from "./phase-time-caps";
 import {
   resolveMemoryConfig,
   logMemoryProfile,
@@ -157,6 +172,82 @@ export const DEFAULT_LOCK_EXTEND_INTERVAL = safeParseInt(
   300000,
   { min: 10000 }
 );
+
+/**
+ * Progress watchdog: a page.analyze job with no progress for longer than this fails with
+ * `JOB_STALLED` (TPA decision 01a20dfd option A, ADR-0060). The lock extender and BullMQ's own lock
+ * renewal both keep an active job's lock alive regardless of progress, so without it a hung job
+ * stayed active forever and stall recovery never saw it. Derived from the longest extended page
+ * timeout plus one extend tick (the watchdog is checked on each tick): 25 + 5 = 30 min by default.
+ * No env var of its own.
+ *
+ * 進捗 watchdog: これより長く進捗の無い page.analyze job は `JOB_STALLED` で失敗する
+ * （TPA 判断 01a20dfd 案 A、ADR-0060）。lock extender も BullMQ 自身の lock 更新も進捗と関係なく
+ * active な job の lock を延ばすため、これが無いと止まった job は active のまま残り、stall recovery
+ * からも見えなかった。page の最大延長タイムアウトに延長の 1 周期を足して導く（判定は周期ごと）。
+ * 既定で 25 + 5 = 30 分。専用の env var は持たない。
+ */
+export const PROGRESS_WATCHDOG_MS = MAX_EXTENDED_TIMEOUT + DEFAULT_LOCK_EXTEND_INTERVAL;
+
+/**
+ * Per-phase caps the watchdog must exceed, each the longest stretch between two progress marks (per
+ * call or attempt, not a phase total; see phase-time-caps.ts): Phase 1 page vision (overall race) and
+ * section-boundary detection (each starts with a progress mark), Phase 2 motion, Phase 2.5
+ * per-attempt vision and the Phase 5 visual child default.
+ * watchdog が上回るべき段ごとの上限。どれも 2 つの進捗の記録の間の最長（呼び出しか試行ごとで、段の合計
+ * ではない。phase-time-caps.ts 参照）: Phase 1 のページの Vision（全体の race）とセクション境界検出（どちらも
+ * 進捗の記録で始まる）、Phase 2 の motion、Phase 2.5 の試行ごとの Vision、Phase 5 visual 子プロセスの既定。
+ */
+export const PROGRESS_WATCHDOG_PHASE_CAPS_MS: readonly number[] = [
+  PHASE1_PAGE_VISION_CAP_MS,
+  PHASE1_BOUNDARY_DETECTION_MAX_MS,
+  MOTION_DETECTION_TIMEOUT_CAP_MS,
+  PHASE25_CAPTURE_VISION_TIMEOUT_CAP_MS,
+  PHASE5_VISUAL_CHILD_TIMEOUT_DEFAULT_MS,
+];
+
+/**
+ * Throws unless every phase cap < watchdog < lock duration, so a phase still inside its own cap is
+ * never failed as stalled. Pure: the standing test applies it to the code constants; nothing calls
+ * it at module load (env overrides of the lock settings must not stop the worker or the MCP server).
+ * 段の上限 < watchdog < lock 期間 でなければ throw する（自分の上限内の段を停止扱いにしない）。純関数で、
+ * 常設テストがコードの定数に当てる。module 読み込みでは呼ばない（lock の env 上書きで worker も MCP
+ * サーバーも止めないため）。
+ */
+export function assertProgressWatchdogOrdering(
+  watchdogMs: number,
+  phaseCapsMs: readonly number[],
+  lockDurationMs: number
+): void {
+  const longestCapMs = Math.max(...phaseCapsMs);
+  if (!(watchdogMs > longestCapMs && watchdogMs < lockDurationMs)) {
+    throw new Error(
+      `[PageAnalyzeWorker] progress watchdog ${watchdogMs}ms must be > the longest phase cap ` +
+        `${longestCapMs}ms and < the lock duration ${lockDurationMs}ms`
+    );
+  }
+}
+
+/**
+ * Runtime check of the env-derived lock settings: warns (never throws) when the lock duration is not
+ * longer than the watchdog. The watchdog still works then (the extender and BullMQ keep renewing
+ * the lock while the processor is pending), so this is only a configuration hint. Returns whether
+ * it warned. env 由来の lock 設定の実行時の確認。lock 期間が watchdog 以下なら warn だけする
+ * （その場合も processor の実行中は lock が更新され watchdog は働くので、設定の注意に留める）。
+ */
+export function warnIfLockNotLongerThanWatchdog(
+  lockDurationMs: number,
+  watchdogMs: number = PROGRESS_WATCHDOG_MS
+): boolean {
+  if (lockDurationMs > watchdogMs) {
+    return false;
+  }
+  logger.warn("[PageAnalyzeWorker] lock duration is not longer than the progress watchdog", {
+    lockDurationMs,
+    watchdogMs,
+  });
+  return true;
+}
 
 // ============================================================================
 // Memory Degradation Constants (dynamically resolved from system RAM)
@@ -312,6 +403,16 @@ export interface LockExtender {
   start: () => void;
   /** Stop periodic lock extension (safe to call multiple times) */
   stop: () => void;
+  /** Record progress: resets the no-progress watchdog / 進捗を記録し watchdog を戻す */
+  markProgress: () => void;
+  /**
+   * Rejects with `JobFailureError({ code: "JOB_STALLED" })` once no progress was recorded for longer
+   * than the watchdog; never resolves. Race the job body against it.
+   * watchdog を超えて進捗が無いと `JOB_STALLED` で reject する（resolve はしない）。job 本体と race する。
+   */
+  watchdog: Promise<never>;
+  /** True once the watchdog has fired / watchdog が発火したら true */
+  isStalled: () => boolean;
 }
 
 /**
@@ -830,12 +931,46 @@ export const EMBEDDING_SKIP_REASONS = [
   // `SECTION_VISUAL_TERMINAL_REASON_CANDIDATES`). GDPR Art.5(1)(d) accuracy:
   // records "generation impossible after bounded retry" truthfully.
   "screenshot_truncated_expired",
+  // ==========================================================================
+  // transient-recapture-convergence (ADR-0018 Amendment 13 addendum, TPA decision
+  // 01a239e3): a SECTION-ONLY, NON-terminal marker. NON-PII degraded-coverage
+  // technical metadata (GDPR Recital 26 / Art.4(1)), CASCADE-deleted with the
+  // parent `web_pages` row (Art.17 unaffected).
+  // ==========================================================================
+  //
+  // section_visual_recapture_transient (non-terminal, section-only): a section
+  // whose backfill dynamic-fallback re-capture failed for a TRANSIENT reason (other
+  // HTTP statuses such as 429 / 503, `navigated !== true`, a non-permanent
+  // per-section skip, a DINOv2 / save failure, memory-pressure abort). The row
+  // stays PENDING (it is NOT in `SECTION_VISUAL_TERMINAL_REASON_CANDIDATES`, so
+  // `sectionVisualPendingExclusionPredicate` keeps it) and is retried, but it now
+  // carries a persisted marker so the LAST category job's
+  // `writeResidualBackfillStatus` can route a page whose only pending rows are
+  // non-terminally marked to the `skipped_fork_error` retry bucket (instead of
+  // leaving it `in_progress` for the hourly reconciliation to misattribute as
+  // `supervisor_restart_orphan`). A later successful re-capture clears it
+  // (`vision_skip_reason = NULL` in the save UPDATE). There is NO `_expired` value:
+  // at the retry cap the page goes terminal `failed` and the row keeps its marker
+  // (no vector was ever generated — recording "expired" would be untruthful;
+  // GDPR Art.5(1)(d) accuracy). Maps to `skipped_fork_error` like
+  // `screenshot_truncated`. The part side has no such value (the part
+  // `visual_skip_reason` CHECK is unchanged).
+  "section_visual_recapture_transient",
 ] as const;
 
 /**
  * Embedding phase スキップ理由の型 / Type of embedding phase skip reason
  */
 export type EmbeddingSkipReason = (typeof EMBEDDING_SKIP_REASONS)[number];
+
+/**
+ * transient-recapture-convergence (ADR-0018 Amendment 13 §8.12): the section-only NON-terminal
+ * marker, typed against the {@link EMBEDDING_SKIP_REASONS} SSOT (a rename of the SSOT value fails
+ * to compile here). Use this constant instead of re-typing the literal in code and SQL.
+ * `EMBEDDING_SKIP_REASONS` が SSOT。この定数は SSOT に型で縛られ、literal の再記述を避けるために使う。
+ */
+export const SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON =
+  "section_visual_recapture_transient" as const satisfies EmbeddingSkipReason;
 
 // ============================================================================
 // ADR-0018 Amendment 7 §7.1 (Plan v2 PR-A, UB-10): Part visual terminal-skip
@@ -1063,12 +1198,16 @@ export type SectionVisualTerminalSkipReason =
  * ADR-0018 Amendment 13 (truncated-screenshot data-loss fix, Plan §5.6 (ii) /
  * §5.7 part/section symmetry): the full set of skip reasons WRITABLE into
  * `section_embeddings.vision_skip_reason` = the terminal subset ∪
- * `{screenshot_truncated}`. The DB CHECK constraint admits exactly this set;
+ * `{screenshot_truncated, section_visual_recapture_transient}` (the latter added by
+ * the transient-recapture-convergence addendum). The DB CHECK constraint admits exactly this set;
  * `INV-SCHEMA-ENUM-004` asserts `CHECK == this set` (SSOT-derived).
  */
 export const EMBEDDING_SECTION_VISUAL_WRITABLE_SKIP_REASONS = [
   ...EMBEDDING_SECTION_VISUAL_SKIP_REASONS,
   "screenshot_truncated",
+  // transient-recapture-convergence (ADR-0018 Amendment 13 addendum): section-only
+  // NON-terminal marker; deliberately NOT in SECTION_VISUAL_TERMINAL_REASON_CANDIDATES.
+  SECTION_VISUAL_RECAPTURE_TRANSIENT_REASON,
 ] as const;
 
 /** Writable (terminal ∪ non-terminal) section visual skip reason type. */
@@ -1416,6 +1555,43 @@ export interface PipelineState {
   layoutHtml?: string | null;
   /** Phase 0 で測ったパーツ候補の位置（VR-M-01）/ Part-candidate geometry measured in Phase 0 */
   partGeometry?: PartGeometryMap | null;
+  /**
+   * Phase 0 で測ったパーツ候補の computed style だけ（パーツ実測が無効のとき）。`partGeometry` と同じ
+   * 寿命で、Phase 1 の終わりで null にする。/ Computed styles only of the part candidates measured
+   * in Phase 0 (when part live geometry is off); same lifetime as `partGeometry`.
+   */
+  partStyles?: PartStylesMap | null;
+  /**
+   * Phase 0 で測った要素の位置とセクション根のレイアウト（ADR-0056）。`partGeometry` と同じ寿命で、
+   * Phase 1 の終わりで null にする。/ Element geometry and section-root layout measured in
+   * Phase 0 (ADR-0056); same lifetime as `partGeometry`, nulled at the end of Phase 1.
+   */
+  sectionGeometry?: SectionGeometry | null;
+  /**
+   * Phase 0 で集めた実ブラウザでの動き（ADR-0057）。Phase 2 が要約を `results.motion.live` に載せ、
+   * その後 null にする。/ Live motion collected in Phase 0 (ADR-0057); Phase 2 puts its summary in
+   * `results.motion.live` and then nulls it.
+   */
+  liveMotion?: LiveMotionInventory | null;
+  /**
+   * Phase 0 で撮った時間をおいた画面の差分（ADR-0057 Amendment 3）。Phase 2 が `results.motion.frameDiff`
+   * に載せ、その後 null にする。/ Timed frame-diff taken in Phase 0 (ADR-0057 Amendment 3); Phase 2 puts
+   * it in `results.motion.frameDiff` and then nulls it.
+   */
+  liveMotionFrameDiff?: LiveMotionFrameDiff | null;
+  /**
+   * Phase 0 の GPU mode（opt-in）の観測（ADR-0057 Amendment 3）。Phase 2 が `results.motion.liveGpu` に
+   * 載せ、その後 null にする。/ Phase 0 opt-in GPU-mode observation (ADR-0057 Amendment 3); Phase 2 puts
+   * it in `results.motion.liveGpu` and then nulls it.
+   */
+  liveMotionGpu?: LiveMotionGpuObservation | null;
+  /**
+   * Phase 0 の取り込み時の WebGL 判定（検出された場合のみ。ADR-0057 Amendment 1）。Phase 2 が専用
+   * ブラウザでのアクセスを省くかの判断に使い、その後 null にする。/ The ingest-time WebGL check
+   * from Phase 0 (present only when it detected WebGL; ADR-0057 Amendment 1). Phase 2 uses it in
+   * deciding whether to skip the dedicated browser visit and then nulls it.
+   */
+  ingestWebglDetection?: WebGLDetectionResult | null;
   /** Screenshot (base64) — undefined after Phase 5 release */
   screenshotBase64: string | undefined;
   /** Screenshot PNG file path — Phase 0 saves to tmp, Phase 5 reads (TMP-5: Optional) */
@@ -2079,19 +2255,87 @@ export async function acquireSectionCropBuffer(
 // ============================================================================
 
 /**
- * Create a lock extender that periodically extends the BullMQ job lock.
+ * Progress markers of the running lock extenders, keyed by job. `extendJobLock` (phase boundaries and
+ * the Phase 5 child heartbeats it relays) records progress through it without a new parameter.
+ * 実行中の lock extender の進捗記録（job ごと）。`extendJobLock`（段の境界と、それが中継する Phase 5
+ * 子プロセスの heartbeat）は引数を増やさずにここから進捗を記録する。
+ */
+const progressMarkers = new WeakMap<object, () => void>();
+
+/** Record progress for the job's running lock extender, if any / job の lock extender に進捗を記録する */
+export function markJobProgress(job: object): void {
+  progressMarkers.get(job)?.();
+}
+
+/** Progress watchdog of one job (see {@link createLockExtender}) / 1 つの job の進捗 watchdog */
+interface ProgressWatchdog {
+  watchdog: Promise<never>;
+  markProgress: () => void;
+  isStalled: () => boolean;
+  /** Fires (once) when the job has been idle longer than the threshold; true once fired */
+  checkStalled: () => boolean;
+}
+
+/**
+ * No-progress watchdog: `checkStalled()` rejects `watchdog` with `JobFailureError({ code: "JOB_STALLED" })`
+ * once no progress was marked for longer than `watchdogMs`.
+ * 進捗 watchdog: `watchdogMs` を超えて進捗が無いと `checkStalled()` が `watchdog` を `JOB_STALLED` で reject する。
+ */
+function createProgressWatchdog(jobId: string | undefined, watchdogMs: number): ProgressWatchdog {
+  let lastProgressAt = Date.now();
+  let stalled = false;
+  let rejectWatchdog: (reason: JobFailureError) => void = () => undefined;
+  const watchdog = new Promise<never>((_resolve, reject) => {
+    rejectWatchdog = reject;
+  });
+  // The processor races this promise; the no-op handler keeps a fire unhandled-free when nobody does.
+  // processor がこの promise と race する。誰も race しないときに未処理 rejection にしないための handler。
+  watchdog.catch(() => undefined);
+
+  return {
+    watchdog,
+    markProgress: (): void => {
+      lastProgressAt = Date.now();
+    },
+    isStalled: (): boolean => stalled,
+    checkStalled: (): boolean => {
+      const idleMs = Date.now() - lastProgressAt;
+      if (stalled || idleMs <= watchdogMs) {
+        return stalled;
+      }
+      stalled = true;
+      logger.error("[PageAnalyzeWorker] No progress within the watchdog; failing the job", {
+        jobId,
+        idleMs,
+        watchdogMs,
+      });
+      rejectWatchdog(new JobFailureError({ code: "JOB_STALLED" }));
+      return true;
+    },
+  };
+}
+
+/**
+ * Create a lock extender that periodically extends the BullMQ job lock while the job makes progress.
+ * Each tick first checks the progress watchdog; once it fires the extender stops (no more extensions).
+ * 進捗のある間だけ lock を延ばす。周期ごとに先に進捗 watchdog を見て、発火したら延長をやめる。
  */
 export function createLockExtender(
   job: Job<PageAnalyzeJobData, PageAnalyzeJobResult>,
   token: string,
   lockDuration: number,
-  intervalMs: number = DEFAULT_LOCK_EXTEND_INTERVAL
+  intervalMs: number = DEFAULT_LOCK_EXTEND_INTERVAL,
+  watchdogMs: number = PROGRESS_WATCHDOG_MS
 ): LockExtender {
   let intervalId: ReturnType<typeof setInterval> | null = null;
+  const { watchdog, markProgress, isStalled, checkStalled } = createProgressWatchdog(
+    job.id,
+    watchdogMs
+  );
 
-  return {
+  const extender: LockExtender = {
     start: (): void => {
-      if (intervalId !== null) {
+      if (intervalId !== null || isStalled()) {
         return;
       }
 
@@ -2100,10 +2344,17 @@ export function createLockExtender(
           jobId: job.id,
           lockDuration,
           intervalMs,
+          watchdogMs,
         });
       }
 
+      markProgress();
+      progressMarkers.set(job, markProgress);
       intervalId = setInterval(() => {
+        if (checkStalled()) {
+          extender.stop();
+          return;
+        }
         job
           .extendLock(token, lockDuration)
           .then(() => {
@@ -2128,6 +2379,7 @@ export function createLockExtender(
       }
     },
     stop: (): void => {
+      progressMarkers.delete(job);
       if (intervalId !== null) {
         clearInterval(intervalId);
         intervalId = null;
@@ -2139,11 +2391,16 @@ export function createLockExtender(
         }
       }
     },
+    markProgress,
+    watchdog,
+    isStalled,
   };
+  return extender;
 }
 
 /**
- * Extend job lock at phase boundaries (explicit, one-shot extension).
+ * Extend job lock at phase boundaries (explicit, one-shot extension). Also records progress for the
+ * job's watchdog (phase boundaries and the relayed Phase 5 heartbeats are progress).
  */
 export async function extendJobLock(
   job: Job<PageAnalyzeJobData, PageAnalyzeJobResult>,
@@ -2151,6 +2408,7 @@ export async function extendJobLock(
   lockDuration: number,
   phaseName: string
 ): Promise<void> {
+  markJobProgress(job);
   try {
     await job.extendLock(token, lockDuration);
     if (isDevelopment()) {
@@ -2175,7 +2433,9 @@ export async function extendJobLock(
 // ============================================================================
 
 /**
- * Create a progress interpolator for reporting granular progress within a phase.
+ * Create a progress interpolator for reporting granular progress within a phase. Each call is also
+ * progress for the job's watchdog (e.g. Phase 2.5 reports after every analysed capture).
+ * 段の中の細かい進捗を報告する。呼ばれるたびに job の進捗 watchdog も戻す（Phase 2.5 は 1 枚ごと）。
  */
 export function createPhaseProgressInterpolator(
   job: Job<PageAnalyzeJobData, PageAnalyzeJobResult>,
@@ -2184,6 +2444,7 @@ export function createPhaseProgressInterpolator(
 ): (completed: number, total: number) => void {
   const range = phaseEnd - phaseStart;
   return (completed: number, total: number): void => {
+    markJobProgress(job);
     if (total <= 0) return;
     const ratio = Math.max(0, Math.min(completed / total, 1));
     const interpolated = Math.round(phaseStart + range * ratio);

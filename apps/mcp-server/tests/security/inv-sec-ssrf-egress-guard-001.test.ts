@@ -45,6 +45,15 @@ describe("INV-SEC-SSRF-EGRESS-GUARD-001 (static)", () => {
     expect(offenders.map(rel)).toEqual([]);
   });
 
+  it("no alias of global fetch via globalThis[...] / bracket access (mcp-server and core src)", () => {
+    const coreSrc = path.resolve(SRC_DIR, "../../../packages/core/src");
+    const offenders = [...files, ...listTs(coreSrc)].filter((f) => {
+      const text = fs.readFileSync(f, "utf8");
+      return text.includes("globalThis[") || /fetch["']\]/.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
+
   it("src sets no browser proxy outside launch-chromium.ts", () => {
     const offenders = files
       .filter((f) => rel(f) !== "utils/launch-chromium.ts")
@@ -70,7 +79,11 @@ describe("INV-SEC-SSRF-EGRESS-GUARD-001 (static)", () => {
       "utf8"
     );
     expect((robots.match(/checkEgressHost\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
-    expect((robots.match(/getEgressDispatcher\(\)/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    // 初回とリダイレクトの fetch は共通の fetchManual を通り、そこで dispatcher を固定する
+    // The first and the redirect fetch share fetchManual, which pins the dispatcher
+    expect((robots.match(/getEgressDispatcher\(\)/g) ?? []).length).toBeGreaterThanOrEqual(1);
+    expect((robots.match(/this\.fetchManual\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((robots.match(/\bfetch\(/g) ?? []).length).toBe(1);
     expect(read("tools/design/search-by-image.tool.ts")).toContain("getEgressDispatcher()");
     const egress = fs.readFileSync(
       path.resolve(SRC_DIR, "../../../packages/core/src/net/egress.ts"),
@@ -81,7 +94,7 @@ describe("INV-SEC-SSRF-EGRESS-GUARD-001 (static)", () => {
 
   it("launchChromium routes every launch through the guard", () => {
     const text = fs.readFileSync(path.join(SRC_DIR, "utils/launch-chromium.ts"), "utf8");
-    expect(text).toContain("buildGuardedLaunchOptions(options)");
+    expect(text).toContain("buildGuardedLaunchOptions(options, build)");
     expect(text).toContain('bypass: "<-loopback>"');
     expect(text).toMatch(/chromium\.launch\(guarded\)/);
   });

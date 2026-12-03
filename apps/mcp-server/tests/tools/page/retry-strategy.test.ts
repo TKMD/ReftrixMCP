@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { BrowserSandboxUnavailableError } from "../../../src/utils/browser-sandbox";
 import {
   getRetryStrategy,
   isNetworkError,
@@ -205,6 +206,11 @@ describe("retry-strategy", () => {
         waitBetweenRetriesMs: 1000,
         retryOnlyOnNetworkError: false,
       };
+
+      it("never retries a sandbox that cannot start (it cannot succeed on a second try)", () => {
+        expect(shouldRetry(new BrowserSandboxUnavailableError(), 0, config)).toBe(false);
+        expect(shouldRetry(new Error("Chromium sandboxing failed!"), 0, config)).toBe(false);
+      });
 
       it("should retry on timeout errors", () => {
         const error = new Error("Timeout waiting for page to load");

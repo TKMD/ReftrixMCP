@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { toClientIngestError } from "../../src/services/page-ingest-adapter";
 import { McpError, ErrorCode } from "../../src/utils/errors";
+import { attachJobFailure } from "../../src/utils/job-failure";
 
 const RAW =
   "page.goto: net::ERR_CONNECTION_REFUSED at http://intranet.corp.example:8080/admin\n" +
@@ -28,9 +29,17 @@ describe("toClientIngestError", () => {
     expect(out).toBe("Page load timeout");
   });
 
-  it("returns our own McpError message", () => {
-    const e = new McpError(ErrorCode.FORBIDDEN, "Navigation ended at a blocked URL");
+  it("renders the typed failure attached to our own McpError", () => {
+    const e = attachJobFailure(
+      new McpError(ErrorCode.FORBIDDEN, "Navigation ended at a blocked URL"),
+      { code: "BLOCKED_URL" }
+    );
     expect(toClientIngestError(e)).toBe("Navigation ended at a blocked URL");
+  });
+
+  it("an McpError without a typed failure never echoes its message (ADR-0060)", () => {
+    const e = new McpError(ErrorCode.FORBIDDEN, "secret detail /home/x");
+    expect(toClientIngestError(e)).toBe("Ingest rejected (FORBIDDEN)");
   });
 
   it("keeps the fixed no-response message", () => {

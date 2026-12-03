@@ -16,6 +16,9 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Page } from "playwright";
+import nodeFs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 // ============================================================================
 // テスト対象インポート
@@ -203,13 +206,17 @@ function createMockPlaywrightPage(
 
 describe("FrameCaptureService", () => {
   let service: FrameCaptureService;
+  let outDir: string;
 
   beforeEach(() => {
     service = new FrameCaptureService();
+    // 各 test 専用の出力先（終了時に削除）
+    outDir = nodeFs.mkdtempSync(path.join(os.tmpdir(), "frame-capture-test-"));
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    nodeFs.rmSync(outDir, { recursive: true, force: true });
   });
 
   describe("constructor", () => {
@@ -227,11 +234,60 @@ describe("FrameCaptureService", () => {
 
       const result = await service.capture(mockPage, {
         scroll_px_per_frame: 15,
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       expect(result.total_frames).toBeGreaterThan(0);
-      expect(result.output_dir).toBe("/tmp/frames/");
+      expect(result.output_dir).toBe(`${nodeFs.realpathSync(outDir)}/`);
+    });
+
+    it("CO-R2-90 (3): 旧既定の共有 path は呼び出しごとに専用の一時 dir（0o700）へ置き換える", async () => {
+      // 回収（sweep）が実際の /tmp に及ばないよう、tmpdir を sandbox に向ける
+      vi.spyOn(os, "tmpdir").mockReturnValue(outDir);
+      const dirs: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const mockPage = createMockPlaywrightPage({ scrollHeight: 830, viewportHeight: 800 });
+        const result = await service.capture(mockPage, { output_dir: "/tmp/reftrix-frames/" });
+        dirs.push(result.output_dir);
+      }
+      expect(dirs[0]).not.toBe(dirs[1]);
+      for (const d of dirs) {
+        expect(d).not.toBe("/tmp/reftrix-frames/");
+        expect(d.startsWith(outDir)).toBe(true);
+        expect(d.endsWith("/")).toBe(true);
+        expect(nodeFs.statSync(d).mode & 0o777).toBe(0o700);
+      }
+    });
+
+    it("frame ファイルは symlink を辿らずに書く", async () => {
+      const victim = path.join(outDir, "victim.txt");
+      nodeFs.writeFileSync(victim, "original");
+      nodeFs.symlinkSync(victim, path.join(outDir, "frame-0000.png"));
+      const mockPage = createMockPlaywrightPage({ scrollHeight: 830, viewportHeight: 800 });
+      await service.capture(mockPage, { output_dir: outDir });
+      expect(nodeFs.readFileSync(victim, "utf8")).toBe("original");
+    });
+
+    it("作業ディレクトリ（cwd）配下の output_dir を拒否し、エラー文に root の一覧を含めない", async () => {
+      const mockPage = createMockPlaywrightPage({ scrollHeight: 830, viewportHeight: 800 });
+      const err = await service
+        .capture(mockPage, { output_dir: path.join(process.cwd(), "src") })
+        .then(
+          () => null,
+          (e: unknown) => e as Error
+        );
+      expect(err?.message).toMatch(/output_dir is rejected/);
+      expect(err?.message).not.toContain(os.tmpdir());
+    });
+
+    it("許可範囲の外（/etc）と、接頭辞だけ一致する path（/tmpevil）を拒否する", async () => {
+      const mockPage = createMockPlaywrightPage({ scrollHeight: 830, viewportHeight: 800 });
+      await expect(service.capture(mockPage, { output_dir: "/etc/frames/" })).rejects.toThrow(
+        /output_dir is rejected/
+      );
+      await expect(service.capture(mockPage, { output_dir: "/tmpevil/frames/" })).rejects.toThrow(
+        /output_dir is rejected/
+      );
     });
 
     it("scroll_px_per_frame デフォルトは 15", async () => {
@@ -241,7 +297,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       // maxScroll = 1000 - 800 = 200
@@ -257,7 +313,7 @@ describe("FrameCaptureService", () => {
 
       const result = await service.capture(mockPage, {
         scroll_px_per_frame: 100, // 2 frames: 0px, 100px
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       // maxScroll = 200, scroll_px_per_frame = 100
@@ -274,7 +330,7 @@ describe("FrameCaptureService", () => {
 
       const result = await service.capture(mockPage, {
         scroll_px_per_frame: 15,
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       // モックの制約上、正確なフレーム数は保証できないが、
@@ -290,7 +346,7 @@ describe("FrameCaptureService", () => {
       const mockPage = createMockPlaywrightPage();
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       expect(result.config.output_format).toBe("png");
@@ -300,7 +356,7 @@ describe("FrameCaptureService", () => {
       const mockPage = createMockPlaywrightPage();
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         output_format: "jpeg",
       });
 
@@ -311,7 +367,7 @@ describe("FrameCaptureService", () => {
       const mockPage = createMockPlaywrightPage();
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       expect(result.config.frame_interval_ms).toBe(33);
@@ -325,7 +381,7 @@ describe("FrameCaptureService", () => {
 
       const result = await service.capture(mockPage, {
         scroll_px_per_frame: 15,
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       expect(result.duration_ms).toBeGreaterThanOrEqual(0);
@@ -340,10 +396,10 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
-      expect(result.files[0].file_path).toBe("/tmp/frames/frame-0000.png");
+      expect(result.files[0].file_path).toBe(`${nodeFs.realpathSync(outDir)}/frame-0000.png`);
     });
 
     it("カスタムパターン", async () => {
@@ -353,11 +409,11 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         filename_pattern: "capture-{000}.png",
       });
 
-      expect(result.files[0].file_path).toBe("/tmp/frames/capture-000.png");
+      expect(result.files[0].file_path).toBe(`${nodeFs.realpathSync(outDir)}/capture-000.png`);
     });
   });
 
@@ -389,7 +445,7 @@ describe("FrameCaptureService", () => {
         service.capture(mockPage, {
           output_dir: "/etc/passwd",
         })
-      ).rejects.toThrow("Security: output_dir is outside allowed directories");
+      ).rejects.toThrow("Security: output_dir is rejected");
     });
 
     it("/tmp は許可される", async () => {
@@ -399,23 +455,10 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
-      expect(result.output_dir).toBe("/tmp/frames/");
-    });
-
-    it("process.cwd() 配下は許可される", async () => {
-      const mockPage = createMockPlaywrightPage({
-        scrollHeight: 815,
-        viewportHeight: 800,
-      });
-
-      const result = await service.capture(mockPage, {
-        output_dir: process.cwd() + "/frames/",
-      });
-
-      expect(result.output_dir).toContain("/frames/");
+      expect(result.output_dir).toBe(`${nodeFs.realpathSync(outDir)}/`);
     });
   });
 
@@ -431,7 +474,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_frames: 10, // 10フレームまで
       });
@@ -448,7 +491,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_frames: 1000,
       });
@@ -465,7 +508,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
       });
 
       // デフォルト1000なので小さなページでは制限に達しない
@@ -482,7 +525,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_page_height: 5000,
       });
@@ -499,7 +542,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_frames: 10000, // max_framesを大きくしてmax_page_heightのみが制限されるようにする
         // max_page_height未指定 → デフォルト50000
@@ -519,7 +562,7 @@ describe("FrameCaptureService", () => {
 
       // 両方の制限が適用される場合
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_page_height: 5000,
         max_frames: 10,
@@ -540,7 +583,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         scroll_px_per_frame: 15,
         max_page_height: 5000,
         max_frames: 10000, // 大きな値でmax_framesは超えない
@@ -559,7 +602,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         max_page_height: 10000,
       });
 
@@ -573,7 +616,7 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         max_page_height: 50000,
       });
 
@@ -589,12 +632,12 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         filename_pattern: "../../../etc/frame-{0000}.png",
       });
 
       // path.basename() によりディレクトリ成分は除去される
-      expect(result.files[0].file_path).toBe("/tmp/frames/frame-0000.png");
+      expect(result.files[0].file_path).toBe(`${nodeFs.realpathSync(outDir)}/frame-0000.png`);
     });
 
     it("絶対パス形式の filename_pattern も basename のみ使用", async () => {
@@ -604,12 +647,12 @@ describe("FrameCaptureService", () => {
       });
 
       const result = await service.capture(mockPage, {
-        output_dir: "/tmp/frames/",
+        output_dir: outDir,
         filename_pattern: "/etc/passwd/frame-{0000}.png",
       });
 
       // path.basename() によりディレクトリ成分は除去される
-      expect(result.files[0].file_path).toBe("/tmp/frames/frame-0000.png");
+      expect(result.files[0].file_path).toBe(`${nodeFs.realpathSync(outDir)}/frame-0000.png`);
     });
   });
 });

@@ -21,6 +21,7 @@
 
 import type { Page } from "playwright";
 import { logger, isDevelopment } from "../../utils/logger";
+import { LIVE_MOTION_RECORD_KEY } from "./live-motion-capture";
 
 // =====================================================
 // 型定義
@@ -38,6 +39,9 @@ export interface NumberValidationResult {
 /**
  * シーングラフ抽出オプション
  */
+/** ブラウザに渡す抽出オプション（hook の記録の読み口を含む）/ Options passed into the page */
+type SceneEvalOptions = Required<SceneGraphExtractOptions> & { recordKey: string };
+
 export interface SceneGraphExtractOptions {
   /** シーン数の上限（デフォルト: 10） */
   maxScenes?: number;
@@ -938,7 +942,8 @@ export class ThreeJSSceneExtractor {
     };
 
     try {
-      const rawData = await page.evaluate((evalOpts: Required<SceneGraphExtractOptions>) => {
+      const evalArgs: SceneEvalOptions = { ...opts, recordKey: LIVE_MOTION_RECORD_KEY };
+      const rawData = await page.evaluate((evalOpts: SceneEvalOptions) => {
         // windowの型拡張
         const win = window as unknown as {
           THREE?: {
@@ -986,8 +991,13 @@ export class ThreeJSSceneExtractor {
         const canvases = document.querySelectorAll("canvas");
         canvases.forEach((canvas) => {
           try {
-            const gl = canvas.getContext("webgl") || canvas.getContext("webgl2");
-            if (gl) {
+            // live-motion hook の記録で数える（getContext は呼ばない、ADR-0057）
+            // Count from the live-motion hook record (no getContext call, ADR-0057)
+            const contextOf = Object(
+              (window as unknown as Record<string, unknown>)[evalOpts.recordKey]
+            ).contextOf as unknown;
+            const type = String(typeof contextOf === "function" ? contextOf(canvas) : null);
+            if (/^webgl2?$/.test(type)) {
               webglContextCount++;
             }
           } catch {
@@ -1075,7 +1085,17 @@ export class ThreeJSSceneExtractor {
             }
 
             // 子オブジェクト（シリアライズ可能な形式に変換）
-            const serializeObject = (obj: unknown, depth: number): unknown => {
+            // NOTE: H-NEW-02 / INV-PAGE-EVALUATE-NO-NAME-INJECTION-001 — the recursive
+            // helper is not bound to a `const`/`let` and not stored on an object: tsx keepNames
+            // wraps a binding in `__name(...)`, which does not exist in the browser once
+            // `page.evaluate` serializes this body, and a plain `{}` holder could be
+            // intercepted through page-defined Object.prototype accessors. The step function
+            // is an argument and calls itself through its `self` parameter.
+            type SerializeStep = (self: SerializeStep, obj: unknown, depth: number) => unknown;
+            const serializeObject = (
+              (step: SerializeStep) => (obj: unknown, depth: number) =>
+                step(step, obj, depth)
+            )((self: SerializeStep, obj: unknown, depth: number): unknown => {
               if (depth > evalOpts.maxDepth || !obj || typeof obj !== "object") {
                 return depth > evalOpts.maxDepth ? { truncated: true } : null;
               }
@@ -1211,7 +1231,7 @@ export class ThreeJSSceneExtractor {
               if (Array.isArray(threeObj.children) && threeObj.children.length > 0) {
                 const children = threeObj.children.slice(0, evalOpts.maxChildrenPerScene);
                 result.children = children
-                  .map((child) => serializeObject(child, depth + 1))
+                  .map((child) => self(self, child, depth + 1))
                   .filter((c): c is Record<string, unknown> => c !== null);
 
                 if (threeObj.children.length > evalOpts.maxChildrenPerScene) {
@@ -1220,7 +1240,7 @@ export class ThreeJSSceneExtractor {
               }
 
               return result;
-            };
+            });
 
             if (Array.isArray(sceneObj.children)) {
               sceneData.totalChildrenCount = sceneObj.children.length;
@@ -1250,7 +1270,7 @@ export class ThreeJSSceneExtractor {
           scenesData,
           webglContextCount,
         };
-      }, opts);
+      }, evalArgs);
 
       if (!rawData) {
         if (isDevelopment()) {

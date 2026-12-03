@@ -16,8 +16,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import sharp from "../../../utils/sharp-safe";
+import { logger } from "../../../utils/logger";
 import {
   FRAME_RASTER_ALLOW,
+  FRAME_SHARP_INPUT_OPTIONS,
   FrameSnapshotError,
   UNSUPPORTED_IMAGE_FORMAT_MESSAGE,
   readRasterFileSnapshot,
@@ -70,6 +72,24 @@ function mapSnapshotError(error: FrameSnapshotError): FrameLoaderError {
 // ============================================================================
 // FrameLoader クラス
 // ============================================================================
+
+/**
+ * catch 節で受けたエラー（FrameSnapshotError 以外）を FrameLoaderError に写像する。client へ返す message / details は固定文で、
+ * 生のエラー（sharp の文面など）は server log にだけ出す（CO-R2-94）。
+ * Maps a caught error to FrameLoaderError. The client-facing message / details are fixed text;
+ * the raw error (sharp's wording, etc.) goes to the server log only.
+ */
+function toFrameLoaderError(
+  error: unknown,
+  code: FrameLoaderError["code"],
+  fixedMessage: string
+): FrameLoaderError {
+  if (error instanceof FrameLoaderError) return error;
+  logger.warn("[FrameLoader] decode failed", {
+    error: error instanceof Error ? error.message : String(error),
+  });
+  return new FrameLoaderError(code, fixedMessage);
+}
 
 /**
  * フレーム画像読み込みクラス
@@ -302,7 +322,7 @@ export class FrameLoader {
       const snapshot = await readRasterFileSnapshot(filePath, FRAME_RASTER_ALLOW, this.maxFileSize);
 
       // Sharp でメタデータを取得
-      const sharpMetadata = await sharp(snapshot).metadata();
+      const sharpMetadata = await sharp(snapshot, FRAME_SHARP_INPUT_OPTIONS).metadata();
 
       // フォーマットを判定
       let format: "png" | "jpeg";
@@ -329,15 +349,10 @@ export class FrameLoader {
         format,
       };
     } catch (error) {
-      if (error instanceof FrameLoaderError) {
-        throw error;
-      }
       if (error instanceof FrameSnapshotError) {
         throw mapSnapshotError(error);
       }
-      throw new FrameLoaderError("LOAD_FAILED", `Failed to read metadata: ${error}`, {
-        originalError: String(error),
-      });
+      throw toFrameLoaderError(error, "LOAD_FAILED", "Failed to read metadata");
     }
   }
 
@@ -362,7 +377,7 @@ export class FrameLoader {
       const snapshot = await readRasterFileSnapshot(filePath, FRAME_RASTER_ALLOW, this.maxFileSize);
 
       // Sharp パイプラインを構築
-      let sharpInstance = sharp(snapshot);
+      let sharpInstance = sharp(snapshot, FRAME_SHARP_INPUT_OPTIONS);
 
       // メモリ最適化: リサイズ
       if (this.optimizeMemory && (this.maxWidth || this.maxHeight)) {
@@ -379,7 +394,7 @@ export class FrameLoader {
         .toBuffer({ resolveWithObject: true });
 
       // フォーマットを判定
-      const sharpMetadata = await sharp(snapshot).metadata();
+      const sharpMetadata = await sharp(snapshot, FRAME_SHARP_INPUT_OPTIONS).metadata();
       let format: "png" | "jpeg";
       if (sharpMetadata.format === "png") {
         format = "png";
@@ -413,16 +428,10 @@ export class FrameLoader {
         buffer: data,
       };
     } catch (error) {
-      if (error instanceof FrameLoaderError) {
-        throw error;
-      }
       if (error instanceof FrameSnapshotError) {
         throw mapSnapshotError(error);
       }
-      throw new FrameLoaderError("LOAD_FAILED", `Failed to load frame: ${error}`, {
-        path: filePath,
-        originalError: String(error),
-      });
+      throw toFrameLoaderError(error, "LOAD_FAILED", "Failed to load frame");
     }
   }
 

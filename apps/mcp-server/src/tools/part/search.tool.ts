@@ -22,6 +22,7 @@
  * @module tools/part/search.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { ZodError } from "zod";
 import { logger, isDevelopment } from "../../utils/logger";
 import { sanitizeErrorMessage } from "../../utils/sanitize-error";
@@ -409,7 +410,9 @@ export const partSearchToolDefinition = {
     "partType（16種類）やsearchMode（visual/text/hybrid）でフィルタリング可能です。" +
     " / Search UI component parts (buttons, cards, links, etc.) by text query. " +
     "Provides hybrid search via e5-base + full-text. " +
-    "Filterable by partType (16 types) and searchMode (visual/text/hybrid).",
+    "Filterable by partType (16 types) and searchMode (visual/text/hybrid)." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Part Search",
     readOnlyHint: true,

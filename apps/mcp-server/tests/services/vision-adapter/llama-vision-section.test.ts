@@ -24,6 +24,7 @@ import type {
   VisionAnalysisResult,
   VisionFeature,
 } from "../../../src/services/vision-adapter/interface";
+import { ollamaGenerateResponse } from "../../helpers/ollama-generate-response";
 
 // =====================================================
 // テストユーティリティ
@@ -94,15 +95,12 @@ function mockFetch(isAvailable: boolean, ollamaResponse: string | Error): Mock {
       if (ollamaResponse instanceof Error) {
         throw ollamaResponse;
       }
-      return {
-        ok: true,
-        json: async () => ({
-          model: "llama3.2-vision",
-          response: ollamaResponse,
-          done: true,
-          total_duration: 5000,
-        }),
-      };
+      return ollamaGenerateResponse({
+        model: "llama3.2-vision",
+        response: ollamaResponse,
+        done: true,
+        total_duration: 5000,
+      });
     }
 
     throw new Error(`Unexpected URL: ${url}`);
@@ -282,14 +280,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -324,14 +319,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -366,14 +358,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -408,14 +397,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -461,14 +447,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -504,14 +487,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });
@@ -546,14 +526,11 @@ describe("LlamaVisionAdapter - セクション単位分析", () => {
         if (url.includes("/api/generate")) {
           const body = options?.body ? JSON.parse(options.body as string) : {};
           capturedPrompt = body.prompt || "";
-          return {
-            ok: true,
-            json: async () => ({
-              model: "llama3.2-vision",
-              response: createMockOllamaResponse({}),
-              done: true,
-            }),
-          };
+          return ollamaGenerateResponse({
+            model: "llama3.2-vision",
+            response: createMockOllamaResponse({}),
+            done: true,
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       });

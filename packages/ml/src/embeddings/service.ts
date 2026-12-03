@@ -188,6 +188,50 @@ interface PendingRequest {
 // =====================================================
 
 /**
+ * Check that the onnxruntime-node CUDA provider shared library exists (dev-mode warning when not).
+ * onnxruntime-node の CUDA provider 共有ライブラリがあるか確認する (無ければ開発時に warn)。
+ */
+async function isCudaProviderAvailable(): Promise<boolean> {
+  try {
+    const fs = await import("node:fs");
+    const pathMod = await import("node:path");
+    const { createRequire } = await import("node:module");
+    const require_ = createRequire(import.meta.url);
+    const ortNodePath = require_.resolve("onnxruntime-node");
+    // Walk up to package root (resolve returns .../dist/index.js)
+    let packageDir = pathMod.dirname(ortNodePath);
+    for (let i = 0; i < 5; i++) {
+      if (fs.existsSync(pathMod.join(packageDir, "package.json"))) break;
+      packageDir = pathMod.dirname(packageDir);
+    }
+
+    // Search across napi versions (v3, v6, etc.) for CUDA provider
+    const binDir = pathMod.join(packageDir, "bin");
+    const cudaFound =
+      fs.existsSync(binDir) &&
+      fs
+        .readdirSync(binDir)
+        .filter((d: string) => d.startsWith("napi-v"))
+        .some((napiDir: string) =>
+          fs.existsSync(
+            pathMod.join(binDir, napiDir, "linux", "x64", "libonnxruntime_providers_cuda.so")
+          )
+        );
+    if (!cudaFound) {
+      if (process.env.NODE_ENV === "development") {
+        console.warn("[ML] Cannot switch to CUDA in-process: CUDA provider not found");
+      }
+      return false;
+    }
+    return true;
+  } catch {
+    // catch 内のログは全環境で出す (security.md: isDevelopment ガード禁止) / log in every environment
+    console.warn("[ML] Cannot switch to CUDA in-process: onnxruntime-node not found");
+    return false;
+  }
+}
+
+/**
  * EmbeddingService - Generates embeddings using multilingual-e5-base
  *
  * v0.1.0: ONNX inference is offloaded to a Worker Thread by default.
@@ -955,6 +999,64 @@ export class EmbeddingService {
   }
 
   /**
+   * Split a batch into cache hits (filled into `results`) and uncached texts.
+   * バッチをキャッシュヒット (results に格納) と未キャッシュのテキストに分ける。
+   */
+  private partitionBatchByCache(
+    texts: string[],
+    type: EmbeddingTextType
+  ): { results: (number[] | undefined)[]; uncachedIndices: number[]; uncachedTexts: string[] } {
+    const results: (number[] | undefined)[] = new Array(texts.length);
+    const uncachedIndices: number[] = [];
+    const uncachedTexts: string[] = [];
+
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      if (text === undefined) continue;
+
+      const cacheKey = this.getCacheKey(text, type);
+      const cached = this.getCacheEntry(cacheKey);
+      if (cached) {
+        this.cacheHits++;
+        results[i] = cached;
+      } else {
+        this.cacheMisses++;
+        uncachedIndices.push(i);
+        uncachedTexts.push(text);
+      }
+    }
+    return { results, uncachedIndices, uncachedTexts };
+  }
+
+  /**
+   * Place generated embeddings at their original indices and cache them.
+   * 生成した埋め込みを元の位置に入れ、キャッシュに保存する。
+   */
+  private storeBatchResults(
+    texts: string[],
+    type: EmbeddingTextType,
+    generatedEmbeddings: number[][],
+    uncachedIndices: number[],
+    results: (number[] | undefined)[]
+  ): void {
+    for (let j = 0; j < generatedEmbeddings.length; j++) {
+      const originalIndex = uncachedIndices[j];
+      const embedding = generatedEmbeddings[j];
+
+      if (originalIndex === undefined || embedding === undefined) continue;
+
+      results[originalIndex] = embedding;
+
+      // Cache the result
+      const originalText = texts[originalIndex];
+      if (originalText !== undefined) {
+        const cacheKey = this.getCacheKey(originalText, type);
+        this.setCacheEntry(cacheKey, embedding);
+      }
+    }
+  }
+
+  /**
    * Generate embeddings for multiple texts
    *
    * @param texts - Array of input texts
@@ -975,25 +1077,7 @@ export class EmbeddingService {
 
     try {
       // Check cache for each text
-      const results: (number[] | undefined)[] = new Array(texts.length);
-      const uncachedIndices: number[] = [];
-      const uncachedTexts: string[] = [];
-
-      for (let i = 0; i < texts.length; i++) {
-        const text = texts[i];
-        if (text === undefined) continue;
-
-        const cacheKey = this.getCacheKey(text, type);
-        const cached = this.getCacheEntry(cacheKey);
-        if (cached) {
-          this.cacheHits++;
-          results[i] = cached;
-        } else {
-          this.cacheMisses++;
-          uncachedIndices.push(i);
-          uncachedTexts.push(text);
-        }
-      }
+      const { results, uncachedIndices, uncachedTexts } = this.partitionBatchByCache(texts, type);
 
       // Generate embeddings for uncached texts
       if (uncachedTexts.length > 0) {
@@ -1008,21 +1092,7 @@ export class EmbeddingService {
         }
 
         // Store results and cache
-        for (let j = 0; j < generatedEmbeddings.length; j++) {
-          const originalIndex = uncachedIndices[j];
-          const embedding = generatedEmbeddings[j];
-
-          if (originalIndex === undefined || embedding === undefined) continue;
-
-          results[originalIndex] = embedding;
-
-          // Cache the result
-          const originalText = texts[originalIndex];
-          if (originalText !== undefined) {
-            const cacheKey = this.getCacheKey(originalText, type);
-            this.setCacheEntry(cacheKey, embedding);
-          }
-        }
+        this.storeBatchResults(texts, type, generatedEmbeddings, uncachedIndices, results);
       }
 
       const elapsedMs = Date.now() - startTime;
@@ -1236,51 +1306,8 @@ export class EmbeddingService {
    */
   private async switchProviderInProcess(provider: "cpu" | "cuda"): Promise<boolean> {
     // For CUDA, verify the CUDA provider shared library is available
-    if (provider === "cuda") {
-      try {
-        const fs = await import("node:fs");
-        const pathMod = await import("node:path");
-        const { createRequire } = await import("node:module");
-        const require_ = createRequire(import.meta.url);
-        const ortNodePath = require_.resolve("onnxruntime-node");
-        // Walk up to package root (resolve returns .../dist/index.js)
-        let packageDir = pathMod.dirname(ortNodePath);
-        for (let i = 0; i < 5; i++) {
-          if (fs.existsSync(pathMod.join(packageDir, "package.json"))) break;
-          packageDir = pathMod.dirname(packageDir);
-        }
-
-        // Search across napi versions (v3, v6, etc.) for CUDA provider
-        let cudaFound = false;
-        const binDir = pathMod.join(packageDir, "bin");
-        if (fs.existsSync(binDir)) {
-          const napiDirs = fs.readdirSync(binDir).filter((d: string) => d.startsWith("napi-v"));
-          for (const napiDir of napiDirs) {
-            const p = pathMod.join(
-              binDir,
-              napiDir,
-              "linux",
-              "x64",
-              "libonnxruntime_providers_cuda.so"
-            );
-            if (fs.existsSync(p)) {
-              cudaFound = true;
-              break;
-            }
-          }
-        }
-        if (!cudaFound) {
-          if (process.env.NODE_ENV === "development") {
-            console.warn("[ML] Cannot switch to CUDA in-process: CUDA provider not found");
-          }
-          return false;
-        }
-      } catch {
-        if (process.env.NODE_ENV === "development") {
-          console.warn("[ML] Cannot switch to CUDA in-process: onnxruntime-node not found");
-        }
-        return false;
-      }
+    if (provider === "cuda" && !(await isCudaProviderAvailable())) {
+      return false;
     }
 
     // Dispose current pipeline so next inference re-inits with new device

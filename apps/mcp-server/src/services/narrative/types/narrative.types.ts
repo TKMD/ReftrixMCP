@@ -47,9 +47,12 @@ export type MoodCategory =
  * 色彩印象
  */
 export interface ColorImpression {
-  /** 全体的な印象（"warm and inviting", "cool and professional"等） */
+  /**
+   * 全体的な印象。測った色なら "dark theme on deep blue (#0b1f4d) with orange (#ff6a00) accents" の
+   * ような面・アクセントの記述 / Overall impression; from measured colours, a surface / accent description
+   */
   overall: string;
-  /** 支配的な感情（"trust", "excitement", "calm"等） */
+  /** 支配的な感情（"trust", "energy", "clarity"等） */
   dominantEmotion: string;
   /** 配色調和タイプ */
   harmony:

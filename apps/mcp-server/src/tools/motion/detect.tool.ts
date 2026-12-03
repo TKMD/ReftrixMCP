@@ -18,6 +18,9 @@
  * @module tools/motion/detect.tool
  */
 
+import { newLeasedContext } from "../../services/shared-browser-manager";
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
+import path from "node:path";
 import { validateExternalUrl } from "../../utils/url-validator";
 import { robotsTxtBlockMessage } from "../../utils/robots-blocked";
 import { browserUserAgent } from "../../utils/browser-user-agent";
@@ -108,6 +111,7 @@ import {
   executeVideoDetection,
   executeFrameCapture,
   executeRuntimeDetection,
+  RuntimeDetectionTimeoutError,
   defaultDetect,
 } from "./detection-modes";
 
@@ -126,7 +130,10 @@ import {
 } from "../page/handlers/js-animation-handler";
 import type { JSAnimationFullResult, IPageAnalyzePrismaClient } from "../page/handlers/types";
 import { getJSAnimationPersistencePrismaClient } from "./di-factories";
+import { NO_WEBGL_SANDBOXED_ARGS } from "../../utils/gpu-browser-args";
 import { launchChromium } from "../../utils/launch-chromium";
+import { installLiveMotionHook } from "../../services/motion/live-motion-capture";
+import { LEGACY_FRAME_DIR } from "../../utils/frame-dir-guard";
 
 // =====================================================
 // タイムアウト設定定数 (v0.1.0)
@@ -959,10 +966,7 @@ async function handleRuntimeMode(
     return {
       success: false,
       error: {
-        code:
-          error instanceof SSRFBlockedError
-            ? MOTION_MCP_ERROR_CODES.SSRF_BLOCKED
-            : MOTION_MCP_ERROR_CODES.INTERNAL_ERROR,
+        code: runtimeModeErrorCode(error),
         message: sanitizeErrorMessage(error),
       },
     };
@@ -995,9 +999,10 @@ async function handleHybridMode(
     try {
       browser = await launchChromium({
         headless: true,
-        args: ["--no-sandbox", "--disable-setuid-sandbox"],
+        // goto + page.content() だけ（WebGL 不要）なので GPU process も sandbox する（SEC M-2）
+        args: [...NO_WEBGL_SANDBOXED_ARGS],
       });
-      const context = await browser.newContext({ userAgent: browserUserAgent(browser) });
+      const context = await newLeasedContext(browser, { userAgent: browserUserAgent(browser) });
       const page = await context.newPage();
       // WebGL/3Dサイト対応: domcontentloadedで待機（loadは3Dサイトで非常に時間がかかる）
       await page.goto(validated.url!, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -1142,14 +1147,21 @@ async function handleHybridMode(
     return {
       success: false,
       error: {
-        code:
-          error instanceof SSRFBlockedError
-            ? MOTION_MCP_ERROR_CODES.SSRF_BLOCKED
-            : MOTION_MCP_ERROR_CODES.INTERNAL_ERROR,
+        code: runtimeModeErrorCode(error),
         message: sanitizeErrorMessage(error),
       },
     };
   }
+}
+
+/**
+ * runtime / hybrid モードの失敗をエラーコードに写す（SSRF / 締め切り / それ以外）。
+ * Maps a runtime / hybrid mode failure to its error code (SSRF / deadline / other).
+ */
+function runtimeModeErrorCode(error: unknown): string {
+  if (error instanceof SSRFBlockedError) return MOTION_MCP_ERROR_CODES.SSRF_BLOCKED;
+  if (error instanceof RuntimeDetectionTimeoutError) return MOTION_MCP_ERROR_CODES.TIMEOUT;
+  return MOTION_MCP_ERROR_CODES.INTERNAL_ERROR;
 }
 
 // =====================================================
@@ -1425,7 +1437,13 @@ interface FrameAnalysisResultWrapper {
   processingTimeMs?: number | undefined;
 }
 
-async function executeFrameImageAnalysisIfEnabled(
+/** 先頭の「未指定でない」候補を返す。旧既定の共有 path は未指定扱い / First usable candidate; the legacy shared path counts as unset */
+export function pickFrameDir(...candidates: Array<string | undefined>): string | undefined {
+  const legacy = path.resolve(LEGACY_FRAME_DIR);
+  return candidates.find((c) => c !== undefined && path.resolve(c) !== legacy);
+}
+
+export async function executeFrameImageAnalysisIfEnabled(
   enabled: boolean | undefined,
   options: FrameImageAnalysisInputOptions | undefined,
   capturedOutputDir: string | undefined,
@@ -1458,8 +1476,16 @@ async function executeFrameImageAnalysisIfEnabled(
     return { result: null, warnings, processingTimeMs: Date.now() - startTime };
   }
 
-  const frameDir =
-    options?.frame_dir ?? capturedOutputDir ?? configuredOutputDir ?? "/tmp/reftrix-frames/";
+  // 共有の旧既定 path（/tmp/reftrix-frames/）は「未指定」として扱い、読まない
+  const frameDir = pickFrameDir(options?.frame_dir, capturedOutputDir, configuredOutputDir);
+  if (frameDir === undefined) {
+    warnings.push({
+      code: MOTION_WARNING_CODES.FRAME_ANALYSIS_UNAVAILABLE,
+      severity: "warning",
+      message: "No frame directory: pass frame_dir or capture frames first; frame analysis skipped",
+    });
+    return { result: null, warnings, processingTimeMs: Date.now() - startTime };
+  }
 
   try {
     const result = await service.analyze(frameDir, {
@@ -1610,14 +1636,17 @@ async function executeJSAnimationDetectionWithUrl(
   try {
     browser = await launchChromium({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      args: ["--disable-dev-shm-usage"],
     });
 
-    const context = await browser.newContext({
+    const context = await newLeasedContext(browser, {
       viewport: { width: 1280, height: 720 },
       userAgent: browserUserAgent(browser),
     });
 
+    // WebGL の判定は live-motion hook の記録を読むので、ページを開く前に入れる（ADR-0057）
+    // WebGL checks read the live-motion hook record, so install it before opening the page (ADR-0057)
+    await installLiveMotionHook(context);
     const page = await context.newPage();
 
     // WebGL/3Dサイト対応: domcontentloadedで待機（loadは3Dサイトで非常に時間がかかる）
@@ -1769,7 +1798,9 @@ async function saveJSAnimationsToDb(
 export const motionDetectToolDefinition = {
   name: "motion.detect",
   description:
-    "Detect/classify motion patterns from web page. Parses CSS animations, transitions, keyframes. Warns about performance/accessibility issues.",
+    "Detect/classify motion patterns from web page. Parses CSS animations, transitions, keyframes. Warns about performance/accessibility issues." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Motion Detect",
     readOnlyHint: true,

@@ -18,7 +18,12 @@ import { v7 as uuidv7 } from "uuid";
 import { logger, isDevelopment } from "../../../utils/logger";
 import { sanitizeErrorMessage } from "../../../utils/sanitize-error";
 import { normalizeUrlForStorage } from "../../../utils/url-normalizer";
-import type { QualityServiceResult, IPageAnalyzePrismaClient, VisionFeatureBase } from "./types";
+import type {
+  QualityServiceResult,
+  IPageAnalyzePrismaClient,
+  VisionFeatureBase,
+  WebPageCreateData,
+} from "./types";
 import type { VisualFeatures } from "../schemas";
 import type { BackgroundDesignForSave } from "../../../services/background/background-design-db.service";
 
@@ -151,6 +156,8 @@ export type { BackgroundDesignForSave };
 export interface SaveToDatabaseOptions {
   url: string;
   title?: string | undefined;
+  /** ページの description（meta description / og:description、整形済み）/ sanitized page description */
+  description?: string | undefined;
   htmlContent: string;
   screenshot?: string | undefined;
   sourceType: string;
@@ -184,6 +191,37 @@ export interface SaveToDatabaseOptions {
  */
 export type IDbHandlerPrismaClient = IPageAnalyzePrismaClient;
 
+/**
+ * WebPage の保存データを組み立てる（値のあるものだけ入れる: exactOptionalPropertyTypes対応）。
+ * screenshot は screenshotFullUrl に入れる。
+ * Builds the WebPage row data, including only the values that are present; the screenshot goes to
+ * `screenshotFullUrl`.
+ */
+function buildWebPageData(fields: {
+  url: string;
+  title: string | undefined;
+  description: string | undefined;
+  htmlContent: string | undefined;
+  screenshot: string | undefined;
+  sourceType: string;
+  usageScope: string;
+}): WebPageCreateData {
+  const data: WebPageCreateData = {
+    id: uuidv7(),
+    url: fields.url,
+    sourceType: fields.sourceType,
+    usageScope: fields.usageScope,
+  };
+  if (fields.title !== undefined) data.title = fields.title;
+  if (fields.description !== undefined) data.description = fields.description;
+  // htmlContentはOptionalフィールド / htmlContent is optional
+  if (fields.htmlContent !== undefined && fields.htmlContent.length > 0) {
+    data.htmlContent = fields.htmlContent;
+  }
+  if (fields.screenshot !== undefined) data.screenshotFullUrl = fields.screenshot;
+  return data;
+}
+
 // =====================================================
 // メイン関数
 // =====================================================
@@ -204,6 +242,7 @@ export async function saveToDatabase(
   const {
     url: rawUrl,
     title,
+    description,
     htmlContent,
     screenshot,
     sourceType,
@@ -246,32 +285,15 @@ export async function saveToDatabase(
 
         // 1. WebPage保存（layoutSaveToDb=true の場合）
         if (layoutSaveToDb) {
-          const webPageData: {
-            id: string;
-            url: string;
-            title?: string;
-            htmlContent?: string;
-            screenshotFullUrl?: string;
-            sourceType: string;
-            usageScope: string;
-          } = {
-            id: uuidv7(),
+          const webPageData = buildWebPageData({
             url,
+            title,
+            description,
+            htmlContent,
+            screenshot,
             sourceType,
             usageScope,
-          };
-
-          if (title !== undefined) {
-            webPageData.title = title;
-          }
-          // htmlContentはOptionalフィールド
-          if (htmlContent !== undefined && htmlContent.length > 0) {
-            webPageData.htmlContent = htmlContent;
-          }
-          // screenshotはscreenshotFullUrlにマッピング
-          if (screenshot !== undefined) {
-            webPageData.screenshotFullUrl = screenshot;
-          }
+          });
 
           // upsert: URLが既存の場合は更新、新規の場合は作成
           const savedWebPage = await tx.webPage.upsert({
@@ -279,6 +301,7 @@ export async function saveToDatabase(
             create: webPageData,
             update: {
               title: webPageData.title,
+              description: webPageData.description,
               htmlContent: webPageData.htmlContent,
               screenshotFullUrl: webPageData.screenshotFullUrl,
               sourceType: webPageData.sourceType,

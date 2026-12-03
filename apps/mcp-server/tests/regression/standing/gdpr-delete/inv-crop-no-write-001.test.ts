@@ -14,9 +14,11 @@
  *   Scan scope: `apps/mcp-server/src/**` + `apps/mcp-server/scripts/**` (code only;
  *   comments are stripped, SELECT / read filters are not writes).
  *   - (a) 0 non-NULL writes to `crop_storage_path` / `cropStoragePath` (quoted SQL
- *     identifier, Prisma plain / quoted / computed / shorthand key, member assignment). Assigning
- *     NULL is allowed (a bulk-clear operator script is legitimate); a positive
- *     fixture proves the scanner accepts it.
+ *     identifier, Prisma plain / quoted / computed / shorthand key, member assignment).
+ *     The columns were dropped on 2026-11-20 (ADR-0044 Amendment 3) and the bulk-clear
+ *     script that assigned NULL was deleted, so this leg now guards against the column
+ *     coming back; `INV-CROP-BULK-DELETE-001` checks that no code names it at all. NULL
+ *     assignment is still accepted by the scanner (positive fixture kept).
  *   - (b) 0 reads of `CROP_PERSISTENCE_ENABLED` (the flag no longer exists).
  *   - (c) 0 save* / cut* / persist* crop exports from the crop helper.
  *   - (d) `scripts/backfill-crops.ts` does not exist.

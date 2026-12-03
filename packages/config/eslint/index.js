@@ -267,6 +267,27 @@ export const baseConfig = [
       complexity: ["error", 10],
     },
   },
+  // Monorepo-wide complexity rollout (task 019db5af, 2026-11-09): packages that are already clean
+  // enforce `complexity: ["error", 10]` for all of `src`. apps/mcp-server and
+  // packages/webdesign-core still carry a backlog; they are held by the ratchet
+  // `scripts/ci/complexity-ratchet.mjs` (baseline `scripts/ci/complexity-baseline.json`) plus the
+  // scope-limited overrides below. Tracked issue: `.claude/specs/tracked-issues/complexity.md`.
+  //
+  // monorepo 全面 complexity rollout (task 019db5af, 2026-11-09): すでに違反の無い package は
+  // `src` 全体で `complexity: ["error", 10]` を強制する。apps/mcp-server と
+  // packages/webdesign-core は残りがあるため、ratchet（`scripts/ci/complexity-ratchet.mjs`、
+  // baseline は `scripts/ci/complexity-baseline.json`）と下の限定 override で守る。
+  {
+    files: [
+      "packages/core/src/**/*.ts",
+      "packages/ml/src/**/*.ts",
+      "packages/database/src/**/*.ts",
+      "apps/cli/src/**/*.ts",
+    ],
+    rules: {
+      complexity: ["error", 10],
+    },
+  },
   // PR-B2c (TDA-B1-04): error-messages.ts zod issue normalize / convert / detail stay table-driven;
   // `complexity: ["error", 10]` keeps a future issue kind from growing a branch ladder again.
   // PR-B2c (TDA-B1-04): error-messages.ts の zod issue 変換は表駆動のまま保つ。
@@ -289,6 +310,22 @@ export const baseConfig = [
   // 将来の正規化 step 追加時の複雑度 creep を CI で gate 化する。
   {
     files: ["apps/mcp-server/src/utils/url-normalizer.ts"],
+    rules: {
+      complexity: ["error", 10],
+    },
+  },
+  // startWorkers cyclomatic complexity (tech-debt, Plan v4.5 PR3-Track2 successor):
+  // `startWorkers` measured CC 27; the orphan recovery + worker start, QueueEvents
+  // listener wiring, each maintenance cron and the crash-report / stderr-cleanup
+  // setup are now separate helpers (behaviour-preserving). Scope-limited
+  // `complexity: ["error", 10]` keeps the entry point from creeping back
+  // (base rule is `off` monorepo-wide).
+  //
+  // startWorkers の循環的複雑度 (tech-debt、Plan v4.5 PR3-Track2 の後続): CC 27 だった
+  // `startWorkers` を、回収・起動、QueueEvents 配線、各 cron、crash report / stderr cleanup の
+  // helper に分割した (挙動不変)。ファイル限定の error 強制で再肥大を CI で防ぐ。
+  {
+    files: ["apps/mcp-server/src/scripts/start-workers.ts"],
     rules: {
       complexity: ["error", 10],
     },

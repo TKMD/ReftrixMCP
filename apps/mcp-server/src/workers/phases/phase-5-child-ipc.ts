@@ -171,17 +171,17 @@ export type ParentToChildMessage = z.infer<typeof parentToChildSchema>;
 /**
  * Child → Parent: Heartbeat (keeps parent aware child is alive)
  *
- * v0.4.0 PR3: `rssDeltaMb` was added to enable delta-based RSS monitoring.
- * Linux fork() Copy-on-Write semantics cause the child to inherit the parent's
- * RSS at startup, so absolute RSS values are misleading. The child now reports
- * both the absolute `rssMb` (for observability / DB logs) and the delta
- * (`currentRss - initialRss`) which is used for threshold enforcement.
+ * v0.4.0 PR3: `rssDeltaMb` was added for delta-based RSS monitoring. The child
+ * reports both the absolute `rssMb` (for observability / DB logs) and the delta
+ * (`currentRss - initialRss`) used for threshold enforcement. child_process.fork()
+ * starts a new Node process that does not inherit the parent's RSS (initial RSS
+ * ~70-190 MB), so the delta is close to the child's absolute RSS.
  *
  * v0.4.0 PR3: `rssDeltaMb` は delta ベース RSS 監視のために追加された必須
- * フィールド。Linux fork() の Copy-on-Write セマンティクスにより子プロセスは
- * 起動時に親の RSS を継承するため、絶対値では判定できない。子プロセスは
- * 絶対値 `rssMb`（可観測性 / DB ログ用）と delta（`currentRss - initialRss`、
- * 閾値判定用）の両方を報告する。
+ * フィールド。子プロセスは絶対値 `rssMb`（可観測性 / DB ログ用）と delta
+ * （`currentRss - initialRss`、閾値判定用）の両方を報告する。child_process.fork()
+ * は新しい Node プロセスを起動し親の RSS を引き継がない (初期 RSS ~70-190MB)
+ * ため、delta は子の RSS の絶対値に近い。
  */
 export const childHeartbeatSchema = z.strictObject({
   type: z.literal("heartbeat"),
@@ -436,29 +436,29 @@ export function appendConnectionLimit(databaseUrl: string, limit: number): strin
 //
 // Delta ベース RSS 監視の背景 / Why delta-based RSS monitoring:
 //
-// Linux の fork() は Copy-on-Write (COW) セマンティクスで動作するため、
-// 子プロセスは起動直後から親プロセスの RSS を継承する。v0.3.0 の実装では
-// 絶対値閾値 (PHASE5_CHILD_RSS_KILL_MB=5120MB) で self-kill 判定していたが、
-// 親ワーカーが Phase 0-4 完了時点で既に 4600MB の RSS を使用していたため、
-// 子プロセスが ONNX をロードした直後 (RSS ~5100MB) に即 self-kill が発動し、
-// Phase 5 embedding が 0 件で完了する致命的なバグが発生した (Stripe 事例)。
+// 子は Node の child_process.fork() で起動する。これは新しい Node プロセスを
+// 起動するもので (POSIX fork() の Copy-on-Write 複製ではない)、親の RSS は
+// 引き継がない。子の初期 RSS は Node と読み込んだ module の分だけ (実測 ~70-190MB)。
+// v0.3.0 の絶対値閾値 (PHASE5_CHILD_RSS_KILL_MB=5120MB) で Stripe の Phase 5 が
+// 0 件で終わった原因を、以前のコメントは「COW で親の 4600MB を継承したため」と
+// 説明していたが、この前提は誤り。
 //
-// v0.4.0 PR3 では、初期 RSS (起動直後の親継承分) をベースラインとして記録し、
-// `currentRss - initialRss` の delta 値で閾値判定する。これにより子プロセス
-// 自身が割り当てたメモリ (ONNX / Sharp / glibc) のみを閾値に照らすことが
-// でき、親の RSS サイズに依存しない堅牢な監視が可能になる。
+// v0.4.0 PR3 は起動直後の RSS をベースラインとして記録し、
+// `currentRss - initialRss` の delta で閾値判定する。初期 RSS は小さいので、
+// PHASE5_CHILD_RSS_KILL_DELTA_MB は実質的に子の RSS の絶対上限
+// (閾値 + ~70-190MB) として働く。
 //
-// Linux fork() uses Copy-on-Write (COW) semantics, so the child inherits the
-// parent's RSS immediately at startup. The v0.3.0 implementation compared
-// absolute RSS against PHASE5_CHILD_RSS_KILL_MB=5120MB, but by Phase 5 the
-// parent worker typically held ~4600MB of RSS already. The child would trip
-// self-kill shortly after loading ONNX (RSS ~5100MB), finishing Phase 5 with
-// zero embeddings generated (observed on Stripe).
+// The child is started with Node's child_process.fork(), which spawns a new Node
+// process (not a POSIX fork() Copy-on-Write copy), so it does not inherit the
+// parent's RSS: its initial RSS is only Node plus the loaded modules (~70-190 MB
+// measured). An earlier version of this comment blamed the v0.3.0 Stripe failure
+// (absolute PHASE5_CHILD_RSS_KILL_MB=5120MB, Phase 5 finished with zero embeddings)
+// on COW inheritance of the parent's ~4600 MB; that premise was wrong.
 //
-// In v0.4.0 PR3 the child records its initial RSS (inherited from the parent)
-// as a baseline and compares `currentRss - initialRss` (delta) against the
-// thresholds. Only memory the child itself allocates (ONNX / Sharp / glibc)
-// counts, making monitoring independent of the parent's RSS footprint.
+// Since v0.4.0 PR3 the child records its RSS right after startup as a baseline and
+// compares `currentRss - initialRss` against the thresholds. Because the baseline is
+// small, PHASE5_CHILD_RSS_KILL_DELTA_MB effectively acts as an absolute cap on the
+// child's RSS (threshold + ~70-190 MB).
 
 /** RSS delta warning threshold (MB) — log warning when child-allocated
  *  memory exceeds this delta. Default 2560 MB (2.5GB): ONNX e5-base CPU mode
@@ -527,13 +527,14 @@ let rssKillInProgress = false;
 /**
  * Baseline RSS captured at startHeartbeat() time (MB).
  *
- * This represents the RSS inherited from the parent via fork() Copy-on-Write
- * plus any minimal startup overhead before child-specific work begins. All
- * delta calculations in the heartbeat loop are `current - baseline`.
+ * This is the new Node process's own startup footprint (Node + loaded modules,
+ * ~70-190 MB); child_process.fork() does not inherit the parent's RSS. All delta
+ * calculations in the heartbeat loop are `current - baseline`.
  *
- * startHeartbeat() 呼び出し時点で記録するベースライン RSS (MB)。これは親
- * プロセスからの COW 継承分 + 最小限の起動オーバーヘッドを表す。heartbeat
- * ループ内の delta 計算は全て `current - baseline` で行う。
+ * startHeartbeat() 呼び出し時点で記録するベースライン RSS (MB)。child_process.fork()
+ * は親の RSS を引き継がないため、これは新しい Node プロセス自身の起動分
+ * (Node + 読み込んだ module、~70-190MB)。heartbeat ループ内の delta 計算は全て
+ * `current - baseline` で行う。
  */
 let initialRssMb = 0;
 
@@ -580,50 +581,34 @@ export async function sendToParentAndFlush(msg: ChildToParentMessage): Promise<v
  * Start periodic heartbeat to keep parent aware the child is alive.
  *
  * v0.4.0 PR3: RSS self-monitoring uses **delta** (currentRss - initialRss)
- * instead of absolute RSS. See the constants section above for rationale
- * (fork() Copy-on-Write makes absolute-value thresholds unreliable).
+ * instead of absolute RSS. See the constants section above: the baseline is the
+ * new process's small startup RSS, so the delta threshold acts as an absolute cap.
  *
  * Two-layer self-defense (delta-based):
  * - delta > CHILD_RSS_WARN_DELTA_MB: log warning, continue processing
  * - delta > CHILD_RSS_KILL_DELTA_MB: send error to parent, process.exit(1)
  *
  * v0.4.0 PR3: RSS 自己監視は絶対値ではなく delta
- * (currentRss - initialRss) ベースで行う。fork() COW により絶対値閾値は
- * 信頼できない (上のコメント参照)。
+ * (currentRss - initialRss) ベースで行う。ベースラインは新しいプロセスの小さな
+ * 起動時 RSS なので、delta 閾値は実質的に絶対上限として働く (上のコメント参照)。
  *
  * @param phase - Phase identifier for heartbeat messages
  *   (e.g. "text-embedding", "visual-embedding")
  */
 export function startHeartbeat(phase: string): void {
-  // Capture baseline RSS (inherited from parent via fork() Copy-on-Write).
-  // This baseline lets us evaluate thresholds against the delta of memory
-  // allocated by the child itself, ignoring the inherited parent RSS.
-  // 起動直後の RSS をベースラインとして記録 (親から COW 継承した分)。
-  // これにより子プロセスが新規に割り当てたメモリのみを閾値と比較できる。
+  // Capture baseline RSS: the new Node process's own startup footprint
+  // (child_process.fork() does not inherit the parent's RSS).
+  // 起動直後の RSS をベースラインとして記録 (新しい Node プロセス自身の起動分。
+  // child_process.fork() は親の RSS を引き継がない)。
   initialRssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
 
-  // SEC M-2: Non-COW environment detection.
-  // If the initial RSS is unexpectedly low (< 100 MB), fork() Copy-on-Write
-  // may not be behaving as expected — the child did not inherit the parent's
-  // RSS. This is observed on WSL2 and some rootless Docker configurations.
-  // In such environments the delta approximates the child's full RSS rather
-  // than just child-allocated memory, potentially over-counting. Log-only;
-  // heartbeat continues (graceful degradation).
-  //
-  // SEC M-2: 非 COW 環境検知。initialRssMb が想定外に低い (< 100 MB) 場合、
-  // fork() COW が期待通りに機能していない可能性がある (WSL2 / 一部 rootless
-  // Docker で観測される症状)。この場合 delta は「子固有の割り当て」ではなく
-  // 「子プロセス全体の RSS」に近い値となり、過大計測の可能性がある。警告
-  // のみでheartbeat は継続する (Graceful Degradation)。
-  if (initialRssMb < 100) {
-    console.warn(
-      `[Phase5Child][${phase}] Unexpectedly low initial RSS (${initialRssMb}MB). ` +
-        `Expected parent RSS inheritance via fork() COW. ` +
-        `Possible non-COW environment (WSL2 rootless Docker?). ` +
-        `Delta monitoring may over-count child allocations.`,
-      { initialRssMb }
-    );
-  }
+  // SEC M-2 の「初期 RSS が 100MB 未満なら非 COW 環境」という警告は撤去した。
+  // child_process.fork() は新しい Node プロセスを起動し親の RSS を引き継がない
+  // (初期 RSS ~70-190MB) ので、100MB 未満は正常で、警告は通常の実行で出ていた。
+  // The SEC M-2 "initial RSS under 100 MB means a non-COW environment" warning was
+  // removed: child_process.fork() starts a new Node process that never inherits the
+  // parent's RSS (~70-190 MB initial), so under 100 MB is normal and the warning
+  // fired on ordinary runs.
 
   const tick = (): void => {
     const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);

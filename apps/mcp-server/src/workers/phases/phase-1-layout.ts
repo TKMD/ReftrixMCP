@@ -15,6 +15,8 @@
 
 import { stripPartPids } from "../../utils/part-pid";
 import type { PartGeometryMap } from "../../services/part/part-live-geometry";
+import type { PartStylesMap } from "../../services/part/part-style-capture";
+import type { SectionGeometry } from "../../services/section/section-geometry";
 import fs from "node:fs";
 import sharp from "../../utils/sharp-safe";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -39,7 +41,13 @@ import {
 } from "../../services/part/types";
 import type { PartSaveResult } from "../../services/part/part-db.service";
 
-import { type PipelineState, type PhaseContext, PHASE_PROGRESS, extendJobLock } from "./types";
+import {
+  type PipelineState,
+  type PhaseContext,
+  PHASE_PROGRESS,
+  extendJobLock,
+  markJobProgress,
+} from "./types";
 
 // ============================================================================
 // Types
@@ -62,7 +70,9 @@ export interface LayoutPhaseDeps {
     preExtractedCssUrls?: undefined,
     visionOptions?: undefined,
     progressContext?: undefined,
-    webPageId?: string
+    webPageId?: string,
+    sectionGeometry?: SectionGeometry | null,
+    onProgressMark?: () => void
   ) => Promise<LayoutServiceResult>;
 
   /** Save background designs to DB */
@@ -92,6 +102,7 @@ export interface LayoutPhaseDeps {
     fullScreenshot?: Buffer;
     sourceUrl?: string | null;
     liveGeometry?: PartGeometryMap;
+    partStyles?: PartStylesMap;
   }) => Promise<{ parts: Array<{ [key: string]: unknown }> }>;
 
   /** Save extracted parts to DB */
@@ -138,6 +149,22 @@ export async function processLayoutPhase(
 }
 
 /**
+ * Phase 0 の実測をパーツ抽出の引数にする（あるものだけ）。`partGeometry` = パーツ実測（位置と style）、
+ * `partStyles` = パーツ実測が無効のときの style だけの測定。
+ * The Phase 0 measurements as part-extraction inputs, only those that exist: `partGeometry` is part
+ * live geometry (positions and styles), `partStyles` the styles-only read used when it is off.
+ */
+function liveExtractionInputs(state: PipelineState): {
+  liveGeometry?: PartGeometryMap;
+  partStyles?: PartStylesMap;
+} {
+  const out: { liveGeometry?: PartGeometryMap; partStyles?: PartStylesMap } = {};
+  if (state.partGeometry) out.liveGeometry = state.partGeometry;
+  if (state.partStyles) out.partStyles = state.partStyles;
+  return out;
+}
+
+/**
  * Phase 1 の終わりに番号付き HTML と実測位置を捨て、後続フェーズ（Narrative など）に渡るセクション
  * 断片から番号を外す（VR-M-01、`INV-PART-PID-NOT-PERSISTED-001`）。
  * Drops the numbered HTML and geometry at the end of Phase 1 and strips pids from the section
@@ -154,6 +181,8 @@ export function releaseLayoutPids(state: PipelineState): void {
   }
   state.layoutHtml = null;
   state.partGeometry = null;
+  state.partStyles = null;
+  state.sectionGeometry = null;
 }
 
 async function runLayoutPhase(
@@ -218,7 +247,13 @@ async function runLayoutPhase(
         undefined, // preExtractedCssUrls
         undefined, // visionOptions
         undefined, // progressContext
-        actualWebPageId // v0.1.0: actualWebPageId（upsertで取得した実際のDB ID）
+        actualWebPageId, // v0.1.0: actualWebPageId（upsertで取得した実際のDB ID）
+        state.sectionGeometry, // ADR-0056: Phase 0 の実測 / measured in Phase 0
+        // The page Vision call and the section-boundary detection each start with a progress mark,
+        // so the watchdog bounds each one, not their sum (phase-time-caps.ts).
+        // ページの Vision 呼び出しとセクション境界検出はそれぞれ進捗の記録で始まり、watchdog は合計では
+        // なくそれぞれを見る（phase-time-caps.ts）。
+        () => markJobProgress(job)
       );
 
       statusTracker.completePhase("layout");
@@ -514,9 +549,7 @@ async function runLayoutPhase(
                     },
                     sourceUrl: url,
                   };
-                  if (state.partGeometry) {
-                    extractionParams.liveGeometry = state.partGeometry;
-                  }
+                  Object.assign(extractionParams, liveExtractionInputs(state));
                   if (screenshotBuffer) {
                     extractionParams.fullScreenshot = screenshotBuffer;
                   }

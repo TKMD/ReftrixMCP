@@ -520,7 +520,11 @@ export class RuntimeAnimationDetectorService {
             });
           }
 
-          const wrappedCallback = (time: DOMHighResTimeStamp): void => {
+          // NOTE: H-NEW-02 / INV-PAGE-EVALUATE-NO-NAME-INJECTION-001 — this callback is
+          // passed inline (argument position) instead of being bound to a `const`.
+          // tsx keepNames wraps a named binding in `__name(...)`, which does not exist
+          // in the browser once `page.evaluate` serializes this body.
+          return originalRAF((time: DOMHighResTimeStamp): void => {
             const data = rafData.callbacks.get(id);
             if (data) {
               data.callCount++;
@@ -534,9 +538,7 @@ export class RuntimeAnimationDetectorService {
               }
             }
             callback(time);
-          };
-
-          return originalRAF(wrappedCallback);
+          });
         };
 
         window.cancelAnimationFrame = (handle: number): void => {
@@ -621,12 +623,14 @@ export class RuntimeAnimationDetectorService {
         // カスタムIntersectionObserverでオリジナルを上書き
         (
           window as unknown as { IntersectionObserver: typeof IntersectionObserver }
-        ).IntersectionObserver = class ReftrixIntersectionObserver extends OriginalIO {
+        ).IntersectionObserver = class extends OriginalIO {
           private _targets: Element[] = [];
           private _id: number;
 
           constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
-            const wrappedCallback: IntersectionObserverCallback = (entries, observer) => {
+            // NOTE: H-NEW-02 — inline (argument position) so tsx keepNames cannot wrap it
+            // in `__name(...)` inside the serialized `page.evaluate` body.
+            super((entries, observer) => {
               for (const entry of entries) {
                 if (entry.isIntersecting) {
                   let selector = entry.target.tagName.toLowerCase();
@@ -641,9 +645,7 @@ export class RuntimeAnimationDetectorService {
                 }
               }
               callback(entries, observer);
-            };
-
-            super(wrappedCallback, options);
+            }, options);
 
             this._id = (window.__reftrix_io_observers?.length ?? 0) + 1;
 
@@ -691,6 +693,14 @@ export class RuntimeAnimationDetectorService {
             super.unobserve(target);
           }
         };
+
+        // The class expression above is anonymous on purpose (a named class expression
+        // makes tsx keepNames inject `__name(this, ...)`). Set the same `name` the named
+        // class used to carry, without the helper.
+        Object.defineProperty(window.IntersectionObserver, "name", {
+          value: "ReftrixIntersectionObserver",
+          configurable: true,
+        });
 
         window.__reftrix_io_hooked = true;
       });

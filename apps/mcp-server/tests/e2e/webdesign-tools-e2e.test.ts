@@ -79,7 +79,7 @@ const prisma = new PrismaClient({
 // ============================================================================
 
 // Skip E2E tests if RUN_E2E_TESTS is not explicitly set to 'true'
-// These tests require PostgreSQL running on port 26432
+// These tests require a throwaway PostgreSQL passed as DATABASE_URL (never the development DB on 26432)
 const shouldRunE2E = process.env.RUN_E2E_TESTS === "true";
 
 /**

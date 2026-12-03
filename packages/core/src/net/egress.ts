@@ -81,16 +81,8 @@ for (const [address, prefix] of NON_PUBLIC_V6) nonPublicList.addSubnet(address, 
 
 /** IPv6 を 8 個の 16bit 値に展開 (失敗時 null) / Expand IPv6 to eight 16-bit groups */
 function expandIPv6(ipv6: string): number[] | null {
-  let text = ipv6.toLowerCase().replace(/%.*$/, "");
-  const dotted = text.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (dotted?.[1]) {
-    const o = dotted[1].split(".").map(Number);
-    if (o.some((n) => n > 255)) return null;
-    const [a = 0, b = 0, c = 0, d = 0] = o;
-    text =
-      text.slice(0, -dotted[1].length) +
-      `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  }
+  const text = foldDottedIPv4(ipv6.toLowerCase().replace(/%.*$/, ""));
+  if (text === null) return null;
   const halves = text.split("::");
   if (halves.length > 2) return null;
   const head = halves[0] ? halves[0].split(":") : [];
@@ -104,6 +96,33 @@ function expandIPv6(ipv6: string): number[] | null {
 }
 
 /**
+ * 末尾の dotted IPv4 を 2 個の 16bit 値 (hex) に置き換える。範囲外の octet は null。無ければそのまま。
+ * Replace a trailing dotted IPv4 with two hex 16-bit groups. Null for an out-of-range octet.
+ */
+function foldDottedIPv4(text: string): string | null {
+  const dotted = text.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (!dotted?.[1]) return text;
+  const o = dotted[1].split(".").map(Number);
+  if (o.some((n) => n > 255)) return null;
+  const [a = 0, b = 0, c = 0, d = 0] = o;
+  return (
+    text.slice(0, -dotted[1].length) +
+    `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
+  );
+}
+
+/**
+ * IPv4 を埋め込む IPv6 の先頭 6 個の 16bit 値 / First six 16-bit groups of IPv4-embedding IPv6 forms
+ * (compatible ::/96, mapped ::ffff:0:0/96, SIIT ::ffff:0:0:0/96, NAT64 64:ff9b::/96)
+ */
+const EMBEDDED_IPV4_PREFIXES: ReadonlyArray<readonly number[]> = [
+  [0, 0, 0, 0, 0, 0],
+  [0, 0, 0, 0, 0, 0xffff],
+  [0, 0, 0, 0, 0xffff, 0],
+  [0x64, 0xff9b, 0, 0, 0, 0],
+];
+
+/**
  * IPv4 を埋め込んだ IPv6 から IPv4 を取り出す (無ければ null)。
  * IPv4-compatible (::/96)、IPv4-mapped (::ffff:0:0/96)、SIIT (::ffff:0:0:0/96)、NAT64 (64:ff9b::/96)。
  * Extract the IPv4 embedded in an IPv6 address (null if none).
@@ -111,13 +130,8 @@ function expandIPv6(ipv6: string): number[] | null {
 function embeddedIPv4(ipv6: string): string | null {
   const g = expandIPv6(ipv6);
   if (!g) return null;
-  const [g0, g1, g2, g3, g4, g5, g6 = 0, g7 = 0] = g;
-  const zeroHead = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
-  const compatible = zeroHead && g4 === 0 && g5 === 0;
-  const mapped = zeroHead && g4 === 0 && g5 === 0xffff;
-  const siit = zeroHead && g4 === 0xffff && g5 === 0;
-  const nat64 = g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-  if (!(compatible || mapped || siit || nat64)) return null;
+  const [g6 = 0, g7 = 0] = g.slice(6);
+  if (!EMBEDDED_IPV4_PREFIXES.some((prefix) => prefix.every((v, i) => g[i] === v))) return null;
   return `${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`;
 }
 
@@ -236,6 +250,10 @@ async function resolveWithTimeout(hostname: string): Promise<ResolvedAddress[]> 
   }
 }
 
+function isBlockedName(bare: string): boolean {
+  return BLOCKED_NAMES.has(bare) || bare.endsWith(".localhost") || bare.endsWith(".internal");
+}
+
 /**
  * ホスト名を検査する。名前で拒否・IP リテラル判定・名前解決の結果に非公開が 1 つでもあれば拒否。
  * 一時的な DNS 失敗 (EAI_AGAIN) は 1 回だけ再試行する。
@@ -249,9 +267,7 @@ export async function checkEgressHost(host: string): Promise<EgressHostDecision>
     .toLowerCase()
     .replace(/\.$/, "");
   if (!bare) return { allowed: false, reason: "empty host" };
-  if (BLOCKED_NAMES.has(bare) || bare.endsWith(".localhost") || bare.endsWith(".internal")) {
-    return { allowed: false, reason: "blocked host" };
-  }
+  if (isBlockedName(bare)) return { allowed: false, reason: "blocked host" };
   const family = net.isIP(bare);
   if (family !== 0) {
     return isNonPublicAddress(bare)
@@ -279,6 +295,24 @@ export async function checkEgressHost(host: string): Promise<EgressHostDecision>
 const ALLOWED_CACHE_TTL_MS = 30_000;
 /** undici の接続試行ごとの待ち時間 / Per-attempt wait for undici connections */
 export const AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 1_000;
+/**
+ * 応答ヘッダの上限 (bytes)。undici の既定 16 KiB では、CSP を 2 本持つ実サイト
+ * (webflow.com は 16,531 bytes) が UND_ERR_HEADERS_OVERFLOW で失敗する。64 KiB は実サイトに
+ * 十分な余裕を持ち、ヘッダを大量に送る相手 (header flood) に対しては上限のまま残る。
+ * 超えた応答は接続を切って失敗にする (fail-closed)。
+ * undici (7.30.1) が数えるのはヘッダの名前と値のバイトだけ (": " と CRLF は数えない) で、
+ * 合計が上限「以上」になった時点で切る。ヘッダの本数の上限は無い。egress guard proxy の
+ * 平文 http 経路 (Node の http) も同じ値を使う (Node は区切りを含むヘッダ部全体を数える)。
+ *
+ * Cap (bytes) on the response headers. undici's 16 KiB default fails real sites that send
+ * two CSP headers (webflow.com sends 16,531 bytes) with UND_ERR_HEADERS_OVERFLOW; 64 KiB
+ * leaves room for such sites and stays bounded against header floods. A response over it is
+ * dropped and fails (fail-closed). undici (7.30.1) counts only the bytes of header names and
+ * values (not ": " or CRLF), drops the response once the sum reaches the cap (>=), and has no
+ * limit on the number of headers. The egress guard proxy's plain-http path (Node's http) uses
+ * the same value (Node counts the whole header block, separators included).
+ */
+export const EGRESS_MAX_HEADER_SIZE_BYTES = 64 * 1024;
 const ALLOWED_CACHE_MAX = 1_000;
 const allowedCache = new Map<string, { addresses: ResolvedAddress[]; expiresAt: number }>();
 const inFlight = new Map<string, Promise<EgressHostDecision>>();
@@ -367,6 +401,10 @@ export function getEgressDispatcher(): Dispatcher {
   // 試して数秒かかるのを避ける) / Longer per-attempt wait than the 250 ms default, so peers with
   // an RTT above 250 ms do not walk the whole address list.
   egressDispatcher ??= new Agent({
+    maxHeaderSize: EGRESS_MAX_HEADER_SIZE_BYTES,
+    // HTTP/1.1 だけを使う (undici 7 の既定と同じ。上の上限は h1 のパーサの値) /
+    // HTTP/1.1 only (undici 7's default; the cap above is the h1 parser's)
+    allowH2: false,
     connect: {
       lookup: egressLookup,
       autoSelectFamily: true,
@@ -387,6 +425,38 @@ export interface SafeFetchInit extends Omit<RequestInit, "redirect"> {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+/** 1 hop の URL を検査する (拒否は EgressBlockedError) / Check one hop's URL; refusal throws EgressBlockedError */
+async function assertHopAllowed(url: URL): Promise<void> {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new EgressBlockedError("unsupported protocol");
+  }
+  if (url.username || url.password) {
+    throw new EgressBlockedError("credentials in URL");
+  }
+  const decision = await checkEgressHost(url.hostname);
+  if (!decision.allowed) throw new EgressBlockedError(decision.reason);
+}
+
+/** 応答本文を読まずに捨てる / Discard a response body unread */
+async function discardBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+/** 別 origin への hop で認証系ヘッダを落とす / Drop credential headers on a cross-origin hop */
+function dropCrossOriginHeaders(headers: Headers): void {
+  for (const name of CROSS_ORIGIN_DROPPED_HEADERS) headers.delete(name);
+}
+
+/** リダイレクト応答の Location (リダイレクトでなければ null) / Location of a redirect response, else null */
+function redirectLocation(response: Response): string | null {
+  return REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+}
+
+/** リダイレクト後に GET + body なしへ変える status か / Whether the redirect switches to a body-less GET */
+function redirectBecomesGet(status: number, method: string): boolean {
+  return status === 303 || ((status === 301 || status === 302) && method === "POST");
+}
+
 /**
  * global fetch をリダイレクト手動追従で実行し、各 hop の宛先を checkEgressHost で検査する。
  * http/https 以外、拒否された hop、リダイレクト数の超過は EgressBlockedError。
@@ -405,14 +475,7 @@ export async function safeFetch(input: string | URL, init: SafeFetchInit = {}): 
   const origin = current.origin;
 
   for (let hop = 0; ; hop += 1) {
-    if (current.protocol !== "http:" && current.protocol !== "https:") {
-      throw new EgressBlockedError("unsupported protocol");
-    }
-    if (current.username || current.password) {
-      throw new EgressBlockedError("credentials in URL");
-    }
-    const decision = await checkEgressHost(current.hostname);
-    if (!decision.allowed) throw new EgressBlockedError(decision.reason);
+    await assertHopAllowed(current);
 
     // dispatcher が接続時にもう一度検査し、検査済みアドレスだけに接続する (rebinding 対策)
     // The dispatcher checks again at connect time and connects only to checked addresses
@@ -425,26 +488,16 @@ export async function safeFetch(input: string | URL, init: SafeFetchInit = {}): 
       dispatcher: getEgressDispatcher(),
     };
     const response = await fetch(current.href, requestInit as RequestInit);
-    const location = REDIRECT_STATUSES.has(response.status)
-      ? response.headers.get("location")
-      : null;
+    const location = redirectLocation(response);
     if (!location) {
       Object.defineProperty(response, "url", { value: current.href });
       return response;
     }
-    if (hop >= maxRedirects) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new EgressBlockedError("too many redirects");
-    }
-    await response.body?.cancel().catch(() => undefined);
+    await discardBody(response);
+    if (hop >= maxRedirects) throw new EgressBlockedError("too many redirects");
     current = new URL(location, current);
-    if (current.origin !== origin) {
-      for (const name of CROSS_ORIGIN_DROPPED_HEADERS) headers.delete(name);
-    }
-    if (
-      response.status === 303 ||
-      ((response.status === 301 || response.status === 302) && method === "POST")
-    ) {
+    if (current.origin !== origin) dropCrossOriginHeaders(headers);
+    if (redirectBecomesGet(response.status, method)) {
       method = "GET";
       body = null;
     }

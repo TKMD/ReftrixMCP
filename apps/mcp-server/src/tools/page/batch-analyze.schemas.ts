@@ -6,6 +6,7 @@
  * @module @reftrixmcp/mcp-server/tools/page/batch-analyze.schemas
  */
 import { z } from "zod";
+import { JobFailureCodeSchema } from "../../utils/job-failure";
 
 // ============================================================================
 // Error Codes
@@ -168,6 +169,8 @@ export const batchJobItemSchema = z.object({
   webPageId: z.string().optional(),
   /** エラーメッセージ（失敗時）/ Error message (on failure) */
   error: z.string().optional(),
+  /** 型付きの失敗 code（失敗時、ADR-0060）/ Typed failure code (on failure) */
+  errorCode: JobFailureCodeSchema.optional(),
   /** 処理時間（ms）/ Processing time */
   processingTimeMs: z.number().optional(),
 });

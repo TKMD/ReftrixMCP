@@ -164,8 +164,56 @@ describe("page.getJobStatus MCPツール", () => {
       expect(result.success).toBe(true);
       if (result.success) {
         expect(result.data.status).toBe("failed");
-        expect(result.data.failedReason).toBe("Network timeout during layout analysis");
+        // 生の文は返さない（CWE-209）。errorCode の無い非 wire の文は汎用文言（ADR-0060 Amendment 1、旧形式の読み取りは削除）
+        // the raw text is never returned; an untagged non-wire text is the generic text (legacy reader removed)
+        expect(result.data.failedReason).toBe("An internal error occurred");
+        expect((result.data as { failedCode?: string }).failedCode).toBe("INTERNAL_ERROR");
       }
+    });
+
+    it.each([
+      [
+        "Prisma-like",
+        "\nInvalid `prisma.webPage.update()` invocation in\napps/mcp-server/src/workers/page-analyze-worker.ts:812:31\nUnique constraint failed on the fields: (`url`) in table web_pages",
+      ],
+      [
+        "Playwright-like",
+        'page.goto: net::ERR_CONNECTION_REFUSED at https://internal.corp.example/admin\nCall log:\n  - navigating to "https://internal.corp.example/admin"\n  at node_modules/playwright-core/lib/client/page.js:55',
+      ],
+      [
+        "launch-like",
+        "browserType.launch: Target closed\nBrowser logs:\n<launching> /home/u/.cache/ms-playwright/chromium/chrome --proxy-server=http://127.0.0.1:40607",
+      ],
+    ])("a raw %s worker error never reaches the tool output", async (_name, raw) => {
+      const validJobId = "01234567-89ab-4def-9123-456789abcdef";
+      (isRedisAvailable as Mock).mockResolvedValue(true);
+      (getJobStatus as Mock).mockResolvedValue({
+        jobId: validJobId,
+        state: "failed" as const,
+        progress: 25,
+        error: raw,
+        timestamps: { created: Date.now() - 60000, failed: Date.now() - 10000 },
+      });
+
+      const result = await pageGetJobStatusHandler({ job_id: validJobId });
+
+      expect(result.success).toBe(true);
+      const serialised = JSON.stringify(result);
+      for (const re of [
+        /\/home\//,
+        /prisma\./i,
+        /web_pages/,
+        /ms-playwright/,
+        /Call log/,
+        /internal\.corp/,
+        /127\.0\.0\.1/,
+        /Browser logs/,
+      ]) {
+        expect(serialised).not.toMatch(re);
+      }
+      expect(typeof (result as { data?: { failedReason?: unknown } }).data?.failedReason).toBe(
+        "string"
+      );
     });
   });
 

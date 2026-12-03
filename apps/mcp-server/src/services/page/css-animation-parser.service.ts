@@ -48,6 +48,13 @@ export const CSS_PARSER_LIMITS = {
   /** Maximum length for keyframe content (inside @keyframes block) */
   MAX_KEYFRAME_CONTENT_LENGTH: 50000,
 
+  /**
+   * Maximum length of a declaration block (inside `{...}`) that
+   * extractStyleRules accepts. Mirrors the `{0,N}` bound of `ruleRegex`
+   * (pinned by a test that derives the regex literal from this constant).
+   */
+  MAX_STYLE_BLOCK_LENGTH: 50000,
+
   /** Maximum number of keyframes per animation */
   MAX_KEYFRAMES_PER_ANIMATION: 100,
 
@@ -217,7 +224,10 @@ export class CssAnimationParser {
 
     // Security: Use length-limited pattern for styles block [^}]{0,MAX}
     // This prevents exponential backtracking on malformed input
-    const stepRegex = /([\d.]+%|from|to)\s*\{([^}]{0,10000})\}/g;
+    // H-1: (?<![\d.]) on the numeric branch only, so a long digit run is not
+    // rescanned from every start position (quadratic). Not on the whole
+    // alternation: that would change results for ".to{".
+    const stepRegex = /((?<![\d.])[\d.]+%|from|to)\s*\{([^}]{0,10000})\}/g;
 
     let match;
     let matchCount = 0;
@@ -248,7 +258,8 @@ export class CssAnimationParser {
       const styles: Record<string, string> = {};
       // Security: Use length-limited pattern for property values [^;]{1,MAX}
       // This prevents exponential backtracking on long values without semicolons
-      const styleRegex = /([\w-]+)\s*:\s*([^;]{1,10000});?/g;
+      // H-1: same lookbehind as declRegex (see extractStyleRules).
+      const styleRegex = /(?<![\w-])([\w-]+)\s*:\s*([^;]{1,10000});?/g;
       let styleMatch;
       while ((styleMatch = styleRegex.exec(stylesStr)) !== null) {
         const propName = styleMatch[1];
@@ -525,10 +536,47 @@ export class CssAnimationParser {
 
     // Security: Use length-limited patterns to prevent ReDoS
     // [^{]{1,MAX} limits selector length, [^}]{0,MAX} limits declaration block
-    const ruleRegex = /([^@{}\s][^{]{0,1000})\{([^}]{0,50000})\}/g;
+    const ruleRegex = /([^@{}\s][^{]{0,1000})\{([^}]{0,50000})\}/y;
 
-    let match;
-    while ((match = ruleRegex.exec(css)) !== null) {
+    // CO-R2-65 (CWE-1333 / CWE-400): the bounded regex alone is linear but with
+    // a large constant: at every start position it rescans up to 1000 chars for
+    // a "{" (5 MB of unterminated CSS took ~9 s). A rule can only start within
+    // MAX_SELECTOR_LENGTH + 1 chars before an opening brace and needs a closing
+    // brace within MAX_STYLE_BLOCK_LENGTH chars after it. So this loop finds each
+    // candidate "{" with indexOf, skips braces that cannot close in time, picks
+    // the first valid start char itself, and runs the sticky (y) regex only at
+    // that one position. Results equal scanning every start position; the cost
+    // is linear in the input.
+    // 規則は "{" の手前 MAX_SELECTOR_LENGTH+1 文字以内からしか始まらず、"{" から
+    // MAX_STYLE_BLOCK_LENGTH 文字以内に "}" が要る。候補の "{" を indexOf で探し、
+    // 閉じられない "{" を読み飛ばし、有効な開始文字を自分で選んで sticky regex を
+    // 1 位置だけ走らせる。全位置走査と結果は同じで、コストは入力長に線形。
+    const selectorWindow = CSS_PARSER_LIMITS.MAX_SELECTOR_LENGTH + 1;
+    let scanFrom = 0;
+    let closeCache = -1;
+
+    for (;;) {
+      const open = css.indexOf("{", scanFrom);
+      if (open === -1) break;
+      // First "}" after this "{" (cached: it stays valid while it is ahead).
+      if (closeCache <= open) {
+        closeCache = css.indexOf("}", open + 1);
+        // No closing brace anywhere ahead: no further rule can match.
+        if (closeCache === -1) break;
+      }
+      const searchedFrom = scanFrom;
+      scanFrom = open + 1;
+      if (closeCache - open - 1 > CSS_PARSER_LIMITS.MAX_STYLE_BLOCK_LENGTH) continue;
+
+      // First start char the regex would accept: not "@", "{", "}" or whitespace.
+      let start = Math.max(searchedFrom, open - selectorWindow);
+      while (start < open && /[@{}\s]/.test(css.charAt(start))) start++;
+      if (start >= open) continue;
+
+      ruleRegex.lastIndex = start;
+      const match = ruleRegex.exec(css);
+      if (match === null) continue;
+      scanFrom = ruleRegex.lastIndex;
       const selector = match[1];
       const declarations = match[2];
       if (!selector || !declarations) continue;
@@ -549,8 +597,17 @@ export class CssAnimationParser {
       if (/^\d+%|^from|^to/.test(selectorTrimmed)) continue;
 
       const styles: Record<string, string> = {};
-      // Security: Use length-limited pattern for property values
-      const declRegex = /([\w-]+)\s*:\s*([^;]{1,10000});?/g;
+      // Security: Use length-limited pattern for property values.
+      // (?<![\w-]) (CO-R2-65): start only at the beginning of a name. Without it a
+      // long word-character run with no ":" (e.g. a 49,000-char value truncated at
+      // MAX_PROPERTY_VALUE_LENGTH) makes every start position rescan the rest of
+      // the run: quadratic, ~1 s per block and ~100 s for 100 blocks in 5 MB.
+      // The only behaviour change: when the cut at MAX_PROPERTY_VALUE_LENGTH falls
+      // inside a run of name characters, no declaration starts in the rest of that
+      // run. After a cut at whitespace the rest is still re-read.
+      // 変わるのは 1 点だけ: 上限の切れ目が名前文字の連続の途中なら、その連続の残りから
+      // 宣言は始まらない。空白で切れた場合は残りも読み直される。
+      const declRegex = /(?<![\w-])([\w-]+)\s*:\s*([^;]{1,10000});?/g;
       let declMatch;
       while ((declMatch = declRegex.exec(declarations)) !== null) {
         const propName = declMatch[1];

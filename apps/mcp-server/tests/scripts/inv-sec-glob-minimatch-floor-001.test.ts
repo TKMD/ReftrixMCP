@@ -33,7 +33,10 @@ const cmp = (a: Version, b: Version): number => a[0] - b[0] || a[1] - b[1] || a[
 
 /** `packages:` section keys such as `  minimatch@11.0.3:` (no peer suffix for these names). */
 const resolvedVersions = (lock: string, name: string): string[] => {
-  const re = new RegExp(`^  '?${name.replace(/[/@]/g, "\\$&")}@(\\d+\\.\\d+\\.\\d+[^:'(]*)`, "gm");
+  const re = new RegExp(
+    `^  '?${name.replace(/[.*+?^${}()|[\]\\/@]/g, "\\$&")}@(\\d+\\.\\d+\\.\\d+[^:'(]*)`,
+    "gm"
+  );
   return [...new Set([...lock.matchAll(re)].map((m) => m[1] as string))];
 };
 

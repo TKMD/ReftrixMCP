@@ -703,7 +703,9 @@ export const qualityMcpTools = {
   "quality.evaluate": {
     name: "quality.evaluate",
     description:
-      "Webデザインの品質を3軸（独自性・技巧・文脈適合性）で評価し、AIクリシェ検出を行います",
+      "Webデザインの品質を3軸（独自性・技巧・文脈適合性）で評価し、AIクリシェ検出を行います。" +
+      "フル版の評価器（axe-core アクセシビリティ、任意の Playwright axe、利用可能ならパターン比較）を使うため、" +
+      "page.analyze の quality（軽量な静的評価器）とは同じサイトでもスコアが一致しません。比較は同じツール内で行ってください",
     inputSchema: qualityEvaluateInputSchema,
   },
 } as const;

@@ -1,0 +1,119 @@
+<!doctype html>
+<!-- 合成 fixture: 見出しと 3 列のカードを持つ同型の feature が 3 つ連続する。実測のあるページでは
+     統合せず 3 つのセクションのまま（tracked-issues §51 (b)、ADR-0056 Amendment 5）。
+     Synthetic fixture: three consecutive same-type feature sections, each with a heading and a
+     3-column card grid. On a measured page they stay three sections (tracked-issues §51 (b),
+     ADR-0056 Amendment 5). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Consecutive features</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      .feature {
+        height: 640px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .feature:nth-of-type(even) {
+        background: #f3f5f8;
+      }
+      .feature .cards {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 24px;
+        margin-top: 32px;
+      }
+      .feature .card {
+        padding: 24px;
+        border: 1px solid #ccd;
+        border-radius: 8px;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Everything in one place</h1></section>
+    <section class="feature" data-eval-label="feature">
+      <h2>Plan your work</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Boards</h3>
+          <p>Lay out tasks on a shared board.</p>
+        </div>
+        <div class="card">
+          <h3>Timelines</h3>
+          <p>See every deadline at a glance.</p>
+        </div>
+        <div class="card">
+          <h3>Reports</h3>
+          <p>Weekly summaries without effort.</p>
+        </div>
+      </div>
+    </section>
+    <section class="feature" data-eval-label="feature">
+      <h2>Work together</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Comments</h3>
+          <p>Talk next to the work itself.</p>
+        </div>
+        <div class="card">
+          <h3>Reviews</h3>
+          <p>Ask for a second pair of eyes.</p>
+        </div>
+        <div class="card">
+          <h3>Roles</h3>
+          <p>Give each person the right access.</p>
+        </div>
+      </div>
+    </section>
+    <section class="feature" data-eval-label="feature">
+      <h2>Keep it safe</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Backups</h3>
+          <p>Daily copies you can restore.</p>
+        </div>
+        <div class="card">
+          <h3>Audit log</h3>
+          <p>Know who changed what and when.</p>
+        </div>
+        <div class="card">
+          <h3>Encryption</h3>
+          <p>Data is encrypted in transit and at rest.</p>
+        </div>
+      </div>
+    </section>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

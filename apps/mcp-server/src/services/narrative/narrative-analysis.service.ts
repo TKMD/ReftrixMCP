@@ -57,6 +57,20 @@ export interface NarrativeAnalysisServiceConfig {
   enableEmbedding?: boolean;
 }
 
+/**
+ * undefined の値を持つキーを除く（exactOptionalPropertyTypes対応）
+ * Drops keys whose value is undefined (exactOptionalPropertyTypes)
+ */
+function omitUndefined<T extends Record<string, unknown>>(
+  obj: T
+): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
+}
+
 // =============================================================================
 // NarrativeAnalysisService Class
 // =============================================================================
@@ -470,31 +484,29 @@ export class NarrativeAnalysisService implements INarrativeAnalysisService {
    * WorldView分析
    */
   private async analyzeWorldView(input: NarrativeAnalysisInput): Promise<WorldViewAnalysisOutput> {
+    const existing: ExistingAnalysisResults = input.existingAnalysis ?? {};
     // exactOptionalPropertyTypes対応: undefinedのプロパティは含めない
-    const analysisInput: Parameters<typeof this.worldViewAnalyzer.analyze>[0] = {
+    // Vision を使えないときのフォールバックが、ページの実際の色（スクリーンショットの決定論的抽出 →
+    // CSS）と書体（HTML / 外部 CSS）から印象を作るための根拠（visualFeatures / html / externalCss）も
+    // 渡す。以前はこれらが渡らず、どのページも既定の印象になった。
+    // Also hands the no-Vision fallback its evidence (visualFeatures / html / externalCss) to derive the
+    // impression from the page's actual colours (deterministic screenshot extraction, then CSS) and
+    // typefaces (HTML / external CSS). These were never passed, so every page got the default.
+    return this.worldViewAnalyzer.analyze({
       options: {
         visionTimeoutMs: input.options?.visionTimeoutMs ?? this.config.visionTimeoutMs,
         skipVision: input.options?.forceVision === false,
       },
-    };
-
-    if (input.screenshot !== undefined) {
-      analysisInput.screenshot = input.screenshot;
-    }
-
-    if (input.existingAnalysis?.cssVariables !== undefined) {
-      analysisInput.cssVariables = input.existingAnalysis.cssVariables;
-    }
-
-    if (input.existingAnalysis?.typography !== undefined) {
-      analysisInput.typography = input.existingAnalysis.typography;
-    }
-
-    if (input.existingAnalysis?.motionPatterns !== undefined) {
-      analysisInput.motionPatterns = input.existingAnalysis.motionPatterns;
-    }
-
-    return this.worldViewAnalyzer.analyze(analysisInput);
+      ...omitUndefined({
+        screenshot: input.screenshot,
+        cssVariables: existing.cssVariables,
+        typography: existing.typography,
+        motionPatterns: existing.motionPatterns,
+        visualFeatures: existing.visualFeatures,
+        html: input.html || undefined,
+        externalCss: input.externalCss || undefined,
+      }),
+    });
   }
 
   /**

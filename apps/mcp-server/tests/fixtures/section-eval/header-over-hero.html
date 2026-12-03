@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- 合成 fixture: ページ全体の包みの中で、透明なヘッダー（h1 のロゴを持ち、absolute で本文の上端に重なる）
+     の下に key visual が潜る。ヘッダーは navigation の帯として残り、本文の包みは帯に分かれる
+     （ヘッダーの h1 を包みの自分の見出しに数えない。ADR-0056 Amendment 11）。
+     Synthetic fixture: inside a whole-page wrapper, a transparent header (with an h1 logo, absolute
+     over the top of the main area) covers the key visual. The header stays the navigation band and
+     the main area splits into its bands (the header's h1 is not the wrapper's own heading; ADR-0056
+     Amendment 11). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Header over hero</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      #wrap {
+        position: relative;
+      }
+      .site-header {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 120px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        box-sizing: border-box;
+        color: #fff;
+      }
+      .site-header h1 {
+        margin: 0;
+        font-size: 28px;
+      }
+      .site-header a {
+        color: #fff;
+      }
+      .kv {
+        height: 820px;
+        padding: 260px 40px 0;
+        box-sizing: border-box;
+        background: #123;
+        color: #fff;
+      }
+      .band {
+        height: 900px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .site-footer {
+        height: 300px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #111;
+        color: #999;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div class="site-header" data-eval-label="navigation">
+        <h1>City Guide</h1>
+        <a href="/stay">Stay</a><a href="/eat">Eat</a><a href="/see">See</a><a href="/plan">Plan</a>
+      </div>
+      <div class="main">
+        <div class="kv" data-eval-label="hero">
+          <p>Discover the city this season.</p>
+          <p>Walks, markets and late-night views.</p>
+        </div>
+        <div class="band" data-eval-label="stories">
+          <h2>News</h2>
+          <ul>
+            <li><a href="/n1">2026.11.01 Autumn lights open in the old town</a></li>
+            <li><a href="/n2">2026.10.20 New ferry route to the bay</a></li>
+            <li><a href="/n3">2026.10.02 Museum night hours extended</a></li>
+          </ul>
+        </div>
+        <div class="band" data-eval-label="feature">
+          <h2>Features</h2>
+          <p>Guided walks, food tours and day trips planned around your interests.</p>
+        </div>
+        <div class="band" data-eval-label="about">
+          <h2>About us</h2>
+          <p>The official visitor bureau of the city since 1964.</p>
+        </div>
+      </div>
+      <div class="site-footer" data-eval-label="footer">
+        <p><a href="/terms">Terms</a> <a href="/privacy">Privacy</a> <a href="/map">Sitemap</a></p>
+        <small>&copy; 2026 City Visitor Bureau</small>
+      </div>
+    </div>
+  </body>
+</html>

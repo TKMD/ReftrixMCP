@@ -33,7 +33,10 @@ import {
   type SweepClock,
   type IsProcessAliveFn,
 } from "../../../../src/services/cache-orphan-sweep";
-import { resolvePerWorkerCacheConfig } from "../../../../src/services/layout-embedding.service";
+import {
+  markEmbeddingCacheMcpServerProcess,
+  resolvePerWorkerCacheConfig,
+} from "../../../../src/services/layout-embedding.service";
 import { CACHE_TEMP_PREFIX } from "../../../../src/services/cache-temp-const";
 
 const INV = "INV-CACHE-ORPHAN-SWEEP-002";
@@ -113,10 +116,13 @@ describe(`${INV}: startup orphan sweep deletes dead-pid orphans only (a)-(g)`, (
     }
   });
 
-  it(`${INV}: (e) MCP server (non-worker) uses fixed mcp-server dbPath`, () => {
+  it(`${INV}: (e) MCP server (marked by src/index.ts main) uses fixed mcp-server dbPath`, () => {
     const prev = process.env.REFTRIX_WORKER_CHILD_TYPE;
     try {
       delete process.env.REFTRIX_WORKER_CHILD_TYPE;
+      // 非 worker の判定は env ではなく MCP server の印 (INV-CACHE-PROCESS-KIND-007)
+      // The MCP server is identified by its mark, not by a missing env var
+      markEmbeddingCacheMcpServerProcess();
       const cfg = resolvePerWorkerCacheConfig();
       expect(path.basename(cfg.dbPath as string)).toBe("mcp-server");
     } finally {

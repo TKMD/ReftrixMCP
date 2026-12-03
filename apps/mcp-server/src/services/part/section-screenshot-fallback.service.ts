@@ -37,6 +37,7 @@
  * @module services/part/section-screenshot-fallback.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Browser, BrowserContext, Page } from "playwright";
 import sharp from "../../utils/sharp-safe";
@@ -46,7 +47,9 @@ import { logger, isDevelopment } from "../../utils/logger";
 // W6 Issue A PR-2 (F-M-05): rAF-race tail dedup leaf util。scroll セマンティクスは
 // 共有しない (scrollTo vs scrollIntoView)、rAF tail のみ共有。
 import { waitForRafSettle } from "./section-selector.helper";
+import { isBandSelector } from "../section/section-band-selector";
 import { launchChromium } from "../../utils/launch-chromium";
+import { truncateAuditTargetId } from "../audit-log.service";
 
 // ============================================================================
 // Constants / 定数
@@ -132,11 +135,16 @@ const ABSOLUTE_MAX_TILES_LIMIT = 100;
  * `section.startY`. Returns `null` (caller degrades to the garbage path) when the
  * selector is absent / unresolvable / non-finite.
  */
-async function resolveLiveSectionGeometry(
+export async function resolveLiveSectionGeometry(
   page: Page,
   sectionSelector: string | undefined
 ): Promise<{ top: number; height: number } | null> {
   if (!sectionSelector) return null;
+  // 帯の selector（`::band(n)`）は根の全体を指すので再取得しない。evaluate も rAF 待ちもせず、
+  // 保存した帯の位置を使わせる（ADR-0056 Amendment 6、SEC L-2）
+  // A band selector (`::band(n)`) would measure the whole root: no query, no evaluate, no rAF wait;
+  // the caller uses the stored band position (ADR-0056 Amendment 6, SEC L-2)
+  if (isBandSelector(sectionSelector)) return null;
   try {
     await page.evaluate((sel: string) => {
       const el = document.querySelector(sel);
@@ -147,7 +155,20 @@ async function resolveLiveSectionGeometry(
       const el = document.querySelector(sel);
       if (!el) return null;
       const r = el.getBoundingClientRect();
-      return { top: r.top + window.scrollY, height: r.height };
+      // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+      // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+      const [, sy] = [window.scrollX, window.scrollY, window.innerWidth, window.innerHeight].map(
+        (v, i) => {
+          const se = document.scrollingElement;
+          if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+          if (typeof v === "number") return v;
+          const root = document.documentElement;
+          return (
+            Number([root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]) || 0
+          );
+        }
+      ) as [number, number, number, number];
+      return { top: r.top + sy, height: r.height };
     }, sectionSelector);
     if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.height) || rect.height <= 0) {
       return null;
@@ -278,6 +299,22 @@ export interface SectionScreenshotAggregateResult {
    * leave it `false` and rely on the bounded budget for later retry/terminal).
    */
   robotsDisallowed: boolean;
+  /**
+   * ページを開けてセクションごとの capture まで進んだとき true。このときだけ `results` の
+   * 各 `skipReason` が個々のセクションの結果を表す。SSRF block・起動や navigation の例外・
+   * HTTP エラーでは未設定（呼び出し側は一時的な失敗とみなす）。
+   * True when the page loaded and the per-section capture ran; only then does each
+   * `skipReason` in `results` describe that section. Unset on an SSRF block, a launch /
+   * navigation exception or an HTTP error (callers treat those as transient).
+   */
+  navigated?: boolean | undefined;
+  /**
+   * navigation が HTTP >= 400 を返したときのその status。呼び出し側は 403 / 404 / 410 の
+   * ような恒久的な status だけを終端とみなせる。
+   * The status when the navigation returned HTTP >= 400, so callers can treat only
+   * permanent statuses (403 / 404 / 410) as terminal.
+   */
+  httpStatus?: number | undefined;
 }
 
 // ============================================================================
@@ -455,18 +492,13 @@ export async function captureSectionScreenshots(
     } else {
       browser = await launchChromium({
         headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-        ],
+        args: ["--disable-dev-shm-usage", "--disable-gpu"],
       });
     }
 
     const viewport = { width: safeViewportWidth, height: safeViewportHeight };
 
-    context = await browser.newContext({
+    context = await newLeasedContext(browser, {
       viewport,
       // PR-C4 D2: honest declared-bot UA に統一 (SSOT `ROBOTS_TXT.USER_AGENT` 参照、
       // hardcode 禁止)。Chrome-spoof UA を除去し ingest path (`ROBOTS_TXT.USER_AGENT`、
@@ -514,7 +546,7 @@ export async function captureSectionScreenshots(
           status,
           skippedCount: targetSections.length,
         });
-        return emptyResult;
+        return { ...emptyResult, httpStatus: status };
       }
     }
 
@@ -641,7 +673,7 @@ export async function captureSectionScreenshots(
               logger.warn(
                 `${LOG_PREFIX} Memory pressure during multi-tile capture, using partial result`,
                 {
-                  sectionId: section.id.slice(0, 8) + "...",
+                  sectionId: truncateAuditTargetId(section.id),
                   tileIndex,
                   tileCount,
                   rssMb: tileMem.rssMb,
@@ -678,7 +710,26 @@ export async function captureSectionScreenshots(
           // Get actual scroll position after scrollTo to calculate clipY (sticky header workaround)
           // v0.1.10: actualScrollY が期待値から大きくズレた場合は旧方式（期待値ベース）にフォールバック
           // v0.1.10: Fall back to expected scrollY when actualScrollY deviates significantly
-          const actualScrollY = await page.evaluate(() => window.scrollY);
+          const actualScrollY = await page.evaluate(() => {
+            // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+            // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+            const [, sy] = [
+              window.scrollX,
+              window.scrollY,
+              window.innerWidth,
+              window.innerHeight,
+            ].map((v, i) => {
+              const se = document.scrollingElement;
+              if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+              if (typeof v === "number") return v;
+              const root = document.documentElement;
+              return (
+                Number([root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]) ||
+                0
+              );
+            }) as [number, number, number, number];
+            return sy;
+          });
           const expectedClipY = Math.max(0, effectiveStartY + tileOffsetY - scrollY);
           const actualClipY = Math.max(0, effectiveStartY + tileOffsetY - actualScrollY);
           // 実測値が期待値から viewportHeight の半分以上ズレている場合は旧方式を使用
@@ -764,7 +815,7 @@ export async function captureSectionScreenshots(
 
           if (isDevelopment()) {
             logger.info(`${LOG_PREFIX} Multi-tile stitch completed`, {
-              sectionId: section.id.slice(0, 8) + "...",
+              sectionId: truncateAuditTargetId(section.id),
               tiles: compositeInputs.length,
               stitchedHeight,
               aborted: tileAborted,
@@ -783,7 +834,7 @@ export async function captureSectionScreenshots(
       } catch (sectionError) {
         // 個別セクション失敗: Graceful Degradation / Per-section failure: Graceful Degradation
         logger.warn(`${LOG_PREFIX} Failed to capture section screenshot (non-fatal)`, {
-          sectionId: section.id.slice(0, 8) + "...",
+          sectionId: truncateAuditTargetId(section.id),
           error: sectionError instanceof Error ? sectionError.message : String(sectionError),
         });
         results.push({
@@ -807,7 +858,7 @@ export async function captureSectionScreenshots(
       });
     }
 
-    return { results, capturedCount, skippedCount, robotsDisallowed: false };
+    return { results, capturedCount, skippedCount, robotsDisallowed: false, navigated: true };
   } catch (error) {
     // 全体失敗: Graceful Degradation / Overall failure: Graceful Degradation
     logger.warn(`${LOG_PREFIX} Section screenshot capture failed (non-fatal)`, {

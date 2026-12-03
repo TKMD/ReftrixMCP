@@ -255,7 +255,7 @@ async function createTestFrameDir(suffix: string = ""): Promise<string> {
   const dirName = `test-frames-${timestamp}-${random}${suffix ? `-${suffix}` : ""}`;
   const dirPath = path.join(TEST_TEMP_BASE, dirName);
 
-  await fs.mkdir(dirPath, { recursive: true });
+  await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
 
   if (process.env.NODE_ENV === "development") {
     console.log(`[E2E Test] Created test directory: ${dirPath}`);
@@ -445,7 +445,7 @@ describe("motion.analyze_frames E2E Tests", () => {
 
   beforeAll(async () => {
     // テスト用ベースディレクトリを作成
-    await fs.mkdir(TEST_TEMP_BASE, { recursive: true });
+    await fs.mkdir(TEST_TEMP_BASE, { recursive: true, mode: 0o700 });
   });
 
   afterAll(async () => {
@@ -749,7 +749,7 @@ describe("motion.analyze_frames E2E Tests", () => {
   describe("Error Handling", () => {
     it("should return error for non-existent directory", async () => {
       const result = await motionAnalyzeFramesHandler({
-        frame_dir: "/nonexistent/path/to/frames",
+        frame_dir: path.join(TEST_TEMP_BASE, "nonexistent", "frames"),
         analysis_types: ["frame_diff"],
       });
 
@@ -1206,10 +1206,10 @@ describe("motion.analyze_frames E2E Tests", () => {
  * ```
  */
 export async function generateFixtureFrames(outputDir: string): Promise<void> {
-  await fs.mkdir(outputDir, { recursive: true });
+  await fs.mkdir(outputDir, { recursive: true, mode: 0o700 });
 
   const scrollDir = path.join(outputDir, "sample-scroll");
-  await fs.mkdir(scrollDir, { recursive: true });
+  await fs.mkdir(scrollDir, { recursive: true, mode: 0o700 });
 
   // スクロールアニメーションフレームを生成
   for (let i = 0; i < 10; i++) {

@@ -11,6 +11,7 @@
  * @module services/responsive/multi-device-capture.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { type Browser, type BrowserContext, type Page } from "playwright";
 import { logger, isDevelopment } from "../../utils/logger";
 import { SharedBrowserManager } from "./shared-browser-manager";
@@ -195,7 +196,10 @@ export class MultiDeviceCaptureService {
         );
       }
 
-      context = await browser.newContext(SharedBrowserManager.getContextOptions(viewport, browser));
+      context = await newLeasedContext(
+        browser,
+        SharedBrowserManager.getContextOptions(viewport, browser)
+      );
 
       page = await context.newPage();
       page.setDefaultTimeout(timeout);

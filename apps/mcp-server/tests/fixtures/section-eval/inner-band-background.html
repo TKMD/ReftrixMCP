@@ -1,0 +1,75 @@
+<!doctype html>
+<!-- 合成 fixture: 1 つの要素の中に、背景色の違う 3 つの帯が積まれている（子は区切りの要素ではなく 1 つのブロック）。背景色の変化で 3 つの帯に分けるのが正しい（tracked-issues §51 (c)、ADR-0056 Amendment 6）。
+     Synthetic fixture: one element holds three stacked bands with different background colours (a single block, no divider elements). Splitting it into three bands at the background changes is correct (tracked-issues §51 (c), ADR-0056 Amendment 6). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Inner band background</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .story > div {
+        height: 640px;
+        padding: 80px 40px;
+        box-sizing: border-box;
+      }
+      .story .light {
+        background: #fff;
+      }
+      .story .dark {
+        background: #12263f;
+        color: #fff;
+      }
+      .story .tint {
+        background: #e9f1fb;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><h1>Inner band background hero</h1></section>
+    <section class="story">
+      <div class="light" data-eval-label="about">
+        <h2>About us</h2>
+        <p>We build small tools for people who run shops.</p>
+      </div>
+      <div class="dark" data-eval-label="pricing">
+        <h2>Pricing</h2>
+        <p>Simple plans that grow with the team.</p>
+      </div>
+      <div class="tint" data-eval-label="contact">
+        <h2>Contact</h2>
+        <p>Write to us and a person answers within a day.</p>
+      </div>
+    </section>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

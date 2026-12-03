@@ -102,6 +102,67 @@ function isWorkerThreadEnabled(): boolean {
 // =====================================================
 
 /**
+ * Validate the raw RGB buffer and convert HWC uint8 -> CHW float32 with ImageNet normalization.
+ * 生 RGB バッファを検証し、HWC uint8 を ImageNet 正規化の CHW float32 に変換する。
+ */
+function preprocessDinov2Pixels(imageBuffer: Buffer): Float32Array {
+  const width = DINOV2_INPUT_SIZE;
+  const height = DINOV2_INPUT_SIZE;
+  const expectedSize = width * height * 3;
+  if (imageBuffer.length !== expectedSize) {
+    throw new Error(`Invalid buffer size: expected ${expectedSize}, got ${imageBuffer.length}`);
+  }
+
+  const MEAN = [0.485, 0.456, 0.406] as const;
+  const STD = [0.229, 0.224, 0.225] as const;
+  const float32 = new Float32Array(3 * width * height);
+  for (let c = 0; c < 3; c++) {
+    for (let h = 0; h < height; h++) {
+      for (let w = 0; w < width; w++) {
+        const srcIdx = (h * width + w) * 3 + c;
+        const dstIdx = c * height * width + h * width + w;
+        float32[dstIdx] = (imageBuffer[srcIdx]! / 255.0 - MEAN[c]!) / STD[c]!;
+      }
+    }
+  }
+  return float32;
+}
+
+/** Dispose every ONNX output tensor (native memory V8 GC cannot reclaim). */
+function disposeOutputTensors(output: Record<string, unknown>): void {
+  for (const key of Object.keys(output)) {
+    const tensor = output[key] as { dispose?: () => void } | null | undefined;
+    if (typeof tensor?.dispose === "function") {
+      tensor.dispose();
+    }
+  }
+}
+
+/**
+ * L2-normalize an embedding, rejecting NaN/Infinity and the zero vector.
+ * 埋め込みを L2 正規化する。NaN/Infinity とゼロベクトルは例外。
+ */
+function l2NormalizeEmbedding(clsToken: Float32Array): number[] {
+  let norm = 0;
+  for (let i = 0; i < clsToken.length; i++) {
+    const v = clsToken[i]!;
+    if (!Number.isFinite(v)) {
+      throw new Error(`NaN/Infinity detected at index ${i}`);
+    }
+    norm += v * v;
+  }
+  norm = Math.sqrt(norm);
+  if (norm === 0) {
+    throw new Error("Zero vector: L2 norm is 0");
+  }
+  const normalized = new Float32Array(DINOV2_EMBEDDING_DIMENSION);
+  for (let i = 0; i < DINOV2_EMBEDDING_DIMENSION; i++) {
+    normalized[i] = clsToken[i]! / norm;
+  }
+  return Array.from(normalized);
+}
+
+/**
  * DINOv2Service - Generates visual embeddings using DINOv2 ViT-B/14
  *
  * ONNX inference is offloaded to a Worker Thread by default.
@@ -116,6 +177,17 @@ export class DINOv2Service {
   private worker: Worker | null = null;
   private workerInitPromise: Promise<void> | null = null;
   private workerReady = false;
+  /**
+   * Whether the live worker thread holds an ONNX session. `dispose()` releases
+   * the session but keeps the thread, so the next `initialize()` must send
+   * `init` again instead of returning on `workerReady` (2026-11-09: recycle and
+   * the dynamic-fallback dispose/re-init left every later inference failing with
+   * "DINOv2 session not initialized").
+   * worker thread がセッションを持っているか。dispose は thread を残すため、
+   * 次の initialize で init を送り直す。
+   */
+  private workerSessionLoaded = false;
+  private workerSessionReloadPromise: Promise<void> | null = null;
   private workerRestartCount = 0;
   private pendingRequests: Map<string, PendingRequest> = new Map();
   private lastCrashTime = 0;
@@ -154,7 +226,10 @@ export class DINOv2Service {
    * Ensure the worker thread is spawned and initialized.
    */
   private async ensureWorkerReady(): Promise<void> {
-    if (this.workerReady && this.worker) return;
+    if (this.workerReady && this.worker) {
+      if (!this.workerSessionLoaded) await this.reloadWorkerSession();
+      return;
+    }
     if (this.workerInitPromise) return this.workerInitPromise;
 
     // Cooldown after crashes to prevent rapid spawn-crash cycles
@@ -214,6 +289,7 @@ export class DINOv2Service {
       }
 
       this.workerReady = true;
+      this.workerSessionLoaded = true;
 
       if (response.type === "init") {
         // eslint-disable-next-line no-console
@@ -225,6 +301,29 @@ export class DINOv2Service {
       const message = error instanceof Error ? error.message : "Unknown error";
       throw new Error(`Failed to initialize DINOv2 Worker Thread: ${message}`);
     }
+  }
+
+  /**
+   * Load the ONNX session again in the live worker thread after `dispose()`.
+   * One shared promise so concurrent callers send a single `init`.
+   * dispose 後に、生きている worker thread でセッションを読み込み直す。
+   */
+  private reloadWorkerSession(): Promise<void> {
+    if (this.workerSessionReloadPromise) return this.workerSessionReloadPromise;
+    this.workerSessionReloadPromise = (async (): Promise<void> => {
+      const response = await this.sendWorkerMessage({
+        type: "init",
+        requestId: generateRequestId(),
+        modelPath: this.modelPath,
+      });
+      if (response.type === "error") {
+        throw new Error(`Failed to re-initialize DINOv2 Worker Thread session: ${response.error}`);
+      }
+      this.workerSessionLoaded = true;
+    })().finally(() => {
+      this.workerSessionReloadPromise = null;
+    });
+    return this.workerSessionReloadPromise;
   }
 
   /**
@@ -357,24 +456,7 @@ export class DINOv2Service {
 
     const width = DINOV2_INPUT_SIZE;
     const height = DINOV2_INPUT_SIZE;
-    const expectedSize = width * height * 3;
-    if (imageBuffer.length !== expectedSize) {
-      throw new Error(`Invalid buffer size: expected ${expectedSize}, got ${imageBuffer.length}`);
-    }
-
-    // Preprocess: HWC uint8 -> CHW float32 with ImageNet normalization
-    const MEAN = [0.485, 0.456, 0.406] as const;
-    const STD = [0.229, 0.224, 0.225] as const;
-    const float32 = new Float32Array(3 * width * height);
-    for (let c = 0; c < 3; c++) {
-      for (let h = 0; h < height; h++) {
-        for (let w = 0; w < width; w++) {
-          const srcIdx = (h * width + w) * 3 + c;
-          const dstIdx = c * height * width + h * width + w;
-          float32[dstIdx] = (imageBuffer[srcIdx]! / 255.0 - MEAN[c]!) / STD[c]!;
-        }
-      }
-    }
+    const float32 = preprocessDinov2Pixels(imageBuffer);
 
     const inputTensor = new ortModule.Tensor("float32", float32, [1, 3, height, width]);
 
@@ -404,33 +486,9 @@ export class DINOv2Service {
     }
 
     // OOM-FIX-1: Dispose output tensors after data extraction
-    for (const key of Object.keys(output)) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const tensor = output[key] as any;
-      if (typeof tensor?.dispose === "function") {
-        tensor.dispose();
-      }
-    }
+    disposeOutputTensors(output);
 
-    // L2 normalize
-    let norm = 0;
-    for (let i = 0; i < clsToken.length; i++) {
-      const v = clsToken[i]!;
-      if (!Number.isFinite(v)) {
-        throw new Error(`NaN/Infinity detected at index ${i}`);
-      }
-      norm += v * v;
-    }
-    norm = Math.sqrt(norm);
-    if (norm === 0) {
-      throw new Error("Zero vector: L2 norm is 0");
-    }
-    const normalized = new Float32Array(DINOV2_EMBEDDING_DIMENSION);
-    for (let i = 0; i < DINOV2_EMBEDDING_DIMENSION; i++) {
-      normalized[i] = clsToken[i]! / norm;
-    }
-
-    return Array.from(normalized);
+    return l2NormalizeEmbedding(clsToken);
   }
 
   // =====================================================
@@ -524,6 +582,10 @@ export class DINOv2Service {
    */
   async dispose(): Promise<void> {
     if (this.useWorkerThread) {
+      // Mark before sending, so an initialize() during the dispose round trip
+      // reloads instead of trusting a session that is being released.
+      // 送信前に印を付け、dispose 中の initialize が読み込み直すようにする。
+      this.workerSessionLoaded = false;
       if (this.worker && this.workerReady) {
         try {
           await this.sendWorkerMessage({
@@ -534,6 +596,7 @@ export class DINOv2Service {
           // Disposal failure should not break the workflow
         }
       }
+      // The thread stays alive without a session; initialize() reloads it.
     } else {
       if (this.inProcessSession) {
         try {

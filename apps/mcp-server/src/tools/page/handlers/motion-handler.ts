@@ -13,6 +13,7 @@
  * @module tools/page/handlers/motion-handler
  */
 
+import { abortSignalOf, throwIfMotionAborted } from "../../../services/motion/motion-abort";
 import type { Browser } from "playwright";
 import { logger, isDevelopment } from "../../../utils/logger";
 import { sanitizeErrorMessage } from "../../../utils/sanitize-error";
@@ -49,8 +50,16 @@ import {
   executeWebGLAnimationDetection,
   type WebGLAnimationContext,
 } from "./webgl-animation-handler";
+import {
+  createSkippedWebGLAnimationResult,
+  WEBGL_VISIT_SKIPPED_WARNING_CODE,
+} from "../../../services/motion/live-motion-handoff";
 // detection_mode: video/runtime/hybrid用のインポート
-import { executeVideoDetection, executeRuntimeDetection } from "../../motion/detection-modes";
+import {
+  executeVideoDetection,
+  executeRuntimeDetection,
+  RuntimeDetectionTimeoutError,
+} from "../../motion/detection-modes";
 
 // MotionDetectionContext/ExtendedContextを再エクスポート（他のモジュールからの参照用）
 export type { MotionDetectionContext, MotionDetectionExtendedContext } from "./types";
@@ -173,6 +182,8 @@ export async function defaultDetectMotion(
     // バッチ処理で合計時間が膨れるため、全体を30秒で打ち切る
     const EXTERNAL_CSS_OVERALL_TIMEOUT_MS = 30000; // 30秒
     let externalCss: string | undefined;
+    // 中断済みなら外部 CSS の取得（最大 30 秒）も検出もしない / Already aborted: no CSS fetch (up to 30 s), no detection
+    throwIfMotionAborted(extendedContext);
     if (shouldFetchExternalCss && url) {
       try {
         // preExtractedCssUrlsが渡されていればそれを使用（サニタイズ前に抽出済み）
@@ -366,6 +377,7 @@ export async function defaultDetectMotion(
 
     // Playwright利用可否の事前チェック
     // JS検出はデフォルト有効 (v0.1.0: データ蓄積のため再有効化)
+    throwIfMotionAborted(extendedContext);
     const jsDetectionRequested = options?.detect_js_animations ?? true;
     let jsAnimationResult: Awaited<ReturnType<typeof executeJSAnimationMode>> = {};
 
@@ -406,7 +418,8 @@ export async function defaultDetectMotion(
           options?.detect_js_animations,
           options?.js_animation_options,
           jsAnimationDbContext,
-          sharedBrowser
+          sharedBrowser,
+          abortSignalOf(extendedContext)
         );
       }
     } else {
@@ -433,67 +446,16 @@ export async function defaultDetectMotion(
     // =====================================================
     // WebGL Animation Mode: Canvas/WebGLベースのアニメーション検出 (v0.1.0)
     // =====================================================
-    // webgl-animation-handler.tsに分離された処理を呼び出し
-    // dbContextが提供されている場合、WebGLアニメーションパターンをDBに保存
-    const webglDetectionRequested = options?.detect_webgl_animations ?? true; // v0.1.0: デフォルトtrue（データ蓄積のため再有効化）
-    let webglAnimationResult: {
-      webgl_animation_summary?: WebGLAnimationSummaryResult;
-      webgl_animations?: WebGLAnimationFullResult;
-      webgl_animation_error?: { code: string; message: string };
-    } = {};
-
-    if (webglDetectionRequested && url) {
-      // Playwright利用可否の事前チェック（JSアニメーション検出と共通）
-      const isPlaywrightAvailable = await checkPlaywrightAvailability();
-
-      if (!isPlaywrightAvailable) {
-        if (isDevelopment()) {
-          logger.warn(
-            "[motion-handler] Playwright not available, skipping WebGL animation detection",
-            {
-              url,
-              hint: 'Run "pnpm exec playwright install chromium" to enable WebGL animation detection',
-            }
-          );
-        }
-
-        webglAnimationResult = {
-          webgl_animation_error: {
-            code: "PLAYWRIGHT_NOT_AVAILABLE",
-            message:
-              "Playwright is not installed or chromium browser is not available. WebGL animation detection requires Playwright.",
-          },
-        };
-      } else {
-        // Playwright利用可能な場合は検出を実行
-        const webglAnimationDbContext: WebGLAnimationContext | undefined = dbContext?.prisma
-          ? {
-              prisma: dbContext.prisma,
-              sourceUrl: dbContext.sourceUrl ?? url,
-              saveToDb: options?.saveToDb ?? true,
-              ...(dbContext.webPageId !== undefined && { webPageId: dbContext.webPageId }),
-            }
-          : undefined;
-
-        webglAnimationResult = await executeWebGLAnimationDetection(
-          url,
-          options?.detect_webgl_animations,
-          options?.webgl_animation_options,
-          webglAnimationDbContext,
-          sharedBrowser
-        );
-      }
-    } else if (webglDetectionRequested && !url) {
-      // URLがない場合はWebGL検出をスキップ
-      if (isDevelopment()) {
-        logger.info("[motion-handler] WebGL animation detection skipped: URL not provided", {});
-      }
-    } else {
-      // WebGL検出が無効化されている場合
-      if (isDevelopment()) {
-        logger.info("[motion-handler] WebGL animation detection disabled by options", { url });
-      }
-    }
+    throwIfMotionAborted(extendedContext);
+    const webglStep = await runWebGLAnimationStep(
+      url,
+      options,
+      dbContext,
+      extendedContext,
+      sharedBrowser
+    );
+    const webglAnimationResult = webglStep.result;
+    const webglVisitSkipReason = webglStep.skipReason;
 
     // WebGL Animation結果をMotionServiceResultにマージ
     if (webglAnimationResult.webgl_animation_summary) {
@@ -517,6 +479,16 @@ export async function defaultDetectMotion(
         severity: "info",
         message:
           'layout_first mode is enabled for this WebGL/3D site. Motion detection is limited to library detection only. Set layout_first: "never" for full motion detection.',
+      });
+    }
+
+    // 専用ブラウザでのアクセスを省いたときの警告。「検出されなかった」は「動きが無い」ではない。
+    // Warning when the dedicated visit was skipped. "Not detected" does not mean "no motion".
+    if (webglVisitSkipReason !== undefined) {
+      warnings.push({
+        code: WEBGL_VISIT_SKIPPED_WARNING_CODE,
+        severity: "info",
+        message: `WebGL animation detection did not open the dedicated browser (${webglVisitSkipReason}): the Phase 0 record showed no canvas, no WebGL context request and no 3D library. An empty WebGL result here means nothing was analysed, not that the page has no motion.`,
       });
     }
 
@@ -569,6 +541,7 @@ export async function defaultDetectMotion(
     // Vision Motion候補検出（スクリーンショートがある場合）
     // =====================================================
     let visionMotionCandidates: MotionCandidatesData | undefined;
+    throwIfMotionAborted(extendedContext);
 
     if (extendedContext?.screenshot) {
       try {
@@ -859,7 +832,11 @@ async function executeRuntimeModeDetection(
     }
 
     // motion.detectのexecuteRuntimeDetectionを呼び出し
-    const runtimeResult = await executeRuntimeDetection(url, options?.runtime_options);
+    const runtimeResult = await executeRuntimeDetection(
+      url,
+      options?.runtime_options,
+      abortSignalOf(extendedContext)
+    );
 
     // 結果をMotionServiceResult形式に変換
     // MotionPattern構造: name?, animation.duration, animation.easing?.type
@@ -957,6 +934,126 @@ async function executeRuntimeModeDetection(
   }
 }
 
+/** WebGL アニメーション検出の 1 段の結果 / Outcome of the WebGL animation step */
+interface WebGLAnimationStepOutcome {
+  result: {
+    webgl_animation_summary?: WebGLAnimationSummaryResult;
+    webgl_animations?: WebGLAnimationFullResult;
+    webgl_animation_error?: { code: string; message: string };
+  };
+  /** 専用ブラウザでのアクセスを省いたときの理由（ADR-0057 Amendment 1）/ Reason the visit was skipped */
+  skipReason?: string | undefined;
+}
+
+/** DB 保存用のコンテキストを作る（prisma が無ければ保存しない）/ Builds the save context (none without prisma) */
+function buildWebGLAnimationContext(
+  url: string,
+  options: PageAnalyzeInput["motionOptions"] | undefined,
+  dbContext: MotionDetectionContext | undefined
+): WebGLAnimationContext | undefined {
+  if (!dbContext?.prisma) return undefined;
+  return {
+    prisma: dbContext.prisma,
+    sourceUrl: dbContext.sourceUrl ?? url,
+    saveToDb: options?.saveToDb ?? true,
+    ...(dbContext.webPageId !== undefined && { webPageId: dbContext.webPageId }),
+  };
+}
+
+/** Playwright が使えるときに専用ブラウザで検出する / Detects in the dedicated browser when Playwright is available */
+async function detectWebGLAnimationsInBrowser(
+  url: string,
+  options: PageAnalyzeInput["motionOptions"] | undefined,
+  dbContext: MotionDetectionContext | undefined,
+  sharedBrowser: Browser | undefined,
+  abortSignal: AbortSignal | undefined
+): Promise<WebGLAnimationStepOutcome["result"]> {
+  // Playwright利用可否の事前チェック（JSアニメーション検出と共通）
+  if (!(await checkPlaywrightAvailability())) {
+    if (isDevelopment()) {
+      logger.warn("[motion-handler] Playwright not available, skipping WebGL animation detection", {
+        url,
+        hint: 'Run "pnpm exec playwright install chromium" to enable WebGL animation detection',
+      });
+    }
+    return {
+      webgl_animation_error: {
+        code: "PLAYWRIGHT_NOT_AVAILABLE",
+        message:
+          "Playwright is not installed or chromium browser is not available. WebGL animation detection requires Playwright.",
+      },
+    };
+  }
+
+  // Playwright利用可能な場合は検出を実行
+  return executeWebGLAnimationDetection(
+    url,
+    options?.detect_webgl_animations,
+    options?.webgl_animation_options,
+    buildWebGLAnimationContext(url, options, dbContext),
+    sharedBrowser,
+    abortSignal
+  );
+}
+
+/** hybrid で runtime の結果が無いときの警告文（締め切りかそれ以外か）。 / Warning text when hybrid has no runtime result. */
+function hybridRuntimeSkippedMessage(timedOut: boolean): string {
+  const what = timedOut ? "timed out" : "failed";
+  return `Runtime detection ${what} in hybrid mode. Only CSS static analysis results are included.`;
+}
+
+/**
+ * WebGL アニメーション検出（webgl-animation-handler.ts）を呼ぶ。dbContext があれば WebGL の
+ * アニメーションパターンを DB に保存する。Phase 0 の記録が「canvas も WebGL の要求も 3D ライブラリも
+ * 無い」ことを示すときは、専用ブラウザでのアクセスを省き、「何も見つからなかった」と同じ形の結果を
+ * 返す（ADR-0057 Amendment 1）。
+ * Runs WebGL animation detection (webgl-animation-handler.ts), saving patterns when a dbContext is
+ * given. When the Phase 0 record shows no canvas, no WebGL request and no 3D library, skips the
+ * dedicated browser visit and returns the "found nothing" shape (ADR-0057 Amendment 1).
+ */
+async function runWebGLAnimationStep(
+  url: string,
+  options: PageAnalyzeInput["motionOptions"] | undefined,
+  dbContext: MotionDetectionContext | undefined,
+  extendedContext: MotionDetectionExtendedContext | undefined,
+  sharedBrowser: Browser | undefined
+): Promise<WebGLAnimationStepOutcome> {
+  const requested = options?.detect_webgl_animations ?? true; // v0.1.0: デフォルトtrue（データ蓄積のため再有効化）
+  if (!requested) {
+    // WebGL検出が無効化されている場合
+    if (isDevelopment()) {
+      logger.info("[motion-handler] WebGL animation detection disabled by options", { url });
+    }
+    return { result: {} };
+  }
+  if (!url) {
+    // URLがない場合はWebGL検出をスキップ
+    if (isDevelopment()) {
+      logger.info("[motion-handler] WebGL animation detection skipped: URL not provided", {});
+    }
+    return { result: {} };
+  }
+
+  const skipReason = extendedContext?.webglAnimationSkip?.reason;
+  if (skipReason !== undefined) {
+    logger.info("[motion-handler] WebGL animation visit skipped by the Phase 0 record", {
+      url,
+      reason: skipReason,
+    });
+    return { result: createSkippedWebGLAnimationResult(), skipReason };
+  }
+
+  return {
+    result: await detectWebGLAnimationsInBrowser(
+      url,
+      options,
+      dbContext,
+      sharedBrowser,
+      abortSignalOf(extendedContext)
+    ),
+  };
+}
+
 // =====================================================
 // Hybrid Mode Detection (v0.1.0)
 // CSS静的解析 + ランタイム検出の組み合わせ
@@ -998,6 +1095,7 @@ async function executeHybridModeDetection(
     // 並列でCSS静的解析とランタイム検出を実行
     // Note: optionsはすでにZod解析済みでデフォルト値が適用されているため、型アサーションは安全
     const cssOptionsForHybrid = { ...options, detection_mode: "css" as const } as typeof options;
+    let runtimeTimedOut = false;
     const [cssResult, runtimeResult] = await Promise.all([
       // CSS静的解析（既存の処理を呼び出し）
       defaultDetectMotion(
@@ -1010,13 +1108,16 @@ async function executeHybridModeDetection(
         sharedBrowser
       ),
       // ランタイム検出
-      executeRuntimeDetection(url, options?.runtime_options).catch((err) => {
-        logger.warn(
-          "[page.analyze] Runtime detection failed in hybrid mode, using CSS results only",
-          { error: err instanceof Error ? err.message : "Unknown error" }
-        );
-        return null;
-      }),
+      executeRuntimeDetection(url, options?.runtime_options, abortSignalOf(extendedContext)).catch(
+        (err) => {
+          runtimeTimedOut = err instanceof RuntimeDetectionTimeoutError;
+          logger.warn(
+            "[page.analyze] Runtime detection failed in hybrid mode, using CSS results only",
+            { error: err instanceof Error ? err.message : "Unknown error" }
+          );
+          return null;
+        }
+      ),
     ]);
 
     // 結果をマージ
@@ -1062,8 +1163,7 @@ async function executeHybridModeDetection(
       mergedWarnings.push({
         code: "HYBRID_RUNTIME_DETECTION_SKIPPED",
         severity: "warning",
-        message:
-          "Runtime detection failed in hybrid mode. Only CSS static analysis results are included.",
+        message: hybridRuntimeSkippedMessage(runtimeTimedOut),
       });
     }
 

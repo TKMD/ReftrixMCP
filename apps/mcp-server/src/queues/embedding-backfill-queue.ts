@@ -29,9 +29,16 @@ import { z } from "zod";
 import { getRedisConfig, type RedisConfig } from "../config/redis";
 import { getAuditLogService } from "../services/audit-log.service";
 import { logger } from "../utils/logger";
-import { sanitizeAnalysisErrorForClient, sanitizeErrorMessage } from "../utils/sanitize-error";
+import { sanitizeErrorMessage, clientFailureFromReason } from "../utils/sanitize-error";
+import type { JobFailureCode } from "../utils/job-failure";
 import { truncateId } from "../utils/truncate-id";
-import { enqueueWithCollisionGuard, type EnqueueResult } from "./enqueue-with-collision-guard";
+import { countWaitingJobs, toPublishedJobState } from "./queue-job-state";
+import {
+  buildRetryJobId,
+  enqueueWithCollisionGuard,
+  recordRetryPointer,
+  type EnqueueResult,
+} from "./enqueue-with-collision-guard";
 
 /**
  * Queue name constant
@@ -52,6 +59,14 @@ export const EMBEDDING_BACKFILL_QUEUE_NAME = "embedding-backfill";
  *     Redis memory pressure become significant risks.
  */
 export const EMBEDDING_BACKFILL_QUEUE_WAITING_CAP = 10_000;
+
+/**
+ * backfill worker の lockDuration（10 分、DINOv2 推論に十分）。worker の既定値と
+ * reconciliation の queue 進捗の窓の両方がこの値を使う。
+ * Backfill worker lockDuration (10 min, enough for DINOv2 inference); used as the
+ * worker default and as the reconciliation queue-progress window.
+ */
+export const EMBEDDING_BACKFILL_LOCK_DURATION_MS = 600_000;
 
 /**
  * 再試行上限（ADR-0008 #8 / SEC HIGH-1 / PR7b-convergence TDA M-1）。
@@ -207,14 +222,14 @@ export type EmbeddingBackfillCategory = (typeof EMBEDDING_BACKFILL_CATEGORIES)[n
  *
  * 新理由の追加時:
  *   1. この const tuple に push (alphabetic order 推奨)
- *   2. `classifyFailureReasonPolicy` switch を update (exhaustiveness check 強制)
+ *   2. `FAILURE_REASON_POLICY` の表に追加 (Record 型で漏れはコンパイルエラー)
  *   3. ADR-0030 ↔ Plan v3 T3-Backfill cross-ref を update
  *
  * Embedding backfill failure reason SSOT enum (Wave 2 T3-Backfill).
  * Consumed by `BackfillRecoveryReconciliationService` +
  * `embedding-backfill-failure-reason-helpers` for classification and audit
  * emit. Adding a new reason requires updating
- * `classifyFailureReasonPolicy` switch (TS exhaustiveness check enforces).
+ * the `FAILURE_REASON_POLICY` table (its Record type enforces exhaustiveness).
  *
  * Exported as `EMBEDDING_BACKFILL_FAILURE_REASONS` (FIND-WAVE4-TDA-V2-H-01
  * export contract).
@@ -228,6 +243,9 @@ export const EMBEDDING_BACKFILL_FAILURE_REASONS = [
   "lock_lost",
   "supervisor_restart_orphan",
   "dual_run_race",
+  // A category job threw on its last attempt (any non-stall exception).
+  // category job が最後の attempt で例外を投げた（stall 以外も含む）。
+  "job_exception",
   // Terminal unrecoverable bucket (SEC contract — never retry)
   "ssrf_blocked",
   // Legacy existing path bucket (covered by existing skipped_* retry)
@@ -236,6 +254,18 @@ export const EMBEDDING_BACKFILL_FAILURE_REASONS = [
   "screenshot_missing",
   "fork_error",
 ] as const;
+
+/**
+ * backfill job の結果に載る skip 理由（観測用）。`residual_screenshot_truncated` は、job の後に
+ * 残った pending がすべて `screenshot_truncated` で、ページを再試行の bucket に入れたことを表す。
+ * Skip reason carried on a backfill job result (observability). `residual_screenshot_truncated`
+ * means everything still pending was `screenshot_truncated` and the page went to the retry bucket.
+ */
+export type EmbeddingBackfillJobSkipReason =
+  | "ssrf_blocked_on_backfill"
+  | "parity_check_failed"
+  | "bbox_unresolvable"
+  | "residual_screenshot_truncated";
 
 /**
  * Embedding backfill 失敗理由型（const assertion から派生）
@@ -360,7 +390,7 @@ export interface EmbeddingBackfillJobResult {
    *   - `bbox_unresolvable` — PR-D-9 Wave 4: Playwright-residual catch-all
    *     (1st-pass + reload pass both fail). See ADR-0018 §Decision 1 Supplement S3.
    */
-  skipReason?: "ssrf_blocked_on_backfill" | "parity_check_failed" | "bbox_unresolvable" | undefined;
+  skipReason?: EmbeddingBackfillJobSkipReason | undefined;
 }
 
 /**
@@ -371,7 +401,10 @@ export interface EmbeddingBackfillJobStatus {
   state: "waiting" | "active" | "completed" | "failed" | "delayed" | "unknown";
   progress: number;
   result?: EmbeddingBackfillJobResult | undefined;
+  /** Client-safe error text, looked up from `errorCode` (ADR-0060) / client 向け文言（`errorCode` から引く） */
   error?: string | undefined;
+  /** Typed failure code / 型付きの失敗 code */
+  errorCode?: JobFailureCode | undefined;
   timestamps: {
     created?: number;
     started?: number;
@@ -608,7 +641,7 @@ export async function checkBackfillQueueBackPressure(
   queue: Queue<EmbeddingBackfillJobData, EmbeddingBackfillJobResult>
 ): Promise<{ allowEnqueue: boolean; waitingCount: number }> {
   try {
-    const waitingCount = await queue.getWaitingCount();
+    const waitingCount = await countWaitingJobs(queue);
     const safeCount = Number.isFinite(waitingCount) && waitingCount >= 0 ? waitingCount : 0;
     return {
       allowEnqueue: safeCount <= EMBEDDING_BACKFILL_QUEUE_WAITING_CAP,
@@ -654,7 +687,7 @@ export async function getEmbeddingBackfillJobStatus(
 
   const status: EmbeddingBackfillJobStatus = {
     jobId: job.id ?? jobId,
-    state: state as EmbeddingBackfillJobStatus["state"],
+    state: toPublishedJobState(state),
     progress,
     timestamps,
   };
@@ -663,13 +696,12 @@ export async function getEmbeddingBackfillJobStatus(
     status.result = job.returnvalue;
   }
   if (state === "failed" && job.failedReason) {
-    // Plan v3 Track T4 SEC L-03 / CO-T4-02: sanitise BullMQ failedReason to
-    // client-safe `analysis_pipeline_interrupted` for T4 reasons; pass-through
-    // for non-T4 reasons. Defense-in-depth at queue boundary. CWE-209.
-    // Plan v3 T4 SEC L-03: BullMQ `failedReason` 生暴露を queue 境界で sanitise。
-    const sanitised = sanitizeAnalysisErrorForClient(job.failedReason);
-    if (sanitised !== null) {
-      status.error = sanitised;
+    // ADR-0060 (CWE-209): decode `failedReason` once into a typed code; the client text is looked up from it.
+    // ADR-0060: failedReason を 1 回 decode し、client 文言は code から引く。
+    const failure = clientFailureFromReason(job.failedReason);
+    if (failure !== null) {
+      status.error = failure.text;
+      status.errorCode = failure.code;
     }
   }
 
@@ -703,7 +735,7 @@ export async function checkEmbeddingBackfillQueueHealth(
 }> {
   try {
     const [waiting, active, completed, failed, delayed] = await Promise.all([
-      queue.getWaitingCount(),
+      countWaitingJobs(queue),
       queue.getActiveCount(),
       queue.getCompletedCount(),
       queue.getFailedCount(),
@@ -956,6 +988,53 @@ export async function addEmbeddingBackfillJobWithGuard(
     webPageId: data.webPageId,
     auditEmitter: emitCollisionAudit,
   });
+}
+
+/**
+ * Re-add a backfill category from inside its own running job.
+ *
+ * The analysis-status guard runs inside the processor of the job it wants to
+ * re-run, so `addEmbeddingBackfillJobWithGuard` would find that job (active,
+ * same jobId) and return `reused_active` with nothing queued; the row then
+ * stayed `queued` until the rescue path (tracked-issues/testing.md §43). This
+ * adds the job under a distinct retry jobId (`<webPageId>__<category>__retry_<uuid>`).
+ * The caller's CAS on `embeddingBackfillStatus` (in_progress | queued → queued)
+ * limits re-adds, but is not a strict one-per-run guarantee; the retry pointer
+ * lets a later guarded enqueue reuse this job.
+ *
+ * 分析状態ガードは再実行したい job 自身の processor の中で動くため、通常の
+ * guard 付き投入は実行中の自分（同じ jobId）を見つけて何も入れなかった。
+ * retry 用の別 jobId で投入する。呼び出し側の CAS で 1 回の実行につき 1 本。
+ */
+export async function addEmbeddingBackfillRetryJob(
+  queue: Queue<EmbeddingBackfillJobData, EmbeddingBackfillJobResult>,
+  data: Omit<EmbeddingBackfillJobData, "createdAt">,
+  options: AddEmbeddingBackfillJobOptions = {}
+): Promise<string> {
+  const jobData: EmbeddingBackfillJobData = {
+    ...data,
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    EmbeddingBackfillJobDataSchema.parse(jobData);
+  } catch (error) {
+    throw new Error(`[EmbeddingBackfillQueue] Invalid job data: ${sanitizeErrorMessage(error)}`);
+  }
+  const origJobId = buildBackfillJobId(data.webPageId, data.category);
+  const jobId = buildRetryJobId(origJobId);
+  // Record the retry so a guarded enqueue of the same category (recovery,
+  // skip-recovery) reuses it instead of adding a second one.
+  // 同じ category の guard 付き投入がこの retry を再利用できるよう記録する。
+  await recordRetryPointer(queue, BACKFILL_CLAIM_KEY_NAMESPACE, origJobId, jobId);
+  const jobOptions: { jobId: string; priority: number; delay?: number } = {
+    jobId,
+    priority: options.priority ?? 10,
+  };
+  if (options.delay !== undefined && Number.isFinite(options.delay) && options.delay > 0) {
+    jobOptions.delay = Math.floor(options.delay);
+  }
+  await queue.add(EMBEDDING_BACKFILL_QUEUE_NAME, jobData, jobOptions);
+  return jobId;
 }
 
 /**

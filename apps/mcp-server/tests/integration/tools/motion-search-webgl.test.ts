@@ -94,13 +94,7 @@ describe("motion.search WebGL Animation Search 統合テスト", () => {
   beforeAll(async () => {
     browser = await chromium.launch({
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--use-gl=swiftshader",
-      ],
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-webgl", "--use-gl=swiftshader"],
     });
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
@@ -424,13 +418,7 @@ describe("CSS + JS + WebGL 統合検索テスト", () => {
   beforeAll(async () => {
     browser = await chromium.launch({
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--use-gl=swiftshader",
-      ],
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-webgl", "--use-gl=swiftshader"],
     });
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },

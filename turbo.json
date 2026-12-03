@@ -55,6 +55,10 @@
       "dependsOn": ["^build"],
       "env": ["REDOS_TEST_THROUGHPUT_CHARS_PER_MS"]
     },
+    "@reftrixmcp/database#test:unit": {
+      "dependsOn": ["^build", "build"],
+      "env": ["REDOS_TEST_THROUGHPUT_CHARS_PER_MS"]
+    },
     "@reftrixmcp/mcp-server#test": {
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", "vitest.config.*"],

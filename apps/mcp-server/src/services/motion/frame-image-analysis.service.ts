@@ -45,6 +45,7 @@ import {
   LIMITS,
 } from "./types";
 import { logger } from "../../utils/logger";
+import { FRAME_DIR_OUTSIDE_MESSAGE, resolveAllowedFrameDir } from "../../utils/frame-dir-guard";
 
 // ============================================================================
 // 設定インターフェース
@@ -345,11 +346,16 @@ export class FrameImageAnalysisService implements IFrameImageAnalysisService {
   /**
    * ディレクトリからフレームパスを取得
    */
-  private async getFramePathsFromDir(dir: string): Promise<string[]> {
+  private async getFramePathsFromDir(rawDir: string): Promise<string[]> {
+    // frame sink: 許可範囲（tmpdir / REFTRIX_FRAME_ROOT）の外は読まない
+    const dir = resolveAllowedFrameDir(
+      rawDir,
+      () => new FrameAnalysisError(FrameAnalysisErrorCodes.INVALID_INPUT, FRAME_DIR_OUTSIDE_MESSAGE)
+    );
     if (!fs.existsSync(dir)) {
       throw new FrameAnalysisError(
         FrameAnalysisErrorCodes.MISSING_FRAMES,
-        `Directory does not exist: ${dir}`
+        "Frame directory does not exist"
       );
     }
 

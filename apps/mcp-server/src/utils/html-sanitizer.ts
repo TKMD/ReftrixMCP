@@ -137,7 +137,7 @@ const DANGEROUS_TAGS_WHOLE_DOCUMENT = [
 /**
  * 危険な属性（常に除去）
  */
-const DANGEROUS_ATTRIBUTES = [
+export const DANGEROUS_ATTRIBUTES = [
   "onclick",
   "ondblclick",
   "onmousedown",
@@ -178,6 +178,10 @@ const DANGEROUS_ATTRIBUTES = [
   "onanimationiteration",
   "ontransitionend",
   "formaction",
+  // CO-R2-104: Invoker Commands。dompurify 3.4.x が既定で残す。script 実行ではないが、
+  // sanitize 済み HTML の再描画先で dialog / popover を宣言的に開閉できるため除去する
+  "command",
+  "commandfor",
   "xlink:href",
   "xmlns:xlink",
 ] as const;
@@ -308,6 +312,29 @@ export function preStripDangerousTags(
 }
 
 /**
+ * DANGEROUS_ATTRIBUTES から作る除去パターン。名前は固定のリテラルなので、1 文字ごとに失敗が決まり線形。
+ * Strip patterns derived from DANGEROUS_ATTRIBUTES. The names are fixed literals behind a single
+ * whitespace anchor, so matching stays linear on large input.
+ */
+const DANGEROUS_ATTRIBUTE_NAMES_PATTERN = DANGEROUS_ATTRIBUTES.map((name) =>
+  name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+).join("|");
+const DANGEROUS_ATTRIBUTE_STRIP_PATTERNS: readonly RegExp[] = [
+  new RegExp(`[\\s/](?:${DANGEROUS_ATTRIBUTE_NAMES_PATTERN})\\s*=\\s*"[^"]*"`, "gi"),
+  new RegExp(`[\\s/](?:${DANGEROUS_ATTRIBUTE_NAMES_PATTERN})\\s*=\\s*'[^']*'`, "gi"),
+  new RegExp(`[\\s/](?:${DANGEROUS_ATTRIBUTE_NAMES_PATTERN})\\s*=\\s*[^\\s>"']+`, "gi"),
+  new RegExp(`[\\s/](?:${DANGEROUS_ATTRIBUTE_NAMES_PATTERN})(?=[\\s/>])`, "gi"),
+];
+
+/**
+ * 開始 tag（引用符つきの値の中の ">" を越える）。本文の語（"Use the command line"）は対象外にするため、
+ * DANGEROUS_ATTRIBUTE_STRIP_PATTERNS は tag の内側にだけ適用する。
+ * An opening tag, stepping over ">" inside quoted values. The attribute patterns run only inside
+ * tags so words in body text (e.g. "Use the command line") are left alone.
+ */
+const OPENING_TAG_PATTERN = /<[A-Za-z](?:[^<>"']|"[^"]*"|'[^']*')*/g;
+
+/**
  * DOMPurifyバイパス時にイベントハンドラ属性とjavascript: URLを除去する。
  *
  * preStripDangerousTagsではタグ除去のみ行うため、
@@ -321,44 +348,49 @@ export function preStripDangerousTags(
  * @param html - 入力HTML（preStripDangerousTags適用済み）
  * @returns イベントハンドラ属性・危険URI除去後のHTML
  */
-export function stripDangerousAttributes(html: string): string {
-  let result = html;
-
-  // Phase 1: on* イベントハンドラ属性を除去
-  // SEC: whileループでネストされた悪意ある文字列を完全除去（CodeQL js/incomplete-multi-character-sanitization 対策）
-  // Double-quoted: onerror="alert(1)"
-  {
-    const patterns = [
-      /\son\w+\s*=\s*"[^"]*"/gi,
-      /\son\w+\s*=\s*'[^']*'/gi,
-      /\son\w+\s*=\s*[^\s>"']+/gi,
-    ];
-    for (const pattern of patterns) {
-      let prev;
-      do {
-        prev = result;
-        result = result.replace(pattern, "");
-      } while (prev !== result);
-    }
+/** 各パターンを、変化しなくなるまで繰り返し適用する（入れ子にした文字列の再構成対策）/ Applies each pattern until stable */
+function replaceUntilStable(input: string, patterns: readonly RegExp[]): string {
+  let result = input;
+  for (const pattern of patterns) {
+    let prev;
+    do {
+      prev = result;
+      result = result.replace(pattern, "");
+    } while (prev !== result);
   }
-
-  // Phase 2: javascript: URL in href/src/action/formaction attributes
-  // SEC: do...whileループでネストされた悪意ある文字列を完全除去（CodeQL js/incomplete-multi-character-sanitization 対策）
-  {
-    const patterns = [
-      /\s(href|src|action|formaction)\s*=\s*"javascript:[^"]*"/gi,
-      /\s(href|src|action|formaction)\s*=\s*'javascript:[^']*'/gi,
-    ];
-    for (const pattern of patterns) {
-      let prev;
-      do {
-        prev = result;
-        result = result.replace(pattern, "");
-      } while (prev !== result);
-    }
-  }
-
   return result;
+}
+
+/** Phase 1: on* イベントハンドラ属性（CodeQL js/incomplete-multi-character-sanitization 対策で繰り返す）*/
+const EVENT_HANDLER_STRIP_PATTERNS: readonly RegExp[] = [
+  /[\s/]on\w+\s*=\s*"[^"]*"/gi,
+  /[\s/]on\w+\s*=\s*'[^']*'/gi,
+  /[\s/]on\w+\s*=\s*[^\s>"']+/gi,
+];
+
+/** Phase 2: href / src / action / formaction の javascript: URL */
+const JAVASCRIPT_URL_STRIP_PATTERNS: readonly RegExp[] = [
+  /[\s/](href|src|action|formaction)\s*=\s*"javascript:[^"]*"/gi,
+  /[\s/](href|src|action|formaction)\s*=\s*'javascript:[^']*'/gi,
+];
+
+/**
+ * 全パターンを開始 tag の内側にだけ適用する。属性名の前は空白か "/"（<img/src=x/onerror=...> や
+ * <button/command=...> の区切り）を許す。本文の語や URL の "/" は対象外。
+ * All patterns run only inside opening tags; an attribute name may follow whitespace or "/".
+ */
+const ALL_ATTRIBUTE_STRIP_PATTERNS: readonly RegExp[] = [
+  ...EVENT_HANDLER_STRIP_PATTERNS,
+  ...DANGEROUS_ATTRIBUTE_STRIP_PATTERNS,
+  ...JAVASCRIPT_URL_STRIP_PATTERNS,
+];
+
+export function stripDangerousAttributes(html: string): string {
+  // Phase 1（on*）→ Phase 3（DANGEROUS_ATTRIBUTES = SSOT。command / commandfor / formaction / xlink:href など）
+  // → Phase 2（javascript: URL）。DOMPurify を通さない経路でも、FORBID_ATTR と同じ集合を値ごと除去する
+  return html.replace(OPENING_TAG_PATTERN, (tag) =>
+    replaceUntilStable(tag, ALL_ATTRIBUTE_STRIP_PATTERNS)
+  );
 }
 
 // =============================================

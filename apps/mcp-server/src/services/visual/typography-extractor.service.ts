@@ -227,15 +227,105 @@ const TYPE_SCALES: Array<{ name: string; ratio: number }> = [
 ];
 
 // Regex patterns
-const CSS_SELECTOR_BLOCK_PATTERN = /([^{]+)\{([^}]*)\}/g;
+/**
+ * ASCII の大文字だけを小文字にする（長さが変わらない）。`toLowerCase()` は "İ" (U+0130) を 2 文字にするため、
+ * 小文字の写しで探した位置が元の文字列とずれる（SEC 再監査 M-1）。
+ * Lowercase ASCII letters only, keeping the length: `toLowerCase()` turns "İ" (U+0130) into two
+ * UTF-16 units, so a position found in the lowercased copy would drift from the original (SEC re-audit M-1).
+ */
+function asciiLowerCase(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+/**
+ * `@font-face { ... }` の中身を線形に走査する（旧 `/@font-face\s*\{([^}]+)\}/gi` と同じ中身、`}` の無い
+ * 繰り返しでも O(n)。INV-NARRATIVE-CSS-TIME-BOUND-001）。
+ * Linear scan of `@font-face { ... }` bodies (same bodies as the former regex; O(n)).
+ */
+function* iterateFontFaceBlocks(css: string): Generator<string> {
+  const lower = asciiLowerCase(css);
+  let pos = 0;
+  while (pos < css.length) {
+    const at = lower.indexOf("@font-face", pos);
+    if (at < 0) return;
+    let j = at + "@font-face".length;
+    while (j < css.length && /\s/.test(css[j] as string)) j++;
+    if (css[j] !== "{") {
+      pos = at + 1;
+      continue;
+    }
+    const close = css.indexOf("}", j + 1);
+    if (close < 0) return;
+    if (close > j + 1) yield css.slice(j + 1, close);
+    pos = close + 1;
+  }
+}
+
+/**
+ * `<style ...> ... </style>` の中身を線形に走査する（旧 `/<style[^>]*>([\s\S]*?)<\/style>/gi` と同じ中身、
+ * 閉じの無い `<style` の繰り返しでも O(n)。INV-NARRATIVE-CSS-TIME-BOUND-001）。
+ * Linear scan of `<style ...>` bodies (same bodies as the former regex; O(n)).
+ */
+function* iterateStyleTagBodies(html: string): Generator<string> {
+  const lower = asciiLowerCase(html);
+  let pos = 0;
+  while (pos < html.length) {
+    const open = lower.indexOf("<style", pos);
+    if (open < 0) return;
+    const gt = lower.indexOf(">", open + 6);
+    if (gt < 0) return;
+    const close = lower.indexOf("</style>", gt + 1);
+    if (close < 0) return;
+    yield html.slice(gt + 1, close);
+    pos = close + "</style>".length;
+  }
+}
+
+/** `--font-*` の名前と値の上限付きパターン（宣言 1 つの先頭だけに当てる）/ Bounded `--font-*` pattern */
+const FONT_VARIABLE_DECLARATION = /^--(font-[a-zA-Z0-9-]{1,64})\s*:\s*([\s\S]{1,256})/i;
+
+/**
+ * ブロックの中の `--font-*: value` を宣言（`;` 区切り）ごとに読む（旧 global 正規表現の 2 乗時間を避ける）。
+ * Reads `--font-*: value` per declaration (split on `;`), avoiding the former global regex's quadratic time.
+ */
+function* iterateFontVariables(block: string): Generator<{ name: string; value: string }> {
+  for (const declaration of block.split(";")) {
+    const at = declaration.indexOf("--font-");
+    if (at < 0) continue;
+    const m = FONT_VARIABLE_DECLARATION.exec(declaration.slice(at, at + 400));
+    if (m?.[1] && m[2]) yield { name: m[1], value: m[2] };
+  }
+}
+
+/** 宣言の値として読む最大長（clamp などの正規表現に渡す前に切る）/ Max declaration value length */
+const DECLARATION_VALUE_MAX_CHARS = 256;
+
+/**
+ * `selector { block }` を線形に走査する。旧 `/([^{]+)\{([^}]*)\}/g` と同じ組を返すが、`{` の無い長い
+ * 入力でも O(n)（正規表現の 2 乗時間を避ける、INV-NARRATIVE-CSS-TIME-BOUND-001）。
+ * Linear scan of `selector { block }` pairs (same pairs as the former `/([^{]+)\{([^}]*)\}/g`, but O(n)
+ * on long input without `{`; INV-NARRATIVE-CSS-TIME-BOUND-001).
+ */
+function* iterateCssBlocks(css: string): Generator<{ selector: string; block: string }> {
+  let pos = 0;
+  while (pos < css.length) {
+    const open = css.indexOf("{", pos);
+    if (open < 0) return;
+    if (open === pos) {
+      pos = open + 1;
+      continue;
+    }
+    const close = css.indexOf("}", open + 1);
+    if (close < 0) return;
+    yield { selector: css.slice(pos, open), block: css.slice(open + 1, close) };
+    pos = close + 1;
+  }
+}
 const CLAMP_PATTERN = /clamp\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/;
-const FONT_FACE_PATTERN = /@font-face\s*\{([^}]+)\}/gi;
 const FONT_WEIGHT_RANGE_PATTERN = /font-weight\s*:\s*(\d+)\s+(\d+)/;
-const STYLE_TAG_PATTERN = /<style[^>]*>([\s\S]*?)<\/style>/gi;
 const INLINE_STYLE_PATTERN = /style\s*=\s*["']([^"']+)["']/gi;
 const GOOGLE_FONTS_LINK_PATTERN = /fonts\.googleapis\.com\/css2?\?family=([^"&]+)/gi;
 // CSS variable pattern for font definitions (--font-*: 'FontName', fallbacks)
-const CSS_FONT_VARIABLE_PATTERN = /--(font-[a-zA-Z0-9-]+)\s*:\s*([^;]+)/gi;
 
 /**
  * Parse font family string to extract primary and fallbacks
@@ -379,12 +469,7 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
     let fontWeightRange: FontWeightRange | undefined;
 
     // Extract @font-face for variable fonts
-    const fontFaceRegex = new RegExp(FONT_FACE_PATTERN.source, "gi");
-    let fontFaceMatch;
-
-    while ((fontFaceMatch = fontFaceRegex.exec(css)) !== null) {
-      const block = fontFaceMatch[1] ?? "";
-
+    for (const block of iterateFontFaceBlocks(css)) {
       // Get font family name
       const familyMatch = block.match(/font-family\s*:\s*['"]?([^'";]+)/i);
       const fontName = familyMatch?.[1]?.trim();
@@ -403,21 +488,16 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
     }
 
     // Extract CSS blocks
-    const selectorBlockRegex = new RegExp(CSS_SELECTOR_BLOCK_PATTERN.source, "g");
-    let blockMatch;
-
-    while ((blockMatch = selectorBlockRegex.exec(css)) !== null) {
-      const selector = blockMatch[1]?.trim() ?? "";
-      const block = blockMatch[2] ?? "";
+    for (const blockMatch of iterateCssBlocks(css)) {
+      const selector = blockMatch.selector.trim();
+      const block = blockMatch.block;
 
       const style: TypographyStyle = { selector };
 
       // Extract font-family from CSS custom properties (e.g., --font-sans: 'Inter', sans-serif)
       // This handles :root { --font-sans: 'Inter', system-ui, sans-serif; }
-      const fontVariableRegex = new RegExp(CSS_FONT_VARIABLE_PATTERN.source, "gi");
-      let fontVarMatch;
-      while ((fontVarMatch = fontVariableRegex.exec(block)) !== null) {
-        const varValue = fontVarMatch[2]?.trim();
+      for (const fontVarMatch of iterateFontVariables(block)) {
+        const varValue = fontVarMatch.value.trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
         if (varValue) {
           const parsed = parseFontFamily(varValue);
           const fontFamily: FontFamily = {
@@ -441,7 +521,7 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
       // Extract font-family
       const fontFamilyMatch = block.match(/font-family\s*:\s*([^;]+)/i);
       if (fontFamilyMatch?.[1]) {
-        const value = fontFamilyMatch[1].trim();
+        const value = fontFamilyMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
         style.fontFamily = value;
 
         const parsed = parseFontFamily(value);
@@ -465,7 +545,7 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
       // Extract font-size
       const fontSizeMatch = block.match(/font-size\s*:\s*([^;]+)/i);
       if (fontSizeMatch?.[1]) {
-        const value = fontSizeMatch[1].trim();
+        const value = fontSizeMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
         style.fontSize = value;
 
         // Check for clamp()
@@ -506,19 +586,19 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
       // Extract font-weight
       const fontWeightMatch = block.match(/font-weight\s*:\s*([^;]+)/i);
       if (fontWeightMatch?.[1]) {
-        style.fontWeight = fontWeightMatch[1].trim();
+        style.fontWeight = fontWeightMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       // Extract line-height
       const lineHeightMatch = block.match(/line-height\s*:\s*([^;]+)/i);
       if (lineHeightMatch?.[1]) {
-        style.lineHeight = lineHeightMatch[1].trim();
+        style.lineHeight = lineHeightMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       // Extract letter-spacing
       const letterSpacingMatch = block.match(/letter-spacing\s*:\s*([^;]+)/i);
       if (letterSpacingMatch?.[1]) {
-        style.letterSpacing = letterSpacingMatch[1].trim();
+        style.letterSpacing = letterSpacingMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       // Only add to styles if we found any typography properties
@@ -582,12 +662,9 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
     const googleFontsWeights: Record<string, string[]> = {};
 
     // Extract CSS from <style> tags
-    const styleTagRegex = new RegExp(STYLE_TAG_PATTERN.source, "gi");
-    let styleMatch;
-
-    while ((styleMatch = styleTagRegex.exec(html)) !== null) {
-      if (styleMatch[1]) {
-        combinedCss += styleMatch[1] + "\n";
+    for (const body of iterateStyleTagBodies(html)) {
+      if (body) {
+        combinedCss += body + "\n";
       }
     }
 
@@ -602,22 +679,24 @@ class TypographyExtractorServiceImpl implements TypographyExtractorService {
 
       const fontFamilyMatch = styleValue.match(/font-family\s*:\s*([^;]+)/i);
       if (fontFamilyMatch?.[1]) {
-        inlineStyle.fontFamily = fontFamilyMatch[1].trim();
+        inlineStyle.fontFamily = fontFamilyMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       const fontSizeMatch = styleValue.match(/font-size\s*:\s*([^;]+)/i);
       if (fontSizeMatch?.[1]) {
-        inlineStyle.fontSize = fontSizeMatch[1].trim();
+        inlineStyle.fontSize = fontSizeMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       const lineHeightMatch = styleValue.match(/line-height\s*:\s*([^;]+)/i);
       if (lineHeightMatch?.[1]) {
-        inlineStyle.lineHeight = lineHeightMatch[1].trim();
+        inlineStyle.lineHeight = lineHeightMatch[1].trim().slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       const letterSpacingMatch = styleValue.match(/letter-spacing\s*:\s*([^;]+)/i);
       if (letterSpacingMatch?.[1]) {
-        inlineStyle.letterSpacing = letterSpacingMatch[1].trim();
+        inlineStyle.letterSpacing = letterSpacingMatch[1]
+          .trim()
+          .slice(0, DECLARATION_VALUE_MAX_CHARS);
       }
 
       if (Object.keys(inlineStyle).length > 0) {

@@ -15,6 +15,12 @@
  * @module tools/page/handlers/retry-strategy
  */
 
+import { isBrowserSandboxUnavailableError } from "../../../utils/browser-sandbox";
+import {
+  isBrowserVramCapError,
+  isContextLeaseTimeoutError,
+} from "../../../utils/browser-lease-error";
+
 /**
  * リトライ戦略の設定インターフェース
  */
@@ -203,6 +209,18 @@ export function shouldRetry(
   currentAttempt: number,
   config: RetryStrategyConfig
 ): boolean {
+  // sandbox を起動できない host は、同じ host での再試行では成功しない（固定文言のまま即失敗させる）
+  // A host that cannot start the sandbox cannot succeed on a retry either (fail at once, fixed message)
+  if (isBrowserSandboxUnavailableError(error)) {
+    return false;
+  }
+
+  // 貸し出しの timeout（待ちは既に SHARED_BROWSER_LEASE_WAIT_MS 使った）と VRAM の hard cap は再試行で悪化する
+  // A lease timeout (the wait was already spent) and a VRAM hard cap only get worse on a retry
+  if (isContextLeaseTimeoutError(error) || isBrowserVramCapError(error)) {
+    return false;
+  }
+
   // 自動リトライが無効
   if (!config.autoRetry) {
     return false;

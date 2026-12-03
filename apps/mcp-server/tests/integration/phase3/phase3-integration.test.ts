@@ -150,7 +150,7 @@ function createMockQueue(): {
   add: Mock;
   close: Mock;
   getJob: Mock;
-  getWaitingCount: Mock;
+  getJobCountByTypes: Mock;
   getActiveCount: Mock;
   getCompletedCount: Mock;
   getFailedCount: Mock;
@@ -160,7 +160,7 @@ function createMockQueue(): {
     add: vi.fn(),
     close: vi.fn(),
     getJob: vi.fn(),
-    getWaitingCount: vi.fn().mockResolvedValue(0),
+    getJobCountByTypes: vi.fn().mockResolvedValue(0),
     getActiveCount: vi.fn().mockResolvedValue(0),
     getCompletedCount: vi.fn().mockResolvedValue(0),
     getFailedCount: vi.fn().mockResolvedValue(0),

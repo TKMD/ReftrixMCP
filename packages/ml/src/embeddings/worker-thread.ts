@@ -74,6 +74,37 @@ function normalizeVector(vector: number[]): number[] {
   return vector.map((val) => val / norm);
 }
 
+/**
+ * Create the pipeline with the resolved device. If CUDA/GPU init fails (e.g. library not found),
+ * retry with CPU. 解決済みデバイスで pipeline を作る。GPU 初期化に失敗したら CPU で再試行する。
+ */
+async function createPipelineWithCpuFallback(effectiveDevice: ExecutionProvider): Promise<void> {
+  const { pipeline: createPipeline } = await import("@huggingface/transformers");
+  try {
+    pipeline = (await createPipeline("feature-extraction", config.modelId, {
+      dtype: config.dtype as "fp32",
+      device: effectiveDevice as "cpu",
+    })) as unknown as DisposablePipeline;
+  } catch (deviceError) {
+    if (effectiveDevice === "cpu") {
+      throw deviceError;
+    }
+    // CUDA/GPU init failed — fallback to CPU
+    const deviceErrorMsg = deviceError instanceof Error ? deviceError.message : String(deviceError);
+    console.warn(
+      "[EmbeddingWorker] %s pipeline creation failed, falling back to CPU: %s",
+      effectiveDevice,
+      deviceErrorMsg
+    );
+    resolvedProvider = "cpu";
+
+    pipeline = (await createPipeline("feature-extraction", config.modelId, {
+      dtype: config.dtype as "fp32",
+      device: "cpu",
+    })) as unknown as DisposablePipeline;
+  }
+}
+
 async function initializePipeline(): Promise<void> {
   if (pipeline) return;
   if (initPromise) return initPromise;
@@ -116,35 +147,7 @@ async function initializePipeline(): Promise<void> {
         recycleThreshold: config.pipelineRecycleThreshold,
       });
 
-      const { pipeline: createPipeline } = await import("@huggingface/transformers");
-
-      // Attempt to create pipeline with the resolved device.
-      // If CUDA init fails (e.g. library not found), catch and retry with CPU.
-      try {
-        pipeline = (await createPipeline("feature-extraction", config.modelId, {
-          dtype: config.dtype as "fp32",
-          device: effectiveDevice as "cpu",
-        })) as unknown as DisposablePipeline;
-      } catch (deviceError) {
-        if (effectiveDevice !== "cpu") {
-          // CUDA/GPU init failed — fallback to CPU
-          const deviceErrorMsg =
-            deviceError instanceof Error ? deviceError.message : String(deviceError);
-          console.warn(
-            "[EmbeddingWorker] %s pipeline creation failed, falling back to CPU: %s",
-            effectiveDevice,
-            deviceErrorMsg
-          );
-          resolvedProvider = "cpu";
-
-          pipeline = (await createPipeline("feature-extraction", config.modelId, {
-            dtype: config.dtype as "fp32",
-            device: "cpu",
-          })) as unknown as DisposablePipeline;
-        } else {
-          throw deviceError;
-        }
-      }
+      await createPipelineWithCpuFallback(effectiveDevice);
 
       // eslint-disable-next-line no-console
       console.error("[EmbeddingWorker] ONNX pipeline ready (provider: %s)", resolvedProvider);
@@ -295,6 +298,64 @@ function sendError(requestId: string, originalType: WorkerMessage["type"], error
   parentPort?.postMessage(response);
 }
 
+async function handleSwitchProvider(
+  message: Extract<WorkerMessage, { type: "switch-provider" }>
+): Promise<void> {
+  const targetProvider = message.provider;
+
+  // If switching to CUDA, verify availability first. Mirror the init-time
+  // AND gate (line ~88): CUDA may proceed only if BOTH the EP .so is present
+  // AND LD_LIBRARY_PATH was set at the OS level. Gating on
+  // verifyCudaAvailability ALONE (the pre-fix gap, UB-6) would let a host
+  // with the EP .so but unset LD_LIBRARY_PATH pass device:"cuda" through →
+  // dlopen raw throw. canSwitchToCuda ANDs both checks (init parity).
+  if (targetProvider === "cuda") {
+    const canUseCuda = canSwitchToCuda(
+      () => verifyCudaAvailability("EmbeddingWorker"),
+      isLdLibraryPathSetAtOsLevel
+    );
+    if (!canUseCuda) {
+      // Cannot switch to CUDA — respond with current (cpu) provider
+      sendResponse({
+        type: "switch-provider",
+        requestId: message.requestId,
+        success: true,
+        provider: "cpu",
+      });
+      return;
+    }
+  }
+
+  // Dispose current pipeline before switching
+  await disposePipeline();
+
+  // Update provider and config — mark as explicitly set so
+  // initializePipeline() won't override via detectExecutionProvider()
+  resolvedProvider = targetProvider;
+  providerExplicitlySet = true;
+  config = { ...config, device: targetProvider };
+
+  // eslint-disable-next-line no-console
+  console.error("[EmbeddingWorker] Switched provider to:", resolvedProvider);
+
+  sendResponse({
+    type: "switch-provider",
+    requestId: message.requestId,
+    success: true,
+    provider: resolvedProvider,
+  });
+}
+
+function rejectUnknownMessage(message: unknown): void {
+  // SEC-M2: Reject unknown message types for defense-in-depth
+  const unknownType = (message as Record<string, unknown>).type ?? "unknown";
+  sendError(
+    ((message as Record<string, unknown>).requestId as string) ?? "unknown",
+    unknownType as WorkerMessage["type"],
+    new Error(`Unknown worker message type: ${String(unknownType)}`)
+  );
+}
+
 async function handleMessage(message: WorkerMessage): Promise<void> {
   switch (message.type) {
     case "init": {
@@ -360,49 +421,7 @@ async function handleMessage(message: WorkerMessage): Promise<void> {
     }
 
     case "switch-provider": {
-      const targetProvider = message.provider;
-
-      // If switching to CUDA, verify availability first. Mirror the init-time
-      // AND gate (line ~88): CUDA may proceed only if BOTH the EP .so is present
-      // AND LD_LIBRARY_PATH was set at the OS level. Gating on
-      // verifyCudaAvailability ALONE (the pre-fix gap, UB-6) would let a host
-      // with the EP .so but unset LD_LIBRARY_PATH pass device:"cuda" through →
-      // dlopen raw throw. canSwitchToCuda ANDs both checks (init parity).
-      if (targetProvider === "cuda") {
-        const canUseCuda = canSwitchToCuda(
-          () => verifyCudaAvailability("EmbeddingWorker"),
-          isLdLibraryPathSetAtOsLevel
-        );
-        if (!canUseCuda) {
-          // Cannot switch to CUDA — respond with current (cpu) provider
-          sendResponse({
-            type: "switch-provider",
-            requestId: message.requestId,
-            success: true,
-            provider: "cpu",
-          });
-          break;
-        }
-      }
-
-      // Dispose current pipeline before switching
-      await disposePipeline();
-
-      // Update provider and config — mark as explicitly set so
-      // initializePipeline() won't override via detectExecutionProvider()
-      resolvedProvider = targetProvider;
-      providerExplicitlySet = true;
-      config = { ...config, device: targetProvider };
-
-      // eslint-disable-next-line no-console
-      console.error("[EmbeddingWorker] Switched provider to:", resolvedProvider);
-
-      sendResponse({
-        type: "switch-provider",
-        requestId: message.requestId,
-        success: true,
-        provider: resolvedProvider,
-      });
+      await handleSwitchProvider(message);
       break;
     }
 
@@ -425,13 +444,7 @@ async function handleMessage(message: WorkerMessage): Promise<void> {
     }
 
     default: {
-      // SEC-M2: Reject unknown message types for defense-in-depth
-      const unknownType = (message as Record<string, unknown>).type ?? "unknown";
-      sendError(
-        ((message as Record<string, unknown>).requestId as string) ?? "unknown",
-        unknownType as WorkerMessage["type"],
-        new Error(`Unknown worker message type: ${String(unknownType)}`)
-      );
+      rejectUnknownMessage(message);
       break;
     }
   }

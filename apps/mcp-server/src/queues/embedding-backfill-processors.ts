@@ -829,6 +829,9 @@ class PartVisualProcessor implements BackfillCategoryProcessor {
       layoutResultJson: null,
       fallbackEnabled: true,
       recheckRobotsTxt: true,
+      // backfill は自分の動的 Fallback を回し切るので、作れなかった section に印を書く
+      // (markUnresolvedDynamicFallbackSections)。/ A backfill marks what its own dynamic fallback could not embed.
+      backfillTerminalMarkers: true,
       // backfill job data は respectRobotsTxt override を持たないため undefined を渡し、
       // env flag `REFTRIX_RESPECT_ROBOTS_TXT` (既定有効) に従う。backfill はデフォルトで
       // robots.txt を尊重する (FIND-RE-LCC-01 compliance default)。
@@ -1241,6 +1244,9 @@ class SectionVisualProcessor implements BackfillCategoryProcessor {
       layoutResultJson: null,
       fallbackEnabled: true,
       recheckRobotsTxt: true,
+      // backfill は自分の動的 Fallback を回し切るので、作れなかった section に印を書く
+      // (markUnresolvedDynamicFallbackSections)。/ A backfill marks what its own dynamic fallback could not embed.
+      backfillTerminalMarkers: true,
       // backfill job data は respectRobotsTxt override を持たないため undefined を渡し、
       // env flag `REFTRIX_RESPECT_ROBOTS_TXT` (既定有効) に従う (FIND-RE-LCC-01 default)。
       // The backfill job data carries no respectRobotsTxt override; pass undefined and follow

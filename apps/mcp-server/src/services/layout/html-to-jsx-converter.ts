@@ -21,6 +21,12 @@
 
 import { JSDOM } from "jsdom";
 import { mapStyleToTailwind } from "./style-to-tailwind-mapper";
+import {
+  escapeTemplateMarkup,
+  escapeRawTextStyle,
+  escapeTemplateTextNode,
+  toSafeStringLiteral,
+} from "./code-text-escape";
 
 // ==========================================================
 // 型定義
@@ -44,6 +50,13 @@ export interface HtmlToJsxOptions {
   removeProprietaryClasses?: boolean;
   /** 除去する独自クラス名のプレフィックスリスト（カスタム指定時） */
   proprietaryClassPrefixes?: string[];
+  /**
+   * 出力先（デフォルト: "jsx"）。"vue" / "svelte" / "astro" では `<style>` の本文を raw text として
+   * 出力する（JSX は本文の実体参照を復号するので "jsx" は実体参照のまま）。
+   * Output target (default "jsx"). For "vue" / "svelte" / "astro" the body of `<style>` is written as
+   * raw text (JSX decodes entities in text, so "jsx" keeps them).
+   */
+  templateTarget?: "jsx" | "vue" | "svelte" | "astro";
 }
 
 // ==========================================================
@@ -184,9 +197,90 @@ const DEFAULT_PROPRIETARY_CLASS_PREFIXES = [
   "has-",
 ];
 
+/**
+ * 属性名の allowlist（多重防御。取り込み時の DOMPurify に頼らない）
+ * Attribute-name allowlist (defence in depth; not relying on the DOMPurify run at ingest)
+ */
+const SAFE_ATTRIBUTE_NAME = /^[a-zA-Z][a-zA-Z0-9-]*$/;
+
+/**
+ * テンプレート言語の指令・イベント・生 HTML 注入になる属性名の接頭辞 / 名前
+ * Prefixes and names that are template directives, event handlers or raw-HTML injection
+ * (`:` `@` `set:` `client:` are already refused by the name pattern; listed in the tests)
+ */
+const BLOCKED_ATTRIBUTE_PREFIXES = ["on", "v-", "dangerously"];
+const BLOCKED_ATTRIBUTE_NAMES = new Set(["srcdoc"]);
+
+/** URL を持つ属性 / Attributes that hold a URL */
+const URL_ATTRIBUTES = new Set([
+  "href",
+  "src",
+  "srcset",
+  "action",
+  "formaction",
+  "poster",
+  "cite",
+  "background",
+  "ping",
+  "longdesc",
+  "manifest",
+  "codebase",
+  "icon",
+]);
+
+/** 許す URL スキーム / Allowed URL schemes (no scheme = relative, `#`, `?`, `//`) */
+const ALLOWED_URL_SCHEMES = new Set(["http", "https", "mailto", "tel"]);
+
 // ==========================================================
 // ヘルパー関数
 // ==========================================================
+
+/**
+ * 属性名が allowlist に合うか / Whether an attribute name passes the allowlist
+ */
+function isAllowedAttributeName(lowerName: string): boolean {
+  if (!SAFE_ATTRIBUTE_NAME.test(lowerName)) return false;
+  if (BLOCKED_ATTRIBUTE_NAMES.has(lowerName)) return false;
+  return !BLOCKED_ATTRIBUTE_PREFIXES.some((prefix) => lowerName.startsWith(prefix));
+}
+
+/**
+ * URL 1 つが許されるか。ブラウザと同じく空白・制御文字を無視してスキームを判定する
+ * （`java\tscript:` も `javascript:` と見なす）。スキームなしは相対 URL として許す。
+ * Whether one URL is allowed. Whitespace and control characters are ignored when reading the
+ * scheme, as browsers do (`java<TAB>script:` counts as `javascript:`); no scheme = relative.
+ */
+function compactUrl(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
+}
+
+function isAllowedUrl(value: string): boolean {
+  const compact = compactUrl(value);
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(compact);
+  if (!match) return true;
+  return ALLOWED_URL_SCHEMES.has((match[1] as string).toLowerCase());
+}
+
+/**
+ * URL 属性の値が許されるか（srcset は候補ごとに検査する）
+ * Whether a URL attribute value is allowed (each srcset candidate is checked)
+ */
+function isAllowedUrlAttributeValue(lowerName: string, value: string): boolean {
+  // フォームの送信先はページの外に出さない（スキームなし、`//` や `/\` で始まらない相対 URL だけ）
+  // A form target must stay on the page (only a relative URL: no scheme, no `//` or `/\` start)
+  if (lowerName === "action" || lowerName === "formaction") {
+    return !/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[\\/]{2})/.test(compactUrl(value));
+  }
+  if (lowerName === "srcset") {
+    return value
+      .split(",")
+      .map((candidate) => candidate.trim().split(/\s+/)[0] ?? "")
+      .filter((url) => url !== "")
+      .every(isAllowedUrl);
+  }
+  return isAllowedUrl(value);
+}
 
 /**
  * 独自クラス名を除去する
@@ -250,6 +344,10 @@ function parseStyleString(styleString: string): Record<string, string> {
 
     if (!property || !value) continue;
 
+    // CSS のプロパティ名の形だけ受ける（式や属性に化ける文字を含むものは捨てる）
+    // Accept only CSS property-name shapes (names with characters that become expressions or attributes are dropped)
+    if (!/^-?[A-Za-z][A-Za-z0-9-]*$/.test(property)) continue;
+
     const camelCaseProperty = cssPropertyToCamelCase(property);
     styles[camelCaseProperty] = value;
   }
@@ -259,29 +357,21 @@ function parseStyleString(styleString: string): Record<string, string> {
 
 /**
  * スタイルオブジェクトをJSX形式の文字列に変換
+ *
+ * キーは CSS のプロパティ名の形のものだけ（それ以外は捨てる）、値は文字列リテラルにする。
+ * 値の `<` `>` `&` `{` `}` と、引用符を含むときの空白は \u エスケープにして、react 以外の
+ * テンプレート（Vue / Svelte / Astro）で属性やタグ・式に化けないようにする。
+ * Keys must look like CSS property names (others are dropped) and values become string
+ * literals; `< > & { }` and, when quotes are present, whitespace are \u-escaped so Vue / Svelte /
+ * Astro templates cannot read them as attributes, tags or expressions.
  */
 function stylesToJsxString(styles: Record<string, string>): string {
-  if (Object.keys(styles).length === 0) {
-    return "";
-  }
-
-  // SEC: replaceAllで全シングルクォートを確実にエスケープ（CodeQL js/incomplete-multi-character-sanitization 対策）
   const styleEntries = Object.entries(styles)
-    .map(([key, val]) => {
-      let escaped = val.replaceAll("'", "\\'");
-      // SEC: do...whileループでネストされたクォート断片を完全除去
-      {
-        let prev;
-        do {
-          prev = escaped;
-          escaped = escaped.replaceAll("'", "\\'");
-        } while (prev !== escaped);
-      }
-      return `${key}: '${escaped}'`;
-    })
+    .filter(([key]) => /^[A-Za-z][A-Za-z0-9]*$/.test(key))
+    .map(([key, val]) => `${key}: ${toSafeStringLiteral(val)}`)
     .join(", ");
 
-  return `style={{${styleEntries}}}`;
+  return styleEntries === "" ? "" : `style={{${styleEntries}}}`;
 }
 
 /**
@@ -360,11 +450,137 @@ function convertAttributeName(name: string, tagName: string): string | null {
 }
 
 /**
+ * 要素ごと捨てるか。script に加え、SVG のアニメーション（href を javascript: に変える animate / set）、
+ * base（相対 URL の基準を変える）、meta の http-equiv（refresh による遷移）。
+ * Whether the whole element is dropped: script, SVG animation (animate / set rewrite href to
+ * javascript:), base (changes what relative URLs resolve to) and meta http-equiv (refresh redirects).
+ */
+const DROPPED_ELEMENTS = new Set([
+  "script",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "set",
+  "base",
+]);
+
+function isDroppedElement(element: Element, tagName: string): boolean {
+  return (
+    DROPPED_ELEMENTS.has(tagName) || (tagName === "meta" && element.hasAttribute("http-equiv"))
+  );
+}
+
+/**
+ * ページ由来の `<style>` の追加属性。Astro では `is:inline` を付け、hoist・scope・Vite の CSS 処理
+ * （`@import` の解決、`lang` によるプリプロセッサ）を通さない。
+ * Extra attributes for a page-derived `<style>`: in Astro `is:inline` keeps it out of hoisting,
+ * scoping and Vite's CSS processing (`@import` resolution, `lang` preprocessors).
+ */
+function styleElementExtraAttrs(tagName: string, options: HtmlToJsxOptions): string[] {
+  return tagName === "style" && options.templateTarget === "astro" ? ["is:inline"] : [];
+}
+
+/**
+ * `<style>` の `lang` / `type` は CSS の処理系を選べてしまうので捨てる
+ * `lang` / `type` on `<style>` can pick a CSS processor, so they are dropped
+ */
+function isDroppedStyleAttribute(lowerName: string, tagName: string): boolean {
+  return tagName === "style" && (lowerName === "lang" || lowerName === "type");
+}
+
+/**
+ * 属性が allowlist に合うか（名前、URL 属性は値も）
+ * Whether an attribute passes the allowlist (the name, and the value for URL attributes)
+ */
+function isAttributeAllowed(lowerName: string, value: string, tagName: string): boolean {
+  if (!isAllowedAttributeName(lowerName)) return false;
+  if (isDroppedStyleAttribute(lowerName, tagName.toLowerCase())) return false;
+  // URL 属性は http / https / 相対 / # / mailto / tel だけ（`object` の data も URL）
+  const isUrlAttribute =
+    URL_ATTRIBUTES.has(lowerName) || (lowerName === "data" && tagName.toLowerCase() === "object");
+  return !isUrlAttribute || isAllowedUrlAttributeValue(lowerName, value);
+}
+
+/**
+ * class 属性を className 属性に変換する（空文字なら属性なし）
+ * Converts a class attribute to className (empty string = no attribute)
+ */
+function convertClassAttribute(value: string, options: HtmlToJsxOptions): string {
+  // useTailwindの場合は後で処理するので空を返す
+  if (options.useTailwind) {
+    return "";
+  }
+  // 空の属性を除去するオプション
+  if (options.removeEmptyAttributes && value === "") {
+    return "";
+  }
+  // 独自クラス名の除去（removeProprietaryClasses オプションが有効な場合）
+  // useTailwind=falseでも独自クラスを除去できるようにする
+  if (options.removeProprietaryClasses) {
+    const prefixes = options.proprietaryClassPrefixes ?? DEFAULT_PROPRIETARY_CLASS_PREFIXES;
+    const filteredClasses = removeProprietaryClasses(value, prefixes);
+    if (filteredClasses.length === 0) {
+      // すべてのクラスが除去された場合、className属性自体を削除
+      return "";
+    }
+    return `className="${escapeTemplateMarkup(filteredClasses.join(" "))}"`;
+  }
+  return `className="${escapeTemplateMarkup(value)}"`;
+}
+
+/**
+ * 本文を raw text で出してよい `<style>` か。Vue / Svelte / Astro の出力で、次のすべてを満たすときだけ:
+ * (a) XHTML 名前空間の要素、(b) 祖先に svg / math が無い（Vue は `<svg><foreignObject><style>` も
+ * XML として読む）、(c) 子がすべて text node。それ以外（SVG / MathML の `<style>` は普通の要素で、
+ * 実体参照が復号され子タグも解析される）は通常のエスケープにする。
+ * Whether a `<style>` body may be written as raw text: only for Vue / Svelte / Astro output and
+ * when (a) the element is in the XHTML namespace, (b) no ancestor is svg / math (Vue reads
+ * `<svg><foreignObject><style>` as XML too) and (c) every child is a text node. Otherwise (an SVG /
+ * MathML `<style>` is an ordinary element: entities are decoded and child tags parsed) the normal
+ * escaping applies.
+ */
+function isRawTextStyle(element: Element, options: HtmlToJsxOptions): boolean {
+  if (!options.templateTarget || options.templateTarget === "jsx") return false;
+  if (element.tagName.toLowerCase() !== "style") return false;
+  if (element.namespaceURI !== "http://www.w3.org/1999/xhtml") return false;
+  if (element.closest("svg, math")) return false;
+  return Array.from(element.childNodes).every((child) => child.nodeType === 3);
+}
+
+/**
+ * テキストノードを出力する。Vue / Svelte / Astro の `<style>` の本文は raw text で、実体参照にせず
+ * `</style` だけ無害化する。それ以外は復号済みの `<` `{` が markup / 式にならないよう実体参照にする。
+ * Text node output. The body of `<style>` is raw text in Vue / Svelte / Astro (no entities, only
+ * `</style` is neutralised); other text is entity-escaped so a decoded `<` / `{` cannot become
+ * markup or an expression.
+ */
+function textNodeToCode(node: Node, options: HtmlToJsxOptions): string {
+  const parent = node.parentNode as Element | null;
+  if (parent && isRawTextStyle(parent, options)) {
+    // 子がすべて text node のときだけ。つないだ本文に対して 1 回だけ無害化する
+    const body = parent.textContent || "";
+    if (parent.firstChild !== node || (!options.pretty && body.trim() === "")) return "";
+    return escapeRawTextStyle(body);
+  }
+  const text = node.textContent || "";
+  // 空白のみのテキストノードは除去（prettyモードでない場合）
+  if (!options.pretty && text.trim() === "") {
+    return "";
+  }
+  return escapeTemplateTextNode(text);
+}
+
+/**
  * 属性をJSX形式に変換（style, class属性は除外）
  */
 function convertAttributeToJsx(attr: Attr, tagName: string, options: HtmlToJsxOptions): string {
   const name = attr.name.toLowerCase();
   const value = attr.value;
+
+  // 属性名と URL の allowlist（style / class も含めて通す）
+  if (!isAttributeAllowed(name, value, tagName)) {
+    return "";
+  }
 
   // style属性は別処理（useTailwind対応のため）
   if (name === "style") {
@@ -378,26 +594,7 @@ function convertAttributeToJsx(attr: Attr, tagName: string, options: HtmlToJsxOp
 
   // class属性も別処理（useTailwind対応またはremoveProprietaryClasses対応のため）
   if (name === "class") {
-    // useTailwindの場合は後で処理するので空を返す
-    if (options.useTailwind) {
-      return "";
-    }
-    // 空の属性を除去するオプション
-    if (options.removeEmptyAttributes && value === "") {
-      return "";
-    }
-    // 独自クラス名の除去（removeProprietaryClasses オプションが有効な場合）
-    // useTailwind=falseでも独自クラスを除去できるようにする
-    if (options.removeProprietaryClasses) {
-      const prefixes = options.proprietaryClassPrefixes ?? DEFAULT_PROPRIETARY_CLASS_PREFIXES;
-      const filteredClasses = removeProprietaryClasses(value, prefixes);
-      if (filteredClasses.length === 0) {
-        // すべてのクラスが除去された場合、className属性自体を削除
-        return "";
-      }
-      return `className="${filteredClasses.join(" ")}"`;
-    }
-    return `className="${value}"`;
+    return convertClassAttribute(value, options);
   }
 
   // 属性名を変換
@@ -425,7 +622,7 @@ function convertAttributeToJsx(attr: Attr, tagName: string, options: HtmlToJsxOp
   }
 
   // 通常の属性
-  return `${jsxName}="${value}"`;
+  return `${jsxName}="${escapeTemplateMarkup(value)}"`;
 }
 
 /**
@@ -438,12 +635,7 @@ function nodeToJsx(node: Node, options: HtmlToJsxOptions, indent: string = ""): 
   // テキストノード
   if (node.nodeType === 3) {
     // Node.TEXT_NODE
-    const text = node.textContent || "";
-    // 空白のみのテキストノードは除去（prettyモードでない場合）
-    if (!options.pretty && text.trim() === "") {
-      return "";
-    }
-    return text;
+    return textNodeToCode(node, options);
   }
 
   // コメントノード
@@ -461,8 +653,8 @@ function nodeToJsx(node: Node, options: HtmlToJsxOptions, indent: string = ""): 
     const element = node as Element;
     const tagName = element.tagName.toLowerCase();
 
-    // scriptタグは除去
-    if (tagName === "script") {
+    // script などは要素ごと除去
+    if (isDroppedElement(element, tagName)) {
       return "";
     }
 
@@ -490,7 +682,7 @@ function nodeToJsx(node: Node, options: HtmlToJsxOptions, indent: string = ""): 
       const allClasses = [...existingClasses, ...tailwindClasses];
 
       if (allClasses.length > 0) {
-        attrs.push(`className="${allClasses.join(" ")}"`);
+        attrs.push(`className="${escapeTemplateMarkup(allClasses.join(" "))}"`);
       }
 
       // 残りのstyleがある場合のみ追加
@@ -506,6 +698,8 @@ function nodeToJsx(node: Node, options: HtmlToJsxOptions, indent: string = ""): 
         attrs.push(jsxAttr);
       }
     }
+
+    attrs.push(...styleElementExtraAttrs(tagName, options));
 
     const attrString = attrs.length > 0 ? " " + attrs.join(" ") : "";
 

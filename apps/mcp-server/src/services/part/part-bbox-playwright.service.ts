@@ -27,6 +27,7 @@
  * @module services/part/part-bbox-playwright.service
  */
 
+import { newLeasedContext } from "../shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Browser, BrowserContext, Page } from "playwright";
 import type { PrismaClient, Prisma } from "@prisma/client";
@@ -437,12 +438,7 @@ export async function resolvePartBoundingBoxes(
     } else {
       browser = await launchChromium({
         headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-        ],
+        args: ["--disable-dev-shm-usage", "--disable-gpu"],
       });
     }
 
@@ -451,7 +447,7 @@ export async function resolvePartBoundingBoxes(
       height: viewportHeight ?? DEFAULT_VIEWPORT.height,
     };
 
-    context = await browser.newContext({
+    context = await newLeasedContext(browser, {
       viewport,
       // PR-C4 D2: honest declared-bot UA に統一 (SSOT `ROBOTS_TXT.USER_AGENT` 参照、
       // hardcode 禁止)。Chrome-spoof UA を除去し ingest path (`ROBOTS_TXT.USER_AGENT`、
@@ -852,6 +848,12 @@ export async function runBboxPageEvaluate(
       // `container` MUST stay single-assignment: the non-null narrowing propagates
       // into the nested `[selector].map(...)` closure only with no reassignment.
       if (!part.sectionSelector) return null;
+      // 帯の selector（`::band(n)`、ADR-0056 Amendment 6）は根の全体を指すので引き直さない。
+      // 正規表現は section-band-selector.ts の BAND_SELECTOR_PATTERN と同じ（import できないので重複、
+      // 一致はテストで固定）/ A band selector would resolve the whole root: no re-query. The regex
+      // equals BAND_SELECTOR_PATTERN in section-band-selector.ts (repeated: no imports in evaluate;
+      // a test pins the match).
+      if (/::band\(\d+\)$/.test(part.sectionSelector)) return null;
       let container: Element | null;
       try {
         container = document.querySelector(part.sectionSelector);
@@ -882,7 +884,25 @@ export async function runBboxPageEvaluate(
               // === finalize: clamp-edge honest-skip ===
               // absoluteY < sectionStartY だと stored y が 0 にクランプ → crop 絶対 y =
               // 0 + sectionStartY = garbage ゆえ null (honest-skip)。
-              const absoluteY = rect.top + window.scrollY;
+              // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+              // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+              const [, scrollY] = [
+                window.scrollX,
+                window.scrollY,
+                window.innerWidth,
+                window.innerHeight,
+              ].map((v, i) => {
+                const se = document.scrollingElement;
+                if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+                if (typeof v === "number") return v;
+                const root = document.documentElement;
+                return (
+                  Number(
+                    [root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]
+                  ) || 0
+                );
+              }) as [number, number, number, number];
+              const absoluteY = rect.top + scrollY;
               if (absoluteY < part.sectionStartY) return null; // (C) honest-skip garbage crop
               matched.add(el); // clamp 判定後に add (shared `matched` Set 共有)
               // Computed styles, read and cut in the browser so a page cannot hand back an

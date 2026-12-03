@@ -23,15 +23,20 @@
  *   `dispatchLoserPath` and resolve to one of `reused_active` /
  *   `enqueued_retry` / `limbo_forced` based on the incumbent job state.
  *
- * - **Layer 2 — post-add `job.timestamp` delta check** (stale retention closure):
- *   `queue.add` 勝者が既存 terminal job (completed / failed) の返却を受けた場合
- *   (`job.timestamp < Date.now() - 100ms`)、`handleProbeTerminal` →
- *   `handleCollisionEnqueue` 経由で retry jobId を生成して re-enqueue する。
- *   Post-add timestamp check routes stale `completed` / `failed` retained jobs
- *   through the retry enqueue path.
+ * - **Layer 2 — pre-add incumbent probe** (stale retention closure):
+ *   claim の勝者も `queue.add` の前に `queue.getJob(jobId)` で既存 job を確かめ、
+ *   敗者と同じく状態で振り分ける（completed / failed → retry、待機中 → 再利用）。
+ *   BullMQ の `queue.add` は既存 jobId でも timestamp = 今の Job を返すため、
+ *   add の後の timestamp では検出できない（2026-11-09 改訂）。retry は元 job ごとに
+ *   pointer（`reftrix:<ns>:retryof:<jobId>`）で 1 つにまとめる。
+ *   The claim winner also probes `queue.getJob(jobId)` before `queue.add` and
+ *   routes an incumbent by state (completed / failed → retry, pending → reuse).
+ *   BullMQ returns a Job with timestamp = now even for an existing jobId, so a
+ *   post-add timestamp cannot detect it (revised 2026-11-09). Retries are
+ *   collapsed to one per original job via a pointer key.
  *
  * 5 sub-handler (UP-2 binding, CC ≤ 6 each, dispatcher CC ≤ 6):
- *   - `handleAtomicAdd`       — claim winner → `queue.add`
+ *   - `handleAtomicAdd`       — claim winner → probe incumbent, else `queue.add`
  *   - `handleProbeActive`     — existing active / waiting / delayed → trust
  *   - `handleProbeTerminal`   — existing completed / failed → retry
  *   - `handleCollisionEnqueue` — retry jobId 生成 + `queue.add` + audit emit
@@ -198,15 +203,6 @@ export interface EnqueueWithCollisionGuardOptions<TData, TResult> {
 const CLAIM_TTL_MS = 5_000;
 
 /**
- * `job.timestamp` が "now" より 100ms 以上古ければ terminal retained job と
- * 判定する (Plan v1.2 §3.1.2 Layer 2 binding)。
- *
- * A `job.timestamp` older than "now − 100ms" signals a terminal retained job
- * (per Plan v1.2 §3.1.2 Layer 2 binding).
- */
-const STALE_JOB_TIMESTAMP_THRESHOLD_MS = 100;
-
-/**
  * Atomic `SETNX + PEXPIRE` Lua script. WorkerActiveLockService
  * `RELEASE_LUA` と同じ pattern を流用した atomic claim.
  *
@@ -364,9 +360,27 @@ async function dispatchLoserPath<TData, TResult>(
     return handleFailOpen(options, new Error("claim_expired"));
   }
 
-  const state = (await existing.getState()) as CollisionJobState | "unknown";
+  return await dispatchIncumbent(existing, options);
+}
+
+/**
+ * 既存 job を状態で振り分ける (claim の勝者・敗者で共通)。
+ * Dispatch an incumbent job by state (shared by claim winner and loser).
+ */
+async function dispatchIncumbent<TData, TResult>(
+  existing: Job<TData, TResult>,
+  options: EnqueueWithCollisionGuardOptions<TData, TResult>
+): Promise<EnqueueResult> {
+  const { jobId } = options;
+  const state = (await existing.getState()) as CollisionJobState | "prioritized" | "unknown";
   if (state === "active" || state === "waiting" || state === "delayed") {
     return handleProbeActive(existing, state);
+  }
+  // BullMQ 5 reports a waiting job that has a priority as "prioritized"
+  // (every page-analyze job). It is still waiting, so reuse it.
+  // priority 付きの待機中 job は "prioritized" と返る。待機中として再利用する。
+  if (state === "prioritized") {
+    return handleProbeActive(existing, "waiting");
   }
   if (state === "completed" || state === "failed") {
     return await handleProbeTerminal(existing, state, options);
@@ -396,28 +410,38 @@ async function dispatchLoserPath<TData, TResult>(
 // ============================================================================
 
 /**
- * `handleAtomicAdd` — claim 勝者の正常 path。
- * `queue.add` 直後に `job.timestamp` delta check (Layer 2, Plan §3.1.2) を行い
- * stale retention collision の場合は `handleProbeTerminal` に委譲する。
+ * `handleAtomicAdd` — claim 勝者の path。
+ * claim を持ったまま `queue.getJob` で同じ jobId の既存 job を確かめ、あれば
+ * loser path と同じ状態別の分岐 (`reused_active` / `enqueued_retry` /
+ * `limbo_forced`) に回す。無いときだけ `queue.add` する。
  *
- * Claim-winner happy path; post-add timestamp delta check (Layer 2) routes
- * stale retention hits through `handleProbeTerminal`.
+ * 以前は `queue.add` の戻り値の `job.timestamp` で既存 job を見分けていたが、
+ * BullMQ は jobId が既にあっても手元で作った Job (timestamp = 今) を返すため、
+ * 保持中の completed / failed job を検出できず、何も入れずに `enqueued_new`
+ * を返していた (2026-11-09 の検証で実 Redis で再現)。
+ *
+ * Claim-winner path. While holding the claim, probe `queue.getJob` for an
+ * incumbent with the same jobId and dispatch it like the loser path; only add
+ * when there is none. The former post-add `job.timestamp` check could never
+ * fire: BullMQ returns a locally built Job (timestamp = now) for an existing
+ * jobId, so retained terminal jobs were reported as `enqueued_new` while
+ * nothing was queued (reproduced against real Redis on 2026-11-09).
  */
 async function handleAtomicAdd<TData, TResult>(
   options: EnqueueWithCollisionGuardOptions<TData, TResult>
 ): Promise<EnqueueResult> {
   const { queue, queueName, jobId, data, jobOptions } = options;
-  const job = (await queue.add(queueName, data, { ...jobOptions, jobId })) as Job<TData, TResult>;
-
-  const jobTimestamp = typeof job.timestamp === "number" ? job.timestamp : Date.now();
-  if (jobTimestamp < Date.now() - STALE_JOB_TIMESTAMP_THRESHOLD_MS) {
-    // BullMQ returned the retained terminal job rather than a fresh insert.
-    const state = (await job.getState()) as CollisionJobState | "unknown";
-    if (state === "completed" || state === "failed") {
-      return await handleProbeTerminal(job, state, options);
+  const incumbent = (await queue.getJob(jobId)) as Job<TData, TResult> | undefined;
+  if (incumbent) {
+    const routed = await dispatchIncumbent(incumbent, options);
+    // "unknown" means the job vanished between getJob and getState (e.g.
+    // removeOnComplete count cap). We hold the claim, so add it (TDA L-1).
+    // getJob と getState の間に消えた。claim を持っているので add する。
+    if (routed.outcome !== "limbo_forced") {
+      return routed;
     }
-    // Fall through to "enqueued_new" — timestamp is stale but state is fresh.
   }
+  await queue.add(queueName, data, { ...jobOptions, jobId });
   return { outcome: "enqueued_new", jobId, collision: null };
 }
 
@@ -460,7 +484,17 @@ async function handleCollisionEnqueue<TData, TResult>(
   _originalJob: Job<TData, TResult>
 ): Promise<EnqueueResult> {
   const { queue, queueName, jobId, data, jobOptions, webPageId, auditEmitter } = options;
+  const probe = await findLiveRetry(options);
+  if (probe.kind === "live") {
+    return probe.result;
+  }
   const retryJobId = buildRetryJobId(jobId);
+  const owner = await claimRetryPointer(options, retryJobId, probe.seen);
+  if (owner !== retryJobId) {
+    // Another caller created the retry between our check and our claim.
+    // 確認と claim の間に別の呼び出しが retry を作った。それを再利用する。
+    return { outcome: "reused_active", jobId: owner, collision: "waiting" };
+  }
   await queue.add(queueName, data, { ...jobOptions, jobId: retryJobId });
 
   if (auditEmitter) {
@@ -545,6 +579,154 @@ async function handleFailOpen<TData, TResult>(
  *
  * `reftrix:<namespace>:jobclaim:<jobId>` 形式の Redis claim key を生成する。
  */
+/**
+ * The retry pointer lives at least as long as a retained failed job (7 days),
+ * so every re-submit while the original is retained finds the same retry.
+ * retry の pointer は failed job の保持期間（7 日）以上残す。
+ */
+const RETRY_POINTER_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/**
+ * Compare-and-set the retry pointer: set it to `newRetryJobId` when it is
+ * absent or still holds `seen` (a retry already found to be terminal or
+ * missing); otherwise return the id another caller just stored.
+ * pointer が無いか `seen`（終わった / 無い retry）のままなら新しい id を書く。
+ * それ以外なら、別の呼び出しが書いた id を返す。
+ */
+const RETRY_POINTER_CAS_LUA = `
+local v = redis.call('GET', KEYS[1])
+if v == false or v == ARGV[2] then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+  return ARGV[1]
+end
+return v
+`;
+
+function buildRetryPointerKey(namespace: string, jobId: string): string {
+  return `reftrix:${namespace}:retryof:${jobId}`;
+}
+
+/**
+ * Point `retryof:<origJobId>` at a retry job a caller adds directly (outside
+ * the guard), so a later guarded enqueue of the same jobId reuses it instead of
+ * adding a second retry. Best-effort: a Redis error only loses the dedup.
+ * guard を通さずに足した retry job を pointer に記録する（失敗しても重複防止が
+ * 効かないだけ）。
+ */
+export async function recordRetryPointer(
+  queue: { client: Promise<unknown> },
+  namespace: string,
+  origJobId: string,
+  retryJobId: string
+): Promise<void> {
+  try {
+    const redis = (await queue.client) as RedisClient;
+    await redis.set(
+      buildRetryPointerKey(namespace, origJobId),
+      `${retryJobId}|${Date.now()}`,
+      "EX",
+      RETRY_POINTER_TTL_SECONDS
+    );
+  } catch (error) {
+    logger.warn("[EnqueueCollisionGuard] recordRetryPointer failed (dedup only)", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * A pointer whose retry job is not visible yet is treated as "being created"
+ * for this long (the creator stores the pointer, then adds the job).
+ * pointer を書いてから job が見えるまでの猶予。この間は作成中として再利用する。
+ */
+const RETRY_POINTER_CREATE_GRACE_MS = 10_000;
+
+type RetryProbe = { kind: "live"; result: EnqueueResult } | { kind: "none"; seen: string };
+
+function parseRetryPointer(raw: string): { id: string; at: number } {
+  const sep = raw.lastIndexOf("|");
+  if (sep < 0) return { id: raw, at: 0 };
+  return { id: raw.slice(0, sep), at: Number(raw.slice(sep + 1)) || 0 };
+}
+
+/**
+ * `findLiveRetry` — 同じ元 job の retry が待機中・実行中（または作成中）なら
+ * それを再利用する（retained な元 job への再投入のたびに retry を増やさない。
+ * TDA M-1）。再利用できないときは、確かめた pointer の値を `seen` として返す。
+ * Redis の失敗時は `none` を返し、従来どおり新しい retry を作る。
+ *
+ * Reuse a pending (or just-being-created) retry of the same original job so
+ * re-submits while the original is retained do not pile up retries (TDA M-1).
+ * Otherwise return the pointer value that was judged dead as `seen`. On any
+ * Redis error return `none` so the caller creates a retry, as before.
+ */
+async function findLiveRetry<TData, TResult>(
+  options: EnqueueWithCollisionGuardOptions<TData, TResult>
+): Promise<RetryProbe> {
+  const { queue, jobId, claimKeyNamespace } = options;
+  try {
+    const redis = (await queue.client) as RedisClient;
+    const raw = await redis.get(buildRetryPointerKey(claimKeyNamespace, jobId));
+    if (!raw) return { kind: "none", seen: "" };
+    const { id, at } = parseRetryPointer(raw);
+    const retry = (await queue.getJob(id)) as Job<TData, TResult> | undefined;
+    if (!retry) {
+      if (Date.now() - at < RETRY_POINTER_CREATE_GRACE_MS) {
+        return {
+          kind: "live",
+          result: { outcome: "reused_active", jobId: id, collision: "waiting" },
+        };
+      }
+      return { kind: "none", seen: raw };
+    }
+    const state = (await retry.getState()) as string;
+    if (state === "active" || state === "waiting" || state === "delayed") {
+      return { kind: "live", result: { outcome: "reused_active", jobId: id, collision: state } };
+    }
+    if (state === "prioritized") {
+      return {
+        kind: "live",
+        result: { outcome: "reused_active", jobId: id, collision: "waiting" },
+      };
+    }
+    return { kind: "none", seen: raw };
+  } catch {
+    return { kind: "none", seen: "" };
+  }
+}
+
+/**
+ * Store `retryJobId` as the pointer when it is absent or still holds `seen`
+ * (the value judged dead). Returns the id that owns the pointer; if another
+ * caller stored a different value first, that id is returned. On Redis errors
+ * it returns `retryJobId` (fail-open: create the retry, as before).
+ * pointer が無いか `seen` のままなら自分の id を書く。別の呼び出しが先に
+ * 書いていれば、その id を返す。
+ */
+async function claimRetryPointer<TData, TResult>(
+  options: EnqueueWithCollisionGuardOptions<TData, TResult>,
+  retryJobId: string,
+  seen: string
+): Promise<string> {
+  const { queue, jobId, claimKeyNamespace } = options;
+  try {
+    const redis = (await queue.client) as RedisClient;
+    const key = buildRetryPointerKey(claimKeyNamespace, jobId);
+    const value = `${retryJobId}|${Date.now()}`;
+    const owner = (await redis.eval(
+      RETRY_POINTER_CAS_LUA,
+      1,
+      key,
+      value,
+      seen,
+      String(RETRY_POINTER_TTL_SECONDS)
+    )) as string;
+    return typeof owner === "string" && owner.length > 0 ? parseRetryPointer(owner).id : retryJobId;
+  } catch {
+    return retryJobId;
+  }
+}
+
 function buildClaimKey(namespace: string, jobId: string): string {
   return `reftrix:${namespace}:jobclaim:${jobId}`;
 }

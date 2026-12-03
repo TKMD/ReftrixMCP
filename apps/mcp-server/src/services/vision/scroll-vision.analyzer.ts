@@ -19,6 +19,7 @@
 
 import { z } from "zod";
 import { LlamaVisionAdapter } from "./llama-vision-adapter.js";
+import { VisionAnalysisError } from "./vision.errors.js";
 import type { ScrollCapture } from "./scroll-vision-capture.service.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -37,6 +38,12 @@ const DEFAULT_OLLAMA_URL = "http://localhost:11434";
  * 最小信頼度閾値（これ未満の検出結果はフィルタリング）
  */
 const MIN_CONFIDENCE_THRESHOLD = 0.3;
+
+/**
+ * この枚数だけ続けてタイムアウトしたら、残りのキャプチャを分析しない。
+ * Consecutive capture timeouts after which the remaining captures are skipped.
+ */
+export const SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT = 2;
 
 // =============================================================================
 // 型定義
@@ -91,6 +98,19 @@ export interface AggregatedScrollAnimation {
   confidence: number;
 }
 
+/** 残りのキャプチャを分析せずに打ち切った理由 / Why the remaining captures were skipped */
+export type ScrollVisionStopReason = "consecutive_timeouts";
+
+/**
+ * 残りのキャプチャを分析せずに打ち切ったときの記録。
+ * Record of a run that skipped its remaining captures.
+ */
+export interface ScrollVisionStoppedEarly {
+  reason: ScrollVisionStopReason;
+  /** 分析しなかったキャプチャ数 / Captures not analysed */
+  skippedCaptures: number;
+}
+
 /**
  * スクロールVision分析の全体結果
  */
@@ -107,6 +127,10 @@ export interface ScrollVisionResult {
   analyzedCount: number;
   /** 使用したVisionモデル名 */
   visionModelUsed: string;
+  /**
+   * 連続タイムアウトで残りを打ち切ったときだけ設定される / Set only when the remaining captures were skipped
+   */
+  stoppedEarly?: ScrollVisionStoppedEarly;
 }
 
 /**
@@ -123,6 +147,12 @@ export interface ScrollVisionAnalyzerConfig {
   enableRetry?: boolean | undefined;
   /** Granular progress callback: called after each capture is analyzed */
   onProgress?: ((completed: number, total: number) => void) | undefined;
+  /**
+   * Called at the start of every Ollama attempt of a capture, retries included (the page.analyze
+   * worker records job progress here; INV-WORKER-PROGRESS-WATCHDOG-001).
+   * 1 枚の Ollama の各試行（リトライを含む）の開始時に呼ぶ（page.analyze の worker は job の進捗を記録する）。
+   */
+  onAttempt?: (() => void) | undefined;
 }
 
 // =============================================================================
@@ -297,36 +327,8 @@ export async function analyzeScrollCaptures(
     };
   }
 
-  // 各キャプチャを順次分析
-  const analyses: ScrollVisionAnalysis[] = [];
-
-  for (let i = 0; i < captures.length; i++) {
-    const capture = captures[i]!;
-    const captureStartTime = Date.now();
-
-    try {
-      const analysis = await analyzeSingleCapture(adapter, capture);
-      if (analysis !== null) {
-        analyses.push(analysis);
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      logger.error("Failed to analyze capture", {
-        scrollY: capture.scrollY,
-        sectionIndex: capture.sectionIndex,
-        error: errorMessage,
-        processingTimeMs: Date.now() - captureStartTime,
-      });
-      // 個別キャプチャの失敗は全体を中断しない
-    }
-
-    // Granular progress: report after each capture (fire-and-forget)
-    try {
-      config?.onProgress?.(i + 1, captures.length);
-    } catch {
-      /* fire-and-forget */
-    }
-  }
+  // 各キャプチャを順次分析（連続タイムアウトで打ち切る）
+  const { analyses, stoppedEarly } = await analyzeCapturesSequentially(adapter, captures, config);
 
   // スクロールトリガーアニメーションを集約
   const scrollTriggeredAnimations = aggregateAnimations(analyses);
@@ -347,7 +349,88 @@ export async function analyzeScrollCaptures(
     captureCount: captures.length,
     analyzedCount: analyses.length,
     visionModelUsed: model,
+    ...(stoppedEarly ? { stoppedEarly } : {}),
   };
+}
+
+/**
+ * 各キャプチャを順に分析する。個別の失敗は全体を止めないが、
+ * `SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT` 枚続けてタイムアウトしたら残りを分析せずに打ち切る
+ * （応答しない Ollama に 1 枚あたり最大 4 回の試行を残り全部ぶん続けさせないため。結果はそれまでの分）。
+ *
+ * Analyzes the captures in order. A single failure does not stop the run, but after
+ * `SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT` consecutive captures time out the rest are skipped
+ * (so an unresponsive Ollama does not get up to 4 attempts for every remaining capture); the
+ * results gathered so far are kept. A stop is returned as `stoppedEarly`, and progress is then
+ * reported as complete so the phase progress reaches its end.
+ * 打ち切りは `stoppedEarly` として返し、進捗は最後まで進めたものとして報告する。
+ */
+async function analyzeCapturesSequentially(
+  adapter: LlamaVisionAdapter,
+  captures: ScrollCapture[],
+  config?: ScrollVisionAnalyzerConfig
+): Promise<{ analyses: ScrollVisionAnalysis[]; stoppedEarly?: ScrollVisionStoppedEarly }> {
+  const analyses: ScrollVisionAnalysis[] = [];
+  let consecutiveTimeouts = 0;
+
+  for (let i = 0; i < captures.length; i++) {
+    const capture = captures[i]!;
+    const captureStartTime = Date.now();
+
+    try {
+      const analysis = await analyzeSingleCapture(adapter, capture, config);
+      consecutiveTimeouts = 0;
+      if (analysis !== null) {
+        analyses.push(analysis);
+      }
+    } catch (error) {
+      consecutiveTimeouts = isVisionTimeout(error) ? consecutiveTimeouts + 1 : 0;
+      logger.error("Failed to analyze capture", {
+        scrollY: capture.scrollY,
+        sectionIndex: capture.sectionIndex,
+        error: error instanceof Error ? error.message : String(error),
+        processingTimeMs: Date.now() - captureStartTime,
+      });
+      // 個別キャプチャの失敗は全体を中断しない
+    }
+
+    // Granular progress: report after each capture (fire-and-forget)
+    reportProgress(config, i + 1, captures.length);
+
+    const remaining = captures.length - (i + 1);
+    if (consecutiveTimeouts >= SCROLL_VISION_CONSECUTIVE_TIMEOUT_LIMIT && remaining > 0) {
+      logger.warn("Skipping remaining scroll captures after consecutive vision timeouts", {
+        consecutiveTimeouts,
+        skippedCaptures: remaining,
+        analyzedCount: analyses.length,
+      });
+      reportProgress(config, captures.length, captures.length);
+      return {
+        analyses,
+        stoppedEarly: { reason: "consecutive_timeouts", skippedCaptures: remaining },
+      };
+    }
+  }
+
+  return { analyses };
+}
+
+/** onProgress を呼ぶ（例外は無視） / Calls onProgress, ignoring its errors (fire-and-forget) */
+function reportProgress(
+  config: ScrollVisionAnalyzerConfig | undefined,
+  completed: number,
+  total: number
+): void {
+  try {
+    config?.onProgress?.(completed, total);
+  } catch {
+    /* fire-and-forget */
+  }
+}
+
+/** Ollama の呼び出しがタイムアウトしたか / Whether a vision call timed out */
+function isVisionTimeout(error: unknown): boolean {
+  return error instanceof VisionAnalysisError && error.code === "TIMEOUT";
 }
 
 /**
@@ -358,11 +441,13 @@ export async function analyzeScrollCaptures(
  *
  * @param adapter - LlamaVisionAdapter
  * @param capture - ScrollCapture
+ * @param config - `onAttempt` を各試行の開始時に呼ぶ / its `onAttempt` is called at every attempt start
  * @returns 分析結果、またはnull（バリデーション失敗時）
  */
 async function analyzeSingleCapture(
   adapter: LlamaVisionAdapter,
-  capture: ScrollCapture
+  capture: ScrollCapture,
+  config?: ScrollVisionAnalyzerConfig
 ): Promise<ScrollVisionAnalysis | null> {
   const captureStartTime = Date.now();
 
@@ -376,7 +461,9 @@ async function analyzeSingleCapture(
   });
 
   // LlamaVisionAdapter経由でVision API呼び出し（動的タイムアウト + CPU画像最適化）
-  const result = await adapter.analyzeJSON<unknown>(capture.screenshot, prompt);
+  const result = await adapter.analyzeJSON<unknown>(capture.screenshot, prompt, {
+    onAttempt: config?.onAttempt,
+  });
   const rawResult = result.response;
 
   logger.debug("Vision API response received", {

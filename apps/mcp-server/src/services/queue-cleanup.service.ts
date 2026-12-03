@@ -25,6 +25,7 @@
  * @module services/queue-cleanup
  */
 
+import { JobFailureError } from "../utils/job-failure";
 import { logger } from "../utils/logger";
 import type { Queue } from "bullmq";
 import { isOrphanedByElapsedTime, isDbSavedProgress } from "./orphaned-job-utils";
@@ -58,8 +59,11 @@ export interface JobInfo {
   progress: number;
   /** ジョブを completed に移動 */
   moveToCompleted: (returnValue: unknown, token: string, fetchNext?: boolean) => Promise<void>;
-  /** ジョブを failed に移動 */
-  moveToFailed: (err: Error, token: string, fetchNext?: boolean) => Promise<void>;
+  /**
+   * ジョブを failed に移動。型付きの失敗だけを受ける（ADR-0060、生の Error は渡せない）
+   * Move the job to failed; only a typed failure is accepted (ADR-0060), never a raw Error.
+   */
+  moveToFailed: (err: JobFailureError, token: string, fetchNext?: boolean) => Promise<void>;
 }
 
 /**
@@ -160,7 +164,11 @@ async function cleanOrphanedJob(job: JobInfo): Promise<boolean> {
         processedOn: job.processedOn,
       });
     } else {
-      await job.moveToFailed(new Error("Orphaned active job cleaned up"), "0", false);
+      await job.moveToFailed(
+        new JobFailureError({ code: "ORPHANED_ACTIVE_JOB_CLEANED_UP" }),
+        "0",
+        false
+      );
       logger.warn("[QueueCleanup] Orphaned active job moved to failed", {
         jobId: job.id,
         progress: job.progress,
@@ -362,7 +370,11 @@ export function createQueueAdapter(queue: Queue): QueueAdapter {
           ): Promise<void> => {
             await job.moveToCompleted(returnValue, token, fetchNext);
           },
-          moveToFailed: async (err: Error, token: string, fetchNext?: boolean): Promise<void> => {
+          moveToFailed: async (
+            err: JobFailureError,
+            token: string,
+            fetchNext?: boolean
+          ): Promise<void> => {
             await job.moveToFailed(err, token, fetchNext);
           },
         };

@@ -10,6 +10,7 @@
  * @module tools/motion/detection-modes
  */
 
+import { newLeasedContext } from "../../services/shared-browser-manager";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import type { Browser, Page } from "playwright";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -42,6 +43,11 @@ import {
 } from "./pattern-converter";
 import { getMotionDetectorService } from "../../services/page/motion-detector.service";
 import { launchChromium } from "../../utils/launch-chromium";
+import {
+  MotionDetectionAbortedError,
+  onMotionAbort,
+  throwIfMotionAborted,
+} from "../../services/motion/motion-abort";
 
 // =====================================================
 // エラークラス
@@ -270,12 +276,12 @@ export async function executeFrameCapture(
     // ブラウザ起動（タイムアウト30秒）
     browser = await launchChromium({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      args: ["--disable-dev-shm-usage"],
       timeout: 30000,
     });
 
     const viewport = options.viewport ?? { width: 1440, height: 900 };
-    const context = await browser.newContext({
+    const context = await newLeasedContext(browser, {
       viewport,
       userAgent: browserUserAgent(browser),
     });
@@ -364,12 +370,85 @@ export async function executeFrameCapture(
 // Runtime Mode Detection
 // =====================================================
 
+/** Fixed allowance for launch, navigation (30 s goto timeout) and detector overhead. */
+const RUNTIME_DETECTION_BASE_DEADLINE_MS = 90_000;
+const RUNTIME_DETECTION_DEFAULT_WAIT_MS = 3000;
+const RUNTIME_DETECTION_DEFAULT_SCROLL_POSITIONS = 3;
+/** Upper bound of the deadline, equal to page.analyze's default motion timeout (180 s). */
+const RUNTIME_DETECTION_MAX_DEADLINE_MS = 180_000;
+
 /**
- * Runtime検出を実行するためのPlaywrightセットアップと実行
+ * runtime 検出全体の締め切りが切れたときのエラー。文言は固定（URL や内部の値を含めない）。
+ * Thrown when the whole runtime detection misses its deadline; fixed message.
+ */
+export class RuntimeDetectionTimeoutError extends Error {
+  constructor(readonly deadlineMs: number) {
+    super("Runtime animation detection timed out");
+    this.name = "RuntimeDetectionTimeoutError";
+  }
+}
+
+/**
+ * runtime 検出全体の締め切り（ms）。起動・遷移の固定分に、アニメーションの待ち時間 ×
+ * （スクロール位置の数 + 1）を足し、180,000 ms で頭打ちにする。既定（3000 ms、3 位置）で
+ * 102,000 ms。
+ * Deadline (ms) for the whole runtime detection: a fixed allowance for launch and
+ * navigation plus the animation wait × (scroll positions + 1), capped at 180,000 ms;
+ * 102,000 ms by default.
+ */
+export function runtimeDetectionDeadlineMs(
+  runtimeOptions: MotionDetectInput["runtime_options"]
+): number {
+  const wait = runtimeOptions?.wait_for_animations ?? RUNTIME_DETECTION_DEFAULT_WAIT_MS;
+  const positions =
+    runtimeOptions?.scroll_positions?.length ?? RUNTIME_DETECTION_DEFAULT_SCROLL_POSITIONS;
+  return Math.min(
+    RUNTIME_DETECTION_BASE_DEADLINE_MS + wait * (positions + 1),
+    RUNTIME_DETECTION_MAX_DEADLINE_MS
+  );
+}
+
+interface RuntimeDetectionResources {
+  browser: Browser | null;
+  page: Page | null;
+  /** Set when the deadline expired; the work stops at its next step. */
+  aborted: boolean;
+}
+
+/**
+ * 締め切りの後に進まないための確認。起動中に締め切りが切れると、その時点では閉じる
+ * ブラウザが無いので、起動した直後とその後の各段の前で確かめてここで止める。
+ * Stops the work once the deadline has expired. When it expires during launch there
+ * is no browser to close yet, so the work checks after launch and before each step.
+ */
+function throwIfAborted(resources: RuntimeDetectionResources, deadlineMs: number): void {
+  if (resources.aborted) {
+    throw new RuntimeDetectionTimeoutError(deadlineMs);
+  }
+}
+
+/**
+ * Playwright で runtime のアニメーションを検出する。全体に締め切り
+ * （{@link runtimeDetectionDeadlineMs}）があり、切れたらブラウザを閉じて
+ * {@link RuntimeDetectionTimeoutError} を投げる。`page.evaluate` には上限が無いため、
+ * 締め切りが無いとメインスレッドが返らないページで永久に待つ（2026-11-23 の再解析で
+ * glossier.com の page.analyze が約 5 時間止まった）。
+ *
+ * Detects runtime animations with Playwright under an overall deadline; on expiry
+ * the browser is closed and {@link RuntimeDetectionTimeoutError} is thrown.
+ * `page.evaluate` has no timeout, so without a deadline a page whose main thread
+ * never yields would block forever (page.analyze stalled about 5 hours on
+ * glossier.com in the 2026-11-23 re-analysis).
+ *
+ * `abortSignal`（page.analyze の Phase 2 の締め切り）が abort されたときも同じようにブラウザを
+ * 閉じて {@link MotionDetectionAbortedError} を投げる。abort 済みならブラウザを起動しない。
+ * When `abortSignal` (page.analyze's Phase 2 deadline) aborts, the browser is closed the same way
+ * and {@link MotionDetectionAbortedError} is thrown; an already-aborted signal launches nothing.
  */
 export async function executeRuntimeDetection(
   url: string,
-  runtimeOptions: MotionDetectInput["runtime_options"]
+  runtimeOptions: MotionDetectInput["runtime_options"],
+  abortSignal?: AbortSignal
 ): Promise<{
   patterns: MotionPattern[];
   warnings: MotionWarning[];
@@ -381,27 +460,75 @@ export async function executeRuntimeDetection(
     throw new SSRFBlockedError(urlValidation.error ?? "URL is blocked for security reasons");
   }
 
-  let browser = null;
-  let page: Page | null = null;
+  throwIfMotionAborted(abortSignal);
+
+  const deadlineMs = runtimeDetectionDeadlineMs(runtimeOptions);
+  const resources: RuntimeDetectionResources = { browser: null, page: null, aborted: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopWatchingAbort: () => void = () => undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    // 待ったままの evaluate を止めるためにブラウザを閉じる（待たない）。まだ起動中なら
+    // aborted を見て起動直後に閉じる。
+    // Close the browser to abort the pending evaluate (not awaited); if it is still
+    // launching, the work sees `aborted` right after launch and closes it.
+    const stop = (error: Error): void => {
+      resources.aborted = true;
+      resources.browser?.close().catch(() => {});
+      reject(error);
+    };
+    timer = setTimeout(() => {
+      logger.warn("[motion.detect] Runtime detection missed its deadline; closing the browser", {
+        deadlineMs,
+      });
+      stop(new RuntimeDetectionTimeoutError(deadlineMs));
+    }, deadlineMs);
+    stopWatchingAbort = onMotionAbort(abortSignal, () => stop(new MotionDetectionAbortedError()));
+  });
 
   try {
-    browser = await launchChromium({
+    return await Promise.race([
+      runRuntimeDetection(url, runtimeOptions, resources, deadlineMs),
+      deadline,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    stopWatchingAbort();
+  }
+}
+
+async function runRuntimeDetection(
+  url: string,
+  runtimeOptions: MotionDetectInput["runtime_options"],
+  resources: RuntimeDetectionResources,
+  deadlineMs: number
+): Promise<{
+  patterns: MotionPattern[];
+  warnings: MotionWarning[];
+  runtime_info: RuntimeInfo;
+}> {
+  try {
+    resources.browser = await launchChromium({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      args: ["--disable-dev-shm-usage"],
     });
+    throwIfAborted(resources, deadlineMs);
 
-    const context = await browser.newContext({
+    const context = await newLeasedContext(resources.browser, {
       viewport: { width: 1280, height: 720 },
-      userAgent: browserUserAgent(browser),
+      userAgent: browserUserAgent(resources.browser),
     });
 
-    page = await context.newPage();
+    throwIfAborted(resources, deadlineMs);
+    const page = await context.newPage();
+    resources.page = page;
+    throwIfAborted(resources, deadlineMs);
 
     // WebGL/3Dサイト対応: domcontentloadedで待機（loadは3Dサイトで非常に時間がかかる）
     await page.goto(url, {
       waitUntil: "domcontentloaded",
       timeout: 30000,
     });
+    throwIfAborted(resources, deadlineMs);
 
     // RuntimeAnimationDetectorServiceを使用
     const detectorService = getRuntimeAnimationDetectorService();
@@ -429,11 +556,11 @@ export async function executeRuntimeDetection(
       runtime_info: converted.runtime_info as RuntimeInfo,
     };
   } finally {
-    if (page) {
-      await page.close().catch(() => {});
+    if (resources.page) {
+      await resources.page.close().catch(() => {});
     }
-    if (browser) {
-      await browser.close().catch(() => {});
+    if (resources.browser) {
+      await resources.browser.close().catch(() => {});
     }
   }
 }

@@ -4,6 +4,39 @@
 
 ---
 
+## [0.1.3] - 2026-12-04 (0.9.0: Chrome for Testing, ReftrixBot page, screenshot retention)
+
+> 0.9.0（2026-12-04）で公開したソフトウェア変更に対応。各文書は 0.8.0 以降の PR で更新済みで、この項はその記録 / Corresponds to the software changes released in 0.9.0 (2026-12-04). Each document was updated in the PRs merged after 0.8.0; this entry records them
+
+### 法務ドキュメントの更新 / Legal Document Updates
+
+#### `docs/LICENSE-THIRD-PARTY.md` (追記 / Added)
+
+- **Google Chrome for Testing の節を追加 / Google Chrome for Testing section added**: 共有の取り込みブラウザが使う full 版は Google の正式ビルドで、Google 利用規約と Google Chrome 追加利用規約が適用されること、Reftrix は再配布しないこと、運用者が自らその規約に拘束されること、opt-out の `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` を記載 / The full build the shared ingest browser runs is an official Google build under the Google Terms of Service and the Google Chrome Additional Terms of Service; Reftrix does not distribute it; operators are bound by those terms themselves; opt-out `REFTRIX_SHARED_BROWSER_BUILD=headless-shell`
+
+#### PRIVACY_POLICY.md (v0.1.2 → v0.1.3、第3.2条・第5.2条 / Sections 3.2 and 5.2)
+
+- **外部通信の表に行を追加 / Row added to the external-communications table**: Google Chrome for Testing 自身の背景通信（フォームの自動入力の問い合わせ、アカウント、コンポーネントの更新、検索の事前接続）と、既定では Reftrix がそれらを無効にし残りの Google の endpoint を遮断される loopback に向けることを記載 / The browser's own background traffic (autofill lookups, accounts, component updates, search preconnect), which Reftrix disables by default, pointing the remaining Google endpoints at a blocked loopback
+- **User-Agent の記述を更新 / User-Agent wording updated**: 既定の識別子を `Reftrix/0.1.0` から、`ReftrixBot/1.0` のトークンと `docs/legal/REFTRIXBOT.md` の URL を含むものに直した / The default identifier now reads as including the `ReftrixBot/1.0` token and the URL of `docs/legal/REFTRIXBOT.md` instead of `Reftrix/0.1.0`
+- **headless shell の説明を訂正 / Headless-shell description corrected**: 「Google Chrome for Testing ではない」を「full 版の背景通信の機能を持たない、Chrome for Testing の別の配布物」に直した / "not Google Chrome for Testing" became "a separate Chrome for Testing artifact without the full build's background traffic"
+- **第5.2条: screenshot の自動削除を記載 / Section 5.2: automatic screenshot deletion stated**: 終端ページのフルページ・スクリーンショットは最後の更新から `REFTRIX_SCREENSHOT_RETENTION_DAYS` 日（既定 7、1〜30）、どのページも 30 日で自動削除、`data.delete` は即時 / A finished page's full-page screenshot is deleted `REFTRIX_SCREENSHOT_RETENTION_DAYS` days (default 7, 1 to 30) after its last update, any page's after 30 days; `data.delete` is immediate
+- **`docs/LICENSE-THIRD-PARTY.md` の headless shell の行を訂正 / Headless-shell line in `docs/LICENSE-THIRD-PARTY.md` corrected**: 「Chromium、BSD-3-Clause」から、`LICENSE.headless_shell` を同梱し `ABOUT` が Google Chrome の規約を参照する Google の build である旨に直した / Changed from "Chromium, BSD-3-Clause" to a Google build that ships `LICENSE.headless_shell` and whose `ABOUT` refers to the Google Chrome terms
+
+#### `docs/legal/REFTRIXBOT.md` (新規 / New)
+
+- **クローラーの説明ページ / Crawler information page**: Chrome 互換の User-Agent の末尾に付ける `ReftrixBot/1.0` のトークンと説明 URL、robots.txt を確認するツールの一覧 / The `ReftrixBot/1.0` token appended to the Chrome-compatible User-Agent, its information URL, and the tools that check robots.txt
+
+#### `docs/legal/ROBOTS_TXT_COMPLIANCE.md` / `docs/legal/LEGAL_RISK_ASSESSMENT.md` (更新 / Updated)
+
+- **User-Agent の説明 URL を `REFTRIXBOT.md` に変更し、使われていなかった `PlaywrightCrawlerService` の削除を注記 / The User-Agent information URL now points to `REFTRIXBOT.md`, and the removal of the unused `PlaywrightCrawlerService` is noted**
+
+#### `apps/mcp-server/DATA_RETENTION.md` (v2.20.0 → v2.21.0)
+
+- **§9.6 Screenshot の保持期限 / §9.6 screenshot retention**: 終端ページの全体 screenshot は最後の更新から `REFTRIX_SCREENSHOT_RETENTION_DAYS` 日（既定 7、1〜30）、どのページも最後の更新から 30 日で削除する。`data.delete` は引き続き即時 / A finished page's full-page screenshot is deleted `REFTRIX_SCREENSHOT_RETENTION_DAYS` days (default 7, 1 to 30) after its last update, and any page's 30 days after it; `data.delete` is still immediate
+- **§9.7 crop の path 列の削除 / §9.7 crop path columns dropped**
+
+---
+
 ## [0.1.2] - 2026-11-04 (Preference Profiling Tools Withdrawn)
 
 > 0.8.0（2026-11-04）で公開したソフトウェア変更（MCP ツール 40 → 27。この版で preference ツール 3 個を含む 9 個を削除）に対応 / Corresponds to the software change released in 0.8.0 (2026-11-04; MCP tools 40 → 27, including the removal of 9 tools with the 3 preference tools)

@@ -22,11 +22,22 @@
  */
 
 import type { CDPSession, Page } from "playwright";
-import { PART_COMPUTED_STYLE_KEYS, PART_COMPUTED_STYLE_MAX_CHARS } from "./types";
+import {
+  DEFAULT_PART_EXTRACTION_CONFIG,
+  PART_COMPUTED_STYLE_KEYS,
+  PART_COMPUTED_STYLE_MAX_CHARS,
+  type PartType,
+} from "./types";
 import { identifyPartTypeFromAttrs } from "./part-extraction.service";
 import { logger } from "../../utils/logger";
 import sharp from "../../utils/sharp-safe";
-import { PART_PID_ATTR, duplicatePartPids, readPartPid, stripPartPids } from "../../utils/part-pid";
+import {
+  PART_PID_ATTR,
+  PART_PID_MAX_ELEMENTS,
+  duplicatePartPids,
+  readPartPid,
+  stripPartPids,
+} from "../../utils/part-pid";
 import {
   PART_PAINT_ORDER_MAX_LAYOUT_NODES,
   PART_PAINT_ORDER_TIMEOUT_MS,
@@ -34,10 +45,7 @@ import {
   findPaintOrderRescues,
 } from "./part-paint-order";
 
-export { PART_PID_ATTR, readPartPid, stripPartPids };
-
-/** 番号を振る要素数の上限（文書順の先頭から）/ Max numbered elements (document order) */
-export const PART_PID_MAX_ELEMENTS = 20_000;
+export { PART_PID_ATTR, PART_PID_MAX_ELEMENTS, readPartPid, stripPartPids };
 
 /** 1 要素あたりの class 文字列の上限 / Max class-string length returned per element */
 const CLASS_MAX_CHARS = 512;
@@ -58,6 +66,18 @@ export interface PartLiveGeometry {
   width: number;
   height: number;
   styles?: Record<string, string>;
+  /**
+   * 描画確認が時間内に届かなかった候補。パーツとしては残すが、位置は保存しない（抽出は従来の
+   * 位置を使う。style は実測を使う）。
+   * The paint check ran out of time before reaching this candidate: the part is kept but its
+   * position is not stored (extraction uses the usual position; the measured styles are kept).
+   */
+  unverified?: true;
+  /**
+   * `checkVisibility()` が false で、非表示と確かめられた候補。抽出はパーツにしない（座標は 0）。
+   * Proven hidden (`checkVisibility()` is false); extraction does not make it a part (rect is 0).
+   */
+  hidden?: true;
 }
 
 /** pid → 位置 / pid → geometry (only visible, stable candidates) */
@@ -161,13 +181,29 @@ export async function assignPartPids(
 }
 
 /** ブラウザから返る 1 要素分の生データ / Raw per-element row returned by the browser */
-type RawGeometryRow = [number, number, number, number, number, unknown];
+type RawGeometryRow = [number, unknown, unknown, unknown, unknown, unknown, unknown];
+
+/** 測定の状態（ブラウザから返る番号）/ Measurement status (the number returned by the browser) */
+export const PART_MEASURE_STATUS = {
+  /** 位置を使える / Position usable */
+  ok: 0,
+  /** 見えるかもしれないが位置は使えない（大きさ 0・切り取り・文書の外）/ Maybe visible, no usable position */
+  unverified: 1,
+  /** `checkVisibility()` が false（非表示と確かめられた）/ `checkVisibility()` is false (proven hidden) */
+  hidden: 2,
+} as const;
 
 /**
- * 指定した番号の要素の位置を測る。大きさが 0、非表示（visibility / opacity / content-visibility）、
- * 文書の外、overflow で半分以上隠れている要素は返さない。`withStyles` のときは computed style も返す。
- * Measures the listed elements. Zero-size, hidden, out-of-document and mostly overflow-clipped
- * elements are not returned. With `withStyles` the computed styles come back as well.
+ * 指定した番号の要素を測る。`checkVisibility()` が false の要素は `hidden`、大きさが 0・文書の外・
+ * 包含ブロックの連鎖にある祖先の overflow で半分以上切り取られる要素は `unverified`（位置を使わない）、
+ * それ以外は位置付きで返す。番号が見つからない・2 回現れる要素は返さない（抽出は従来どおり扱う）。
+ * `withStyles` のときは computed style も返す（`hidden` を除く）。
+ *
+ * Measures the listed elements. `checkVisibility() === false` gives `hidden`; zero size, outside
+ * the document, or more than half clipped by the overflow of an ancestor on the element's
+ * containing-block chain gives `unverified` (no usable position); anything else comes back with
+ * its position. Pids that are missing or occur twice are not returned (extraction treats them as
+ * usual). With `withStyles` the computed styles come back too (not for `hidden`).
  */
 export async function measurePartGeometry(
   page: Page,
@@ -192,52 +228,107 @@ export async function measurePartGeometry(
       });
       const de = document.documentElement;
       const bd = document.body;
-      const sx = window.scrollX;
-      const sy = window.scrollY;
+      // スクロール量は scrollingElement から読む（ページが `var scrollY = 0` や `function scrollX(){}` で上書きしても正しい）。無いときだけ window の数値。innerWidth / innerHeight は数値でなければ documentElement から。
+      // Scroll offsets come from scrollingElement (correct even when the page shadows them, e.g. `var scrollY = 0` or `function scrollX(){}`), window's only when there is none; innerWidth / innerHeight fall back to documentElement when not numbers.
+      const [sx, sy] = [window.scrollX, window.scrollY, window.innerWidth, window.innerHeight].map(
+        (v, i) => {
+          const se = document.scrollingElement;
+          if (i < 2 && se) return i === 0 ? se.scrollLeft : se.scrollTop;
+          if (typeof v === "number") return v;
+          const root = document.documentElement;
+          return (
+            Number([root.scrollLeft, root.scrollTop, root.clientWidth, root.clientHeight][i]) || 0
+          );
+        }
+      ) as [number, number, number, number];
       const docW = Math.max(de.scrollWidth, bd ? bd.scrollWidth : 0);
       const docH = Math.max(de.scrollHeight, bd ? bd.scrollHeight : 0);
-      const clipCache = new Map<Element, DOMRect | null>();
-      const out: Array<[number, number, number, number, number, unknown]> = [];
+      // 祖先ごとの位置の種類（0 = 通常の流れ・relative・sticky、1 = absolute、2 = fixed）、
+      // 包含ブロックになるか（transform・filter・perspective・contain）、切り取る矩形
+      // Per ancestor: position kind (0 flow / relative / sticky, 1 absolute, 2 fixed), whether it
+      // forms a containing block for absolute / fixed descendants, and its clip rect
+      const descCache = new Map<
+        Element,
+        { kind: number; positioned: boolean; contains: boolean; clip: DOMRect | null }
+      >();
+      const out: Array<[number, number, number, number, number, unknown, number]> = [];
       for (const pid of args.pids) {
         if (dup.has(String(pid))) continue;
         const el = idx.get(String(pid));
         if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (!(r.width >= 1 && r.height >= 1)) continue;
-        const cv = (el as Element & { checkVisibility?: (o: object) => boolean }).checkVisibility;
-        if (
-          typeof cv === "function" &&
-          !cv.call(el, {
-            opacityProperty: true,
-            visibilityProperty: true,
-            contentVisibilityAuto: true,
-          })
-        ) {
+        // 0 = 描画されうる、1 = 透明・visibility で今は見えない（位置なしで残す）、2 = 非表示
+        // （display:none など、既定の checkVisibility() が false）。content-visibility:auto で画面外に
+        // ある内容は既定の判定では見えるので捨てない（TDA M-2）
+        // 0 may paint, 1 transparent or visibility-hidden now (kept without a position), 2 hidden
+        // (display:none etc.: the default checkVisibility() is false). Off-screen content-visibility:auto
+        // content passes the default check and is not dropped (TDA M-2)
+        const vis = [el].map((e) => {
+          const f = (e as Element & { checkVisibility?: (o?: object) => boolean }).checkVisibility;
+          if (typeof f !== "function") return 0;
+          if (!f.call(e)) return 2;
+          return f.call(e, { opacityProperty: true, visibilityProperty: true }) ? 0 : 1;
+        })[0];
+        if (vis === 2) {
+          out.push([pid, 0, 0, 0, 0, null, 2]);
           continue;
         }
-        let l = Math.max(r.left, -sx);
-        let t = Math.max(r.top, -sy);
-        let rt = Math.min(r.right, docW - sx);
-        let b = Math.min(r.bottom, docH - sy);
-        for (let p = el.parentElement; p && p !== bd && p !== de; p = p.parentElement) {
-          let clip = clipCache.get(p);
-          if (clip === undefined) {
-            const ps = getComputedStyle(p);
-            clip =
+        const r = el.getBoundingClientRect();
+        const chain: Element[] = [];
+        for (let p = el.parentElement; p && p !== bd && p !== de; p = p.parentElement)
+          chain.push(p);
+        const descs = chain.map((p) => {
+          const hit = descCache.get(p);
+          if (hit) return hit;
+          const ps = getComputedStyle(p);
+          const d = {
+            kind: ps.position === "fixed" ? 2 : ps.position === "absolute" ? 1 : 0,
+            positioned: ps.position !== "static",
+            contains:
+              ps.transform !== "none" ||
+              ps.filter !== "none" ||
+              ps.perspective !== "none" ||
+              /paint|layout|strict|content/.test(ps.contain),
+            clip:
               ps.overflowX !== "visible" || ps.overflowY !== "visible"
                 ? p.getBoundingClientRect()
-                : null;
-            clipCache.set(p, clip);
+                : null,
+          };
+          descCache.set(p, d);
+          return d;
+        });
+        const ep = getComputedStyle(el).position;
+        // 祖先は、要素の包含ブロックの連鎖にあるときだけ切り取る（fixed は transform などの祖先まで、
+        // absolute は位置指定された祖先まで、それ以外の祖先を素通りする）
+        // An ancestor clips only when it is on the element's containing-block chain (fixed skips
+        // ancestors up to one with a transform etc., absolute skips unpositioned ancestors)
+        const box = descs.reduce(
+          (acc, d) => {
+            const onChain =
+              acc.kind === 0 ||
+              (acc.kind === 1 && (d.positioned || d.contains)) ||
+              (acc.kind === 2 && d.contains);
+            if (!onChain) return acc;
+            if (d.clip) {
+              acc.l = Math.max(acc.l, d.clip.left);
+              acc.t = Math.max(acc.t, d.clip.top);
+              acc.r = Math.min(acc.r, d.clip.right);
+              acc.b = Math.min(acc.b, d.clip.bottom);
+            }
+            acc.kind = d.kind;
+            return acc;
+          },
+          {
+            l: Math.max(r.left, -sx),
+            t: Math.max(r.top, -sy),
+            r: Math.min(r.right, docW - sx),
+            b: Math.min(r.bottom, docH - sy),
+            kind: ep === "fixed" ? 2 : ep === "absolute" ? 1 : 0,
           }
-          if (clip) {
-            l = Math.max(l, clip.left);
-            t = Math.max(t, clip.top);
-            rt = Math.min(rt, clip.right);
-            b = Math.min(b, clip.bottom);
-          }
-        }
-        const visibleArea = Math.max(0, rt - l) * Math.max(0, b - t);
-        if (visibleArea < args.minRatio * r.width * r.height) continue;
+        );
+        const area = r.width * r.height;
+        const visibleArea = Math.max(0, box.r - box.l) * Math.max(0, box.b - box.t);
+        const usable =
+          vis === 0 && r.width >= 1 && r.height >= 1 && visibleArea >= args.minRatio * area;
         let styles: unknown = null;
         if (args.keys.length > 0) {
           const cs = getComputedStyle(el);
@@ -248,7 +339,7 @@ export async function measurePartGeometry(
           }
           styles = s;
         }
-        out.push([pid, r.left + sx, r.top + sy, r.width, r.height, styles]);
+        out.push([pid, r.left + sx, r.top + sy, r.width, r.height, styles, usable ? 0 : 1]);
       }
       return out;
     },
@@ -260,27 +351,127 @@ export async function measurePartGeometry(
       minRatio: PART_MIN_VISIBLE_RATIO,
     }
   );
+  return parseMeasuredRows(raw, wanted, withStyles);
+}
+
+/** ブラウザから返った行を検証して位置の表にする / Validates the browser's rows into the map */
+function parseMeasuredRows(
+  raw: unknown,
+  wanted: ReadonlySet<number>,
+  withStyles: boolean
+): PartGeometryMap {
   const map: PartGeometryMap = new Map();
   if (!Array.isArray(raw)) return map;
+  let nonNumericRows = 0;
   for (const entry of raw as unknown[]) {
-    if (!Array.isArray(entry) || entry.length !== 6) continue;
-    const [pid, x, y, w, h, styles] = entry as RawGeometryRow;
-    if (!Number.isInteger(pid) || !wanted.has(pid) || map.has(pid)) continue;
-    if (!isFiniteCoord(x) || !isFiniteCoord(y) || !isFiniteCoord(w) || !isFiniteCoord(h)) continue;
-    if (w <= 0 || h <= 0) continue;
-    const geometry: PartLiveGeometry = { x, y, width: w, height: h };
-    const clean = withStyles ? sanitizePartComputedStyles(styles) : undefined;
+    const row = asRow(entry);
+    if (!row) continue;
+    const [pid, x, y, w, h, styles, status] = row;
+    if (!isNewWantedPid(pid, wanted, map)) continue;
+    const geometry = geometryFromRow(x, y, w, h, status);
+    if (!geometry) {
+      nonNumericRows += nonNumericRowCount(row);
+      continue;
+    }
+    const clean = withStyles && !geometry.hidden ? sanitizePartComputedStyles(styles) : undefined;
     if (clean) geometry.styles = clean;
     map.set(pid, geometry);
   }
+  warnIfAllNonNumeric(raw.length, nonNumericRows, map);
   return map;
 }
 
+/** 位置を持ちうる行で座標が数値でなければ 1 / 1 for a non-hidden row whose rect is not numeric */
+function nonNumericRowCount(row: RawGeometryRow): number {
+  const [, x, y, w, h, , status] = row;
+  return status !== PART_MEASURE_STATUS.hidden && !finiteRect(x, y, w, h) ? 1 : 0;
+}
+
 /**
- * スクリーンショット前（before）と後（after）の測定を突き合わせ、両方にあり位置と大きさの
- * ずれが許容内の要素だけを残す（スクリーンショットに写った位置と一致するものだけを保存する）。
- * Keeps only elements present in both measurements whose rect moved within tolerance, so stored
- * positions match what the screenshot shows.
+ * 座標が数値でない行があり、位置を持つ項目が 1 つも残らないとき 1 回だけ warn する（件数のみ、
+ * ページの文字は出さない）。黙って全部捨てると原因が見えないため（criterion.com の
+ * `function scrollX(){}` で 39 件すべてが消えた）。
+ * Warns once, counts only (no page text), when rows had non-numeric coordinates and no entry kept
+ * a position: dropping everything silently hid the cause (criterion.com's `function scrollX(){}`
+ * dropped all 39 parts).
+ */
+function warnIfAllNonNumeric(rows: number, nonNumericRows: number, map: PartGeometryMap): void {
+  if (nonNumericRows === 0) return;
+  for (const g of map.values()) if (hasPosition(g)) return;
+  logger.warn(
+    "[PartLiveGeometry] Every measured position was non-numeric; parts use the usual path",
+    {
+      rows,
+      nonNumericRows,
+    }
+  );
+}
+
+/** 依頼した番号で、まだ表に無いか / A requested pid not yet in the map */
+function isNewWantedPid(
+  pid: unknown,
+  wanted: ReadonlySet<number>,
+  map: PartGeometryMap
+): pid is number {
+  return Number.isInteger(pid) && wanted.has(pid as number) && !map.has(pid as number);
+}
+
+/** 7 要素の配列だけを行とみなす / Only a 7-element array is a row */
+function asRow(entry: unknown): RawGeometryRow | null {
+  return Array.isArray(entry) && entry.length === 7 ? (entry as RawGeometryRow) : null;
+}
+
+/** 4 つの座標がすべて有限で範囲内か / Whether all four coordinates are finite and in range */
+function finiteRect(x: unknown, y: unknown, w: unknown, h: unknown): boolean {
+  return isFiniteCoord(x) && isFiniteCoord(y) && isFiniteCoord(w) && isFiniteCoord(h);
+}
+
+/**
+ * 1 行の状態と座標から位置を作る。座標が有限でない・状態が不明なら null。位置を使える行は大きさが
+ * 正でなければ位置を使わない（unverified）。
+ * Builds one entry from a row's status and rect; null for a non-finite rect or an unknown status.
+ * A usable row without a positive size becomes unverified.
+ */
+function geometryFromRow(
+  x: unknown,
+  y: unknown,
+  w: unknown,
+  h: unknown,
+  status: unknown
+): PartLiveGeometry | null {
+  if (status === PART_MEASURE_STATUS.hidden)
+    return { x: 0, y: 0, width: 0, height: 0, hidden: true };
+  if (status !== PART_MEASURE_STATUS.ok && status !== PART_MEASURE_STATUS.unverified) return null;
+  if (!finiteRect(x, y, w, h)) return null;
+  const rect = { x: x as number, y: y as number, width: w as number, height: h as number };
+  const usable = status === PART_MEASURE_STATUS.ok && rect.width > 0 && rect.height > 0;
+  return usable ? rect : { ...rect, unverified: true };
+}
+
+/** 位置を使える（hidden でも unverified でもない）/ Has a usable position (neither hidden nor unverified) */
+export function hasPosition(g: PartLiveGeometry | undefined): g is PartLiveGeometry {
+  return g !== undefined && !g.unverified && !g.hidden;
+}
+
+/** 位置を使える項目だけ / Only the entries with a usable position */
+export function positionedOnly(geometry: PartGeometryMap): PartGeometryMap {
+  const out: PartGeometryMap = new Map();
+  for (const [pid, g] of geometry) if (hasPosition(g)) out.set(pid, g);
+  return out;
+}
+
+/** 位置を使わずに残す（style は残す）/ Keeps an entry without a position (styles kept) */
+export function asUnverified(g: PartLiveGeometry): PartLiveGeometry {
+  return { ...g, unverified: true };
+}
+
+/**
+ * スクリーンショット前（before）と後（after）の測定を突き合わせ、両方で位置を使えて、位置と大きさの
+ * ずれが許容内の要素だけを位置付きで返す。ずれた・後で測れなかった要素は返さない（呼び出し側が
+ * unverified として残す）。
+ * Matches the measurements before and after the screenshot and returns, with their position, only
+ * elements usable in both whose rect moved within tolerance. Elements that moved or could not be
+ * measured afterwards are not returned (the caller keeps them as unverified).
  */
 export function keepStableGeometry(
   before: PartGeometryMap,
@@ -290,7 +481,7 @@ export function keepStableGeometry(
   const out: PartGeometryMap = new Map();
   for (const [pid, g] of before) {
     const a = after.get(pid);
-    if (!a) continue;
+    if (!hasPosition(g) || !hasPosition(a)) continue;
     if (
       Math.abs(a.x - g.x) > tolerancePx ||
       Math.abs(a.y - g.y) > tolerancePx ||
@@ -311,13 +502,70 @@ export const PART_PAINT_MATCH_MIN = 0.8;
 export const PART_PAINT_MIN_PIXELS = 16;
 
 /**
- * 描画確認にかける時間の上限（ms）。超えたら残りの候補は確認できないので保存しない。
- * Time budget for the paint check (ms); candidates left unchecked when it runs out are dropped.
+ * 描画確認にかける時間の上限（ms）。超えたら残りの組は確認せず、その候補は位置を保存せずに
+ * パーツとして残す（`unverified`）。
+ * Time cap for the paint check (ms); groups it does not reach are not checked and their
+ * candidates stay as parts without a stored position (`unverified`).
  */
 export const PART_PAINT_CHECK_BUDGET_MS = 15_000;
 
-/** 描画確認のスクリーンショット 1 枚の最小タイムアウト（ms）/ Min timeout per paint-check shot */
-const PAINT_MIN_SHOT_TIMEOUT_MS = 1_000;
+/**
+ * 描画確認の予算を、取り込みにここまでかかった時間のこの割合に抑える（既定で有効にするための
+ * 費用の上限: 取り込みとパーツ抽出の時間の増加を +20% 以内にする）。最初の組は常に確認する。
+ * 帯の撮影と判定を重ねて組が安くなったので 10% から 15% にした（ADR-0056 Amendment 14
+ * revision 3。10% では長いページで 2 組目に届かなかった）。
+ * The paint check is also held to this share of the time the ingest has taken so far (the cost
+ * limit for having it on by default: ingest plus part extraction may grow by at most 20%). The
+ * first group is always checked. Raised from 10% to 15% once band captures and judging overlap
+ * (ADR-0056 Amendment 14 revision 3; at 10% long pages never reached a second group).
+ */
+export const PART_PAINT_CHECK_SHARE = 0.15;
+
+/**
+ * 描画確認のスクリーンショット 1 枚の最小タイムアウト（ms）。最初の組だけに使う（最初の組は予算が
+ * 0 に近くても確認する）。2 組目からは残りの予算を撮影の数で分け、下限は設けない（TDA M-1）。
+ * Min timeout per paint-check shot (ms), for the first group only (it is checked even on a
+ * near-zero budget). From the second group on, the remaining budget is split over the shots with
+ * no floor (TDA M-1).
+ */
+export const PAINT_MIN_SHOT_TIMEOUT_MS = 1_000;
+
+/**
+ * 組の撮影の締め切り。`now` は描画確認に渡された時計（テストで差し替える）、`floorMs` は 1 枚の
+ * 待ちの下限（最初の組だけ `PAINT_MIN_SHOT_TIMEOUT_MS`、以後は 0）。
+ * A group's capture deadline: `now` is the clock given to the paint check (replaced in tests);
+ * `floorMs` is the per-shot minimum wait (`PAINT_MIN_SHOT_TIMEOUT_MS` for the first group, 0 after).
+ */
+export interface ShotClock {
+  endAt: number;
+  now: () => number;
+  floorMs: number;
+}
+
+/**
+ * 次の 1 枚の待ち（ms）: 締め切りまでの残りを、残りの撮影の数で分けたもの（下限 `floorMs`）。
+ * 0 以下なら予算切れ（撮らない）。
+ * The wait for the next shot (ms): the time left before the deadline split over the shots still
+ * to take (at least `floorMs`). Zero or less means the budget is spent (do not shoot).
+ */
+export function shotWaitMs(clock: ShotClock, shotsLeft: number): number {
+  const per = Math.floor((clock.endAt - clock.now()) / Math.max(1, shotsLeft));
+  return Math.max(clock.floorMs, per);
+}
+
+/** 予算切れ / The paint-check budget is spent */
+class PaintBudgetSpentError extends Error {
+  constructor() {
+    super("paint-check budget spent");
+  }
+}
+
+/** 次の 1 枚の待ち。予算切れなら投げる / The next shot's wait; throws when the budget is spent */
+function nextShotWaitMs(clock: ShotClock, shotsLeft: number): number {
+  const waitMs = shotWaitMs(clock, shotsLeft);
+  if (waitMs <= 0) throw new PaintBudgetSpentError();
+  return waitMs;
+}
 /**
  * 撮影に使わず重なり順の確認に残す予算の割合と上限（TDA-PPA-M-1 監査 M-1。予算を撮影で使い切ると
  * 確認が締め切りで空になり、半透明だけの一致がページ全体で落ちる）。
@@ -409,6 +657,46 @@ export function paintMatch(
   onB: RawRgbImage,
   rect: { x: number; y: number; width: number; height: number }
 ): PaintMatch | null {
+  return paintMatchFromCounts(paintCounts(shot, onA, onB, rect));
+}
+
+/**
+ * 描画確認の画素の数（描画・一致・不透明・不透明で一致）。行で分けた画像ごとに数えて足すと、
+ * 1 枚で数えたのと同じになる（矩形は画像の範囲に切り詰めて数える）。
+ * Pixel counts of the paint check (painted, matching, solid, solid matching). Counting per
+ * row-split image and adding gives the same as counting on one image (the rect is clamped to
+ * the image).
+ */
+export interface PaintCounts {
+  painted: number;
+  match: number;
+  solid: number;
+  solidMatch: number;
+}
+
+/** 数を足す / Adds counts into `into` */
+export function addPaintCounts(into: PaintCounts, more: PaintCounts): void {
+  into.painted += more.painted;
+  into.match += more.match;
+  into.solid += more.solid;
+  into.solidMatch += more.solidMatch;
+}
+
+/** 数から判定する（`paintMatch` と同じ規則）/ Decides from counts (same rule as `paintMatch`) */
+export function paintMatchFromCounts(c: PaintCounts): PaintMatch | null {
+  if (c.painted < PART_PAINT_MIN_PIXELS) return null;
+  if (c.solid >= PART_PAINT_MIN_PIXELS)
+    return { ratio: c.solidMatch / c.solid, translucent: false };
+  return { ratio: c.match / c.painted, translucent: true };
+}
+
+/** 矩形の中の画素を数える（純関数）/ Counts the pixels inside the rect (pure) */
+export function paintCounts(
+  shot: RawRgbImage,
+  onA: RawRgbImage,
+  onB: RawRgbImage,
+  rect: { x: number; y: number; width: number; height: number }
+): PaintCounts {
   const w = Math.min(shot.width, onA.width, onB.width);
   const h = Math.min(shot.height, onA.height, onB.height);
   const x0 = Math.max(0, Math.floor(rect.x));
@@ -450,9 +738,7 @@ export function paintMatch(
       }
     }
   }
-  if (painted < PART_PAINT_MIN_PIXELS) return null;
-  if (solid >= PART_PAINT_MIN_PIXELS) return { ratio: solidMatch / solid, translucent: false };
-  return { ratio: match / painted, translucent: true };
+  return { painted, match, solid, solidMatch };
 }
 
 /** `paintMatch` の割合だけを返す / The share from `paintMatch` only */
@@ -599,8 +885,21 @@ async function screenshotIsolated(
   page: Page,
   pids: readonly number[],
   fullPage: boolean,
-  timeoutMs: number
+  clock: ShotClock
 ): Promise<Buffer[]> {
+  await markGroup(page, pids);
+  const shots: Buffer[] = [];
+  for (let i = 0; i < PAINT_BACKDROPS.length; i++) {
+    await setBackdrop(page, PAINT_BACKDROPS[i]!);
+    // 残りの予算を残りの撮影の数で分ける / Split what is left over the shots still to take
+    const timeout = nextShotWaitMs(clock, PAINT_BACKDROPS.length - i);
+    shots.push(await page.screenshot({ fullPage, type: "png", timeout }));
+  }
+  return shots;
+}
+
+/** 組の候補にだけ隔離の印を付ける / Marks only this group's candidates for the isolation */
+async function markGroup(page: Page, pids: readonly number[]): Promise<void> {
   await page.evaluate(
     (a: { attr: string; iso: string; pids: number[] }) => {
       document.querySelectorAll("[" + a.iso + "]").forEach((e) => e.removeAttribute(a.iso));
@@ -611,27 +910,587 @@ async function screenshotIsolated(
     },
     { attr: PART_PID_ATTR, iso: ISO_ATTR, pids: [...pids] }
   );
-  const shots: Buffer[] = [];
+}
+
+/** 隔離の背景色を替える / Sets the isolation backdrop colour */
+async function setBackdrop(page: Page, color: string): Promise<void> {
+  await page.evaluate((c: string) => {
+    const sheet = (window as unknown as { __reftrixIso?: CSSStyleSheet }).__reftrixIso;
+    const rules = sheet?.cssRules;
+    const rule = rules ? (rules[rules.length - 1] as CSSStyleRule | undefined) : undefined;
+    rule?.style.setProperty("background", c, "important");
+  }, color);
+}
+
+/**
+ * 組の撮影を候補のある行の帯に絞るときの上下の余白（px）。帯の中に候補の外の標本（背景の確認）と、
+ * 枠の外へはみ出す子孫の描画が入るようにする。
+ * Rows of padding above and below a group's band, so the band holds samples outside the
+ * candidates (backdrop check) and subtree paint that spills outside a box.
+ */
+export const PAINT_BAND_PAD_PX = 64;
+
+/** 組の撮影の帯（スクリーンショットの画素座標）/ A group's capture band (screenshot pixels) */
+export interface PaintBand {
+  y: number;
+  height: number;
+}
+
+/**
+ * 組の候補を含む行の帯を求める（上下に余白、スクリーンショットの範囲に収める）。
+ * The band of rows holding a group's candidates, padded and clamped to the screenshot.
+ */
+export function paintBandFor(
+  rects: ReadonlyArray<{ y: number; height: number }>,
+  shotHeight: number,
+  pad: number = PAINT_BAND_PAD_PX
+): PaintBand | null {
+  if (rects.length === 0 || shotHeight <= 0) return null;
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const r of rects) {
+    top = Math.min(top, r.y);
+    bottom = Math.max(bottom, r.y + r.height);
+  }
+  const y = Math.max(0, Math.floor(top) - pad);
+  const end = Math.min(shotHeight, Math.ceil(bottom) + pad);
+  return end > y ? { y, height: end - y } : null;
+}
+
+/**
+ * 撮影 1 回の固定費を行数に直した値。freee.co.jp（1920 px 幅）での実測で、撮影は 1 回約 55 ms +
+ * 1,000 行あたり約 14 ms、decode は 1,000 行あたり約 5.5 ms なので、固定費は約 2,800 行分。
+ * One capture's fixed cost in rows. Measured on freee.co.jp (1920 px wide): a capture costs about
+ * 55 ms plus about 14 ms per 1,000 rows and decoding about 5.5 ms per 1,000 rows, so the fixed
+ * cost equals about 2,800 rows.
+ */
+export const PAINT_CAPTURE_FIXED_ROWS = 2800;
+
+/**
+ * 組の撮影で、候補の行の間がこの行数以下なら 1 枚にまとめる（統一ビューポート 2 枚分、固定費の
+ * 行数より短めにして撮影の回数を増やしすぎない）。それより長い隙間は撮らずに帯を分ける。
+ * Rows between a group's candidates up to which one capture covers both (two unified viewports,
+ * kept under the fixed cost in rows so the capture count does not grow much); a longer gap is
+ * skipped and the band is split.
+ */
+export const PAINT_CLIP_MERGE_GAP_PX = 2160;
+
+/**
+ * 組の撮影 1 枚の行数の目安（統一ビューポート 4 枚分）。長い範囲は行で分けて撮る。残りが余白程度
+ * なら前の帯に含めるので、1 枚は最大でこの行数 + 余白 2 本分（4,448 行）。帯で撮るとき decode
+ * した画素を同時に持つのは 2 枚 × 4,448 行まで（1920 px 幅で約 51 MB。分けなければ行数に比例し、
+ * 1920 × 15,000 のページでは 2 枚で約 173 MB）。フルページに戻る経路は画像全体を decode する。
+ * Target rows of one capture of a group (four unified viewports). A longer range is captured in
+ * row chunks; a remainder of about the padding joins the last band, so one shot has at most this
+ * plus two paddings (4,448 rows). On the band path at most two decoded images of 4,448 rows are
+ * held at once (about 51 MB at 1920 px wide; unsplit it grows with the page, about 173 MB for two
+ * images of a 1920 × 15,000 page). The full-page fallback decodes the whole image.
+ */
+export const PAINT_CLIP_MAX_ROWS = 4320;
+
+/**
+ * 組の候補を含む行を、隙間の短い範囲ごとにまとめ、各範囲を `maxRows` 行以下に分けた撮影の帯の列
+ * （上から順、重ならない）。各候補の行は帯のどれかに含まれる（上下に `pad` 行の余白、スクリーン
+ * ショットの範囲に収める）。
+ * The capture bands for a group: the candidates' padded rows merged across gaps of at most
+ * `mergeGap`, each range cut into pieces of at most `maxRows` rows (top to bottom, disjoint).
+ * Every candidate row lies in one of them (padded by `pad`, clamped to the screenshot).
+ */
+export function paintClipsFor(
+  rects: ReadonlyArray<{ y: number; height: number }>,
+  shotHeight: number,
+  pad: number = PAINT_BAND_PAD_PX,
+  mergeGap: number = PAINT_CLIP_MERGE_GAP_PX,
+  maxRows: number = PAINT_CLIP_MAX_ROWS
+): PaintBand[] {
+  if (shotHeight <= 0) return [];
+  const ranges = rects
+    .map((r): [number, number] => [
+      Math.max(0, Math.floor(r.y) - pad),
+      Math.min(shotHeight, Math.ceil(r.y + r.height) + pad),
+    ])
+    .filter(([lo, hi]) => hi > lo);
+  return cutRowRanges(mergeRowRanges(ranges, mergeGap), Math.max(1, Math.floor(maxRows)), pad);
+}
+
+/** 行の範囲を、隙間が `gap` 以下ならまとめる（上から順）/ Merges row ranges across gaps of at most `gap` */
+function mergeRowRanges(ranges: Array<[number, number]>, gap: number): Array<[number, number]> {
+  const merged: Array<[number, number]> = [];
+  for (const [lo, hi] of [...ranges].sort((p, q) => p[0] - q[0])) {
+    const last = merged[merged.length - 1];
+    if (last && lo - last[1] <= gap) last[1] = Math.max(last[1], hi);
+    else merged.push([lo, hi]);
+  }
+  return merged;
+}
+
+/**
+ * 各範囲を `step` 行ごとの帯に分ける。残りが余白程度なら前の帯に含める（余白だけの帯を撮らない）。
+ * Cuts each range into bands of `step` rows; a remainder of about the padding joins the last band
+ * (no band of padding only).
+ */
+function cutRowRanges(
+  ranges: ReadonlyArray<[number, number]>,
+  step: number,
+  pad: number
+): PaintBand[] {
+  const bands: PaintBand[] = [];
+  for (const [lo, hi] of ranges) {
+    let y = lo;
+    while (hi - y > step + 2 * pad) {
+      bands.push({ y, height: step });
+      y += step;
+    }
+    bands.push({ y, height: hi - y });
+  }
+  return bands;
+}
+
+/** 帯の行数の合計 / Total rows of the bands */
+function bandRows(bands: readonly PaintBand[]): number {
+  return bands.reduce((n, b) => n + b.height, 0);
+}
+
+/** 画像の行の範囲を、画素をコピーせずに取り出す / Rows of an image without copying pixels */
+export function rowsOf(image: RawRgbImage, y: number, height: number): RawRgbImage {
+  const start = Math.min(image.height, Math.max(0, y));
+  const end = Math.min(image.height, start + Math.max(0, height));
+  return {
+    data: image.data.subarray(start * image.width * 3, end * image.width * 3),
+    width: image.width,
+    height: end - start,
+  };
+}
+
+/** 帯の撮影に使う CDP セッション（Chromium のみ）/ CDP session for band captures (Chromium only) */
+async function openBandCapture(page: Page): Promise<CDPSession | null> {
+  try {
+    return await page.context().newCDPSession(page);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 隔離のもとで組の候補に印を付け、2 色の背景で帯だけを撮る。clip は文書座標の行（DPR 1 のとき
+ * スクリーンショットの画素と同じ）、`captureBeyondViewport` は Playwright のフルページ撮影と同じ。
+ * 同じ行のフルページ撮影と画素単位で一致する（optimizeForSpeed は PNG の圧縮を変えるだけ）。
+ * Under the isolation, marks the group and captures only its band over the two backdrops. The clip
+ * is in document rows (equal to screenshot pixels at DPR 1) and `captureBeyondViewport` matches
+ * Playwright's full-page capture, so the pixels equal the same rows of a full-page shot
+ * (optimizeForSpeed only changes the PNG compression).
+ */
+async function screenshotIsolatedBands(
+  page: Page,
+  session: CDPSession,
+  pids: readonly number[],
+  bands: readonly PaintBand[],
+  width: number,
+  clock: ShotClock
+): Promise<Buffer[][]> {
+  await markGroup(page, pids);
+  const shots: Buffer[][] = bands.map(() => []);
+  const total = PAINT_BACKDROPS.length * bands.length;
+  let taken = 0;
   for (const color of PAINT_BACKDROPS) {
-    await page.evaluate((c: string) => {
-      const sheet = (window as unknown as { __reftrixIso?: CSSStyleSheet }).__reftrixIso;
-      const rules = sheet?.cssRules;
-      const rule = rules ? (rules[rules.length - 1] as CSSStyleRule | undefined) : undefined;
-      rule?.style.setProperty("background", c, "important");
-    }, color);
-    shots.push(await page.screenshot({ fullPage, type: "png", timeout: timeoutMs }));
+    await setBackdrop(page, color);
+    for (let i = 0; i < bands.length; i++) {
+      const band = bands[i]!;
+      // 組の撮影すべてで締め切りを分ける / All captures of the group share the deadline
+      const waitMs = nextShotWaitMs(clock, total - taken++);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const result = await Promise.race([
+          session.send("Page.captureScreenshot", {
+            format: "png",
+            clip: { x: 0, y: band.y, width, height: band.height, scale: 1 },
+            captureBeyondViewport: true,
+            optimizeForSpeed: true,
+          }),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`band capture timeout after ${waitMs}ms`)),
+              waitMs
+            );
+          }),
+        ]);
+        shots[i]!.push(Buffer.from(result.data, "base64"));
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
   }
   return shots;
 }
 
+/** 描画確認 1 回分の状態 / State of one paint check */
+export interface PaintRun {
+  page: Page;
+  fullPage: boolean;
+  shot: RawRgbImage;
+  scaledWidth: number;
+  shotWidth: number;
+  shotHeight: number;
+  ratio: number;
+  inside: PartGeometryMap;
+  out: PartGeometryMap;
+  mismatched: PartGeometryMap;
+  /** 半透明の画素だけで一致した候補（重なり順で確かめるまで残さない）/ Translucent-only matches */
+  translucentOnly: PartGeometryMap;
+  bandSession: CDPSession | null;
+  checkedGroups: number;
+  staleGroups: number;
+  bandGroups: number;
+}
+
 /**
- * スクリーンショットにパーツ自身の描画が写っている候補だけを残す（覆う層・重なった canvas や
+ * 組の撮影。帯で撮ったときは帯ごとの 2 枚（`bands[i]` に `shots[i]`）、フルページで撮ったときは
+ * 帯が無く `shots[0]` が 2 枚。
+ * A group's captures: per band two shots (`shots[i]` for `bands[i]`) when captured as bands, or no
+ * bands and the two full-page shots in `shots[0]`.
+ */
+export interface GroupShots {
+  shots: Buffer[][];
+  bands: PaintBand[] | null;
+}
+
+/** スクリーンショットに収まる候補だけ（はみ出すと切り抜きが欠ける）/ Candidates inside the shot */
+function candidatesInsideShot(
+  geometry: PartGeometryMap,
+  scale: number,
+  shotWidth: number,
+  shotHeight: number
+): PartGeometryMap {
+  const inside: PartGeometryMap = new Map();
+  for (const [pid, g] of geometry) {
+    const fits =
+      g.x >= 0 &&
+      g.y >= 0 &&
+      (g.x + g.width) * scale <= shotWidth + 1 &&
+      (g.y + g.height) * scale <= shotHeight + 1;
+    if (fits) inside.set(pid, g);
+  }
+  return inside;
+}
+
+/** 組の候補の矩形をスクリーンショットの画素座標にする / Group rects in screenshot pixels */
+function scaledRects(
+  group: readonly number[],
+  inside: PartGeometryMap,
+  ratio: number
+): Array<{ x: number; y: number; width: number; height: number }> {
+  return group.map((pid) => {
+    const g = inside.get(pid)!;
+    return { x: g.x * ratio, y: g.y * ratio, width: g.width * ratio, height: g.height * ratio };
+  });
+}
+
+/**
+ * 次の組を始めるか。予算が正なら最初の組は必ず確認する。以後は、見込みの時間（`predictedMs`）が
+ * 残りの予算を超えるなら始めない。
+ * Whether to start the next group: with a positive budget the first group always runs; later ones
+ * only if their expected time (`predictedMs`) fits in what is left.
+ */
+export function shouldStartGroup(
+  budgetMs: number,
+  checkedGroups: number,
+  leftMs: number,
+  predictedMs: number
+): boolean {
+  if (budgetMs <= 0) return false;
+  return checkedGroups === 0 || (leftMs > 0 && leftMs >= predictedMs);
+}
+
+/**
+ * 組の費用の重み（撮る行数 + 撮影の回数 × 固定費の行数）。フルページで撮るときは画像の高さ 1 枚分。
+ * A group's cost weight: captured rows plus captures × the fixed cost in rows (one image of the
+ * screenshot's height for full-page shots).
+ */
+export function paintGroupWeight(bands: readonly PaintBand[] | null, shotHeight: number): number {
+  if (!bands) return shotHeight + PAINT_CAPTURE_FIXED_ROWS;
+  return bandRows(bands) + bands.length * PAINT_CAPTURE_FIXED_ROWS;
+}
+
+/**
+ * 次の組の見込みの時間: 確かめた組にかかった時間を重みで割った単価 × 次の組の重み。
+ * The next group's expected time: the time per weight of the groups checked so far times the
+ * next group's weight.
+ */
+export function predictGroupMs(spentMs: number, spentWeight: number, nextWeight: number): number {
+  if (spentWeight <= 0) return spentMs;
+  return (spentMs / spentWeight) * nextWeight;
+}
+
+/**
+ * 組の 2 枚を撮る。帯の撮影が使えればそれで、使えなければ（以後も）フルページで撮る。フルページの
+ * 撮影が失敗・時間切れなら null（描画確認をここで終える）。
+ * Takes a group's two shots: as a band when possible, otherwise (from then on) full-page. Returns
+ * null when the full-page shots fail or time out (the paint check stops there).
+ */
+async function captureGroupShots(
+  run: PaintRun,
+  group: readonly number[],
+  bands: readonly PaintBand[] | null,
+  clock: ShotClock
+): Promise<GroupShots | null> {
+  if (bands && bands.length > 0 && run.bandSession) {
+    try {
+      const shots = await screenshotIsolatedBands(
+        run.page,
+        run.bandSession,
+        group,
+        bands,
+        run.shotWidth,
+        clock
+      );
+      return { shots, bands: [...bands] };
+    } catch (error) {
+      // 予算切れならフルページに戻らずに終える（戻ると締め切りを越える、TDA M-1）
+      // Budget spent: stop here instead of falling back (that would overrun the deadline, TDA M-1)
+      if (error instanceof PaintBudgetSpentError || shotWaitMs(clock, 2) <= 0) {
+        logger.info("[PartLiveGeometry] Paint check stopped at the budget", {
+          checkedGroups: run.checkedGroups,
+        });
+        return null;
+      }
+      // 帯の撮影が使えなければ以後はフルページで撮る / Fall back to full-page shots from here on
+      logger.info("[PartLiveGeometry] Band capture unavailable; using full-page shots", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await run.bandSession.detach().catch(() => undefined);
+      run.bandSession = null;
+    }
+  }
+  try {
+    return {
+      shots: [await screenshotIsolated(run.page, group, run.fullPage, clock)],
+      bands: null,
+    };
+  } catch (error) {
+    logger.info("[PartLiveGeometry] Paint check stopped early", {
+      checkedGroups: run.checkedGroups,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * 組の 2 枚を判定に使えるか（帯なら大きさが帯と同じ、かつ古いフレームでない）。
+ * Whether a group's shots can be judged: a band must have the band's size, and the frame must
+ * not be stale.
+ */
+function groupShotsUsable(
+  a: RawRgbImage,
+  b: RawRgbImage,
+  view: RawRgbImage,
+  banded: boolean,
+  rects: ReadonlyArray<{ x: number; y: number; width: number; height: number }>
+): boolean {
+  if (banded && !bandShotsFit(a, b, view)) return false;
+  return isolationShotsValid(a, b, rects);
+}
+
+/** 帯の 2 枚が帯と同じ大きさか / Whether both band shots have the band's size */
+function bandShotsFit(a: RawRgbImage, b: RawRgbImage, view: RawRgbImage): boolean {
+  return (
+    a.width === view.width &&
+    b.width === view.width &&
+    a.height === view.height &&
+    b.height === view.height
+  );
+}
+
+/**
+ * 組の撮影で各候補を判定し、結果を run の集合に入れる。帯ごとに 2 枚を decode して同じ行の
+ * スクリーンショットと比べ、帯にまたがる候補は画素の数を足して判定する（1 枚で数えたのと同じ）。
+ * 大きさの合わない帯・古いフレームの帯にかかる候補は判定しない（残さない）。decode した画素は
+ * 帯ごとに捨てる。
+ * Judges each candidate of a group from its captures into the run's sets. Per band the two shots
+ * are decoded and compared with the same rows of the screenshot; a candidate spanning bands is
+ * judged on the summed pixel counts (the same as counting on one image). Candidates touching a
+ * band of the wrong size or a stale frame are not judged (kept none). Decoded pixels are dropped
+ * band by band.
+ */
+export async function judgeGroup(
+  run: PaintRun,
+  group: readonly number[],
+  scaled: ReadonlyArray<{ x: number; y: number; width: number; height: number }>,
+  captured: GroupShots
+): Promise<void> {
+  const pieces: Array<PaintBand | null> = captured.bands ?? [null];
+  const counts: PaintCounts[] = group.map(() => ({
+    painted: 0,
+    match: 0,
+    solid: 0,
+    solidMatch: 0,
+  }));
+  const unjudged = new Set<number>();
+  let stale = false;
+  if (captured.bands) run.bandGroups++;
+  for (let k = 0; k < pieces.length; k++) {
+    const usable = await countBand(
+      run,
+      pieces[k] ?? null,
+      captured.shots[k]!,
+      scaled,
+      counts,
+      unjudged
+    );
+    if (!usable) stale = true;
+  }
+  if (stale) run.staleGroups++;
+  recordJudgements(run, group, counts, unjudged);
+}
+
+/**
+ * 帯 1 本（フルページなら null）の 2 枚を decode して、かかる候補の画素を数えに足す。古いフレーム
+ * （または大きさの合わない撮影）なら、かかる候補を `unjudged` に入れて false を返す。
+ * Decodes one band's two shots (null for full-page) and adds the touching candidates' pixel counts.
+ * For a stale frame (or a shot of the wrong size) the touching candidates go to `unjudged` and the
+ * result is false.
+ */
+async function countBand(
+  run: PaintRun,
+  band: PaintBand | null,
+  shots: readonly Buffer[],
+  scaled: ReadonlyArray<{ x: number; y: number; width: number; height: number }>,
+  counts: PaintCounts[],
+  unjudged: Set<number>
+): Promise<boolean> {
+  const top = band ? band.y : 0;
+  const touching = rectsInRows(scaled, top, band ? band.y + band.height : Infinity);
+  if (touching.length === 0) return true;
+  // 2 枚は並行に decode する（sharp の作業スレッド）/ Decode both in parallel (sharp's threads)
+  const [a, b] = await Promise.all([
+    toRawRgb(shots[0]!, run.scaledWidth),
+    toRawRgb(shots[1]!, run.scaledWidth),
+  ]);
+  const view = band ? rowsOf(run.shot, band.y, band.height) : run.shot;
+  const shifted = scaled.map((r) => ({ ...r, y: r.y - top }));
+  if (!groupShotsUsable(a, b, view, band !== null, shifted)) {
+    for (const i of touching) unjudged.add(i);
+    return false;
+  }
+  for (const i of touching) addPaintCounts(counts[i]!, paintCounts(view, a, b, shifted[i]!));
+  return true;
+}
+
+/** 行の範囲 [top, bottom) にかかる矩形の番号 / Indexes of the rects touching rows [top, bottom) */
+function rectsInRows(
+  rects: ReadonlyArray<{ y: number; height: number }>,
+  top: number,
+  bottom: number
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i]!;
+    if (Math.floor(r.y) < bottom && Math.ceil(r.y + r.height) > top) out.push(i);
+  }
+  return out;
+}
+
+/** 数えた画素から各候補を判定して run の集合に入れる / Records each candidate's decision */
+function recordJudgements(
+  run: PaintRun,
+  group: readonly number[],
+  counts: readonly PaintCounts[],
+  unjudged: ReadonlySet<number>
+): void {
+  for (let i = 0; i < group.length; i++) {
+    if (unjudged.has(i)) continue;
+    const pid = group[i]!;
+    const g = run.inside.get(pid)!;
+    const m = paintMatchFromCounts(counts[i]!);
+    if (m === null) continue;
+    if (m.ratio < PART_PAINT_MATCH_MIN) run.mismatched.set(pid, g);
+    else if (m.translucent) run.translucentOnly.set(pid, g);
+    else run.out.set(pid, g);
+  }
+}
+
+/**
+ * 予算切れで確かめられなかった組の候補を、位置を保存しないパーツとして返す（従来の経路と同じ扱い）。
+ * Candidates of the groups the budget did not reach, as parts without a stored position (as on the
+ * usual path).
+ */
+function unverifiedFrom(
+  groups: readonly number[][],
+  from: number,
+  inside: PartGeometryMap
+): PartGeometryMap {
+  const unverified: PartGeometryMap = new Map();
+  for (const group of groups.slice(from)) {
+    for (const pid of group) unverified.set(pid, { ...inside.get(pid)!, unverified: true });
+  }
+  return unverified;
+}
+
+/**
+ * 画素が一致しなかった候補と半透明の画素だけで一致した候補を重なり順で確かめ、残すものを out に
+ * 入れる。重なり順が無いときは半透明だけの一致も残さない（同系色の不透明な覆いと見分けられないため、
+ * TDA-PPA-M-1）。
+ * Confirms by paint order the mismatched candidates and those matched on translucent pixels only,
+ * adding the kept ones to `out`; without a paint order the latter are dropped too (a
+ * similar-coloured opaque layer cannot be told apart, TDA-PPA-M-1).
+ */
+async function confirmByPaintOrder(
+  run: PaintRun,
+  snapshot: unknown,
+  deadlineAt: number,
+  now: () => number
+): Promise<{ rescued: number; translucentConfirmed: number }> {
+  const counts = { rescued: 0, translucentConfirmed: 0 };
+  if ((run.mismatched.size === 0 && run.translucentOnly.size === 0) || snapshot === null) {
+    return counts;
+  }
+  // 半透明だけの一致を先に渡す（処理量の上限で切られるのは後ろの候補）
+  // Translucent-only matches go first: the work cap cuts the later candidates
+  const ask: PartGeometryMap = new Map([...run.translucentOnly, ...run.mismatched]);
+  const viewport = await viewportOf(run.page);
+  for (const pid of findPaintOrderRescues(snapshot, ask, viewport, { deadlineAt, now })) {
+    run.out.set(pid, ask.get(pid)!);
+    if (run.translucentOnly.has(pid)) counts.translucentConfirmed++;
+    else counts.rescued++;
+  }
+  return counts;
+}
+
+/** 重なり順のスナップショット（撮影前に撮ったものがあればそれ）/ The paint-order snapshot */
+async function paintOrderSnapshotFor(
+  page: Page,
+  paintOrder: { snapshot: unknown } | undefined,
+  hasCandidates: boolean,
+  budgetMs: number
+): Promise<unknown> {
+  if (paintOrder !== undefined) return paintOrder.snapshot;
+  if (!hasCandidates) return null;
+  return capturePaintOrderSnapshot(page, Math.min(PART_PAINT_ORDER_TIMEOUT_MS, budgetMs));
+}
+
+/** スクリーンショットの大きさと DPR / Screenshot size and device pixel ratio */
+async function shotMetrics(
+  page: Page,
+  screenshot: Buffer
+): Promise<{ shotWidth: number; shotHeight: number; scale: number }> {
+  const meta = await sharp(screenshot).metadata();
+  const dpr: unknown = await page.evaluate(() => window.devicePixelRatio);
+  const scale = typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return { shotWidth: meta.width ?? 0, shotHeight: meta.height ?? 0, scale };
+}
+
+/**
+ * スクリーンショットにパーツ自身の描画が写っている候補だけに位置を残す（覆う層・重なった canvas や
  * 動画・まだ描かれていない要素を外す）。画素が一致しなかった候補のうち、重なり順で見て上に
  * 半透明の層や少しの文字しかないもの（グラデーションや見出しが重なるカード画像など）は残す。
- * Keeps only candidates whose own paint shows in the screenshot (drops parts under overlays,
- * covering canvases or videos, and elements that paint nothing). Candidates whose pixels did not
- * match are kept when paint order shows only translucent layers or a little text above them
- * (e.g. a card image under a gradient and a caption).
+ * 予算が届かなかった組の候補は `unverified`（位置なし）で残す。`priority` があれば組を
+ * `groupForPaintCheck` で作って並べ、抽出が残しそうな候補に予算を先に届ける。
+ * Keeps a position only for candidates whose own paint shows in the screenshot (drops parts under
+ * overlays, covering canvases or videos, and elements that paint nothing). Candidates whose pixels
+ * did not match are kept when paint order shows only translucent layers or a little text above
+ * them (e.g. a card image under a gradient and a caption). Candidates of groups the budget does
+ * not reach stay as `unverified` (no position). With `priority` the groups are built and ordered by
+ * `groupForPaintCheck`, so the budget reaches the candidates extraction will keep first.
  */
 export async function keepPaintedGeometry(
   page: Page,
@@ -640,137 +1499,173 @@ export async function keepPaintedGeometry(
   fullPage: boolean,
   budgetMs: number = PART_PAINT_CHECK_BUDGET_MS,
   now: () => number = Date.now,
-  paintOrder?: { snapshot: unknown }
+  paintOrder?: { snapshot: unknown },
+  priority?: ReadonlySet<number>
 ): Promise<PartGeometryMap> {
   if (geometry.size === 0) return geometry;
   const startedAt = now();
-  const meta = await sharp(screenshot).metadata();
-  const shotWidth = meta.width ?? 0;
-  const shotHeight = meta.height ?? 0;
-  const dpr: unknown = await page.evaluate(() => window.devicePixelRatio);
-  const scale = typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-  const ratio = scale * PAINT_SCALE;
+  const { shotWidth, shotHeight, scale } = await shotMetrics(page, screenshot);
   const scaledWidth = Math.max(1, Math.round(shotWidth * PAINT_SCALE));
-  // スクリーンショットからはみ出す要素は切り抜きが欠けるので外す / Rects cut by the shot are dropped
-  const inside: PartGeometryMap = new Map();
-  for (const [pid, g] of geometry) {
-    if (
-      g.x >= 0 &&
-      g.y >= 0 &&
-      (g.x + g.width) * scale <= shotWidth + 1 &&
-      (g.y + g.height) * scale <= shotHeight + 1
-    ) {
-      inside.set(pid, g);
-    }
-  }
-  const shot = await toRawRgb(screenshot, scaledWidth);
-  const out: PartGeometryMap = new Map();
-  const mismatched: PartGeometryMap = new Map();
-  // 半透明の画素だけで一致した候補（重なり順で確かめるまで残さない）
-  // Candidates matched on translucent pixels only (kept only once the paint order confirms them)
-  const translucentOnly: PartGeometryMap = new Map();
+  const inside = candidatesInsideShot(geometry, scale, shotWidth, shotHeight);
   // 重なり順は隔離の撮影より前に撮る（隔離を外すと transition が動き出し、止めたアニメーションの
-  // もとでは覆いが「非表示」のまま残るため）。撮影前に撮ったものがあればそれを使う。
+  // もとでは覆いが「非表示」のまま残るため）。
   // Take the paint-order snapshot before any isolated shot (removing the isolation starts CSS
-  // transitions, which stay at their start while animations are paused); prefer one taken
-  // before the screenshot.
-  const snapshot =
-    paintOrder !== undefined
-      ? paintOrder.snapshot
-      : inside.size > 0
-        ? await capturePaintOrderSnapshot(page, Math.min(PART_PAINT_ORDER_TIMEOUT_MS, budgetMs))
-        : null;
-  // 候補の多い組から確認する（予算切れで内側の小さなパーツが先に落ちないように）
-  // Check the largest groups first so a budget cut does not drop the inner, smaller parts first
-  const groups = groupDisjointRects(inside).sort((p, q) => q.length - p.length);
-  let checkedGroups = 0;
-  let staleGroups = 0;
-  const reserveMs = Math.min(PAINT_RESCUE_RESERVE_MAX_MS, budgetMs * PAINT_RESCUE_RESERVE_SHARE);
-  if (groups.length > 0) await installIsolation(page);
-  try {
-    for (const group of groups) {
-      const left = budgetMs - reserveMs - (now() - startedAt);
-      if (left <= 0) break;
-      // 2 枚の撮影で残りの予算を分ける。時間切れなら確認済みの組だけで終える（予算を守る）
-      // The two shots share the remaining budget; on a timeout stop with the groups checked so far
-      let onA: Buffer | undefined;
-      let onB: Buffer | undefined;
-      try {
-        [onA, onB] = await screenshotIsolated(
-          page,
-          group,
-          fullPage,
-          Math.max(PAINT_MIN_SHOT_TIMEOUT_MS, left / 2)
-        );
-      } catch (error) {
-        logger.info("[PartLiveGeometry] Paint check stopped early", {
-          checkedGroups,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        break;
-      }
-      checkedGroups++;
-      const a = await toRawRgb(onA!, scaledWidth);
-      const b = await toRawRgb(onB!, scaledWidth);
-      const scaled = group.map((pid) => {
-        const g = inside.get(pid)!;
-        return { x: g.x * ratio, y: g.y * ratio, width: g.width * ratio, height: g.height * ratio };
-      });
-      if (!isolationShotsValid(a, b, scaled)) {
-        // 古いフレーム: この組は確かめられなかったので残さない / Stale frame: keep none of this group
-        staleGroups++;
-        continue;
-      }
-      for (const pid of group) {
-        const g = inside.get(pid)!;
-        const m = paintMatch(shot, a, b, {
-          x: g.x * ratio,
-          y: g.y * ratio,
-          width: g.width * ratio,
-          height: g.height * ratio,
-        });
-        if (m === null) continue;
-        if (m.ratio < PART_PAINT_MATCH_MIN) mismatched.set(pid, g);
-        else if (m.translucent) translucentOnly.set(pid, g);
-        else out.set(pid, g);
-      }
-    }
-  } finally {
-    if (groups.length > 0) await removeIsolation(page);
-  }
-  // 画素が一致しなかった候補と半透明の画素だけで一致した候補を重なり順で確かめる。重なり順が
-  // 無いときは半透明だけの一致も残さない（同系色の不透明な覆いと見分けられないため、TDA-PPA-M-1）。
-  // Check by paint order both the mismatched candidates and those matched on translucent pixels
-  // only; without a paint order the latter are dropped too (a similar-coloured opaque layer
-  // cannot be told apart, TDA-PPA-M-1).
-  let rescued = 0;
-  let translucentConfirmed = 0;
-  if ((mismatched.size > 0 || translucentOnly.size > 0) && snapshot !== null) {
-    // 半透明だけの一致を先に渡す（処理量の上限で切られるのは後ろの候補）
-    // Translucent-only matches go first: the work cap cuts the later candidates
-    const ask: PartGeometryMap = new Map([...translucentOnly, ...mismatched]);
-    for (const pid of findPaintOrderRescues(snapshot, ask, await viewportOf(page), {
-      deadlineAt: startedAt + budgetMs,
-      now,
-    })) {
-      out.set(pid, ask.get(pid)!);
-      if (translucentOnly.has(pid)) translucentConfirmed++;
-      else rescued++;
-    }
-  }
+  // transitions, which stay at their start while animations are paused).
+  const snapshot = await paintOrderSnapshotFor(page, paintOrder, inside.size > 0, budgetMs);
+  // 抽出が残しそうな候補（priority）があれば、それを多く含む組から確認する。無ければ候補の多い組から
+  // （予算切れで内側の小さなパーツが先に落ちないように）
+  // With a priority set (candidates extraction is likely to keep), check the groups holding most of
+  // them first; otherwise the largest groups first (so a budget cut does not drop the inner, smaller
+  // parts first)
+  const groups = paintGroupsFor(inside, priority);
+  // 帯の撮影は DPR 1 のフルページだけ（clip の行がスクリーンショットの画素と一致する）
+  // Band captures only for full-page shots at DPR 1 (clip rows equal screenshot pixels)
+  const useBands = groups.length > 0 && fullPage && scale === 1 && PAINT_SCALE === 1;
+  const run: PaintRun = {
+    page,
+    fullPage,
+    shot: await toRawRgb(screenshot, scaledWidth),
+    scaledWidth,
+    shotWidth,
+    shotHeight,
+    ratio: scale * PAINT_SCALE,
+    inside,
+    out: new Map(),
+    mismatched: new Map(),
+    translucentOnly: new Map(),
+    bandSession: useBands ? await openBandCapture(page) : null,
+    checkedGroups: 0,
+    staleGroups: 0,
+    bandGroups: 0,
+  };
+  const groupIndex = await checkGroups(run, groups, budgetMs, startedAt, now);
+  const unverified = unverifiedFrom(groups, groupIndex, inside);
+  const confirmed = await confirmByPaintOrder(run, snapshot, startedAt + budgetMs, now);
   logger.info("[PartLiveGeometry] Paint check", {
     candidates: geometry.size,
     groups: groups.length,
-    checkedGroups,
-    kept: out.size,
-    rescuedByPaintOrder: rescued,
-    translucentOnly: translucentOnly.size,
-    translucentConfirmed,
+    checkedGroups: run.checkedGroups,
+    kept: run.out.size,
+    rescuedByPaintOrder: confirmed.rescued,
+    translucentOnly: run.translucentOnly.size,
+    translucentConfirmed: confirmed.translucentConfirmed,
     paintOrderSnapshot: snapshot !== null,
-    staleGroups,
+    staleGroups: run.staleGroups,
+    bandGroups: run.bandGroups,
+    unverified: unverified.size,
     durationMs: now() - startedAt,
   });
-  return out;
+  for (const [pid, g] of unverified) run.out.set(pid, g);
+  return run.out;
+}
+
+/**
+ * 予算の中で組を順に撮って判定し、確かめた組の数（= 届かなかった最初の組の番号）を返す。
+ * Captures and judges groups in order within the budget; returns how many were checked (the
+ * index of the first group not reached).
+ */
+async function checkGroups(
+  run: PaintRun,
+  groups: readonly number[][],
+  budgetMs: number,
+  startedAt: number,
+  now: () => number
+): Promise<number> {
+  const reserveMs = Math.min(PAINT_RESCUE_RESERVE_MAX_MS, budgetMs * PAINT_RESCUE_RESERVE_SHARE);
+  let spentMs = 0;
+  let spentWeight = 0;
+  let groupIndex = 0;
+  const judging = new PendingJudgement(now);
+  if (groups.length > 0) await installIsolation(run.page);
+  try {
+    for (; groupIndex < groups.length; groupIndex++) {
+      const left = budgetMs - reserveMs - (now() - startedAt);
+      const group = groups[groupIndex]!;
+      const scaled = scaledRects(group, run.inside, run.ratio);
+      // 帯は候補のある行だけ（隙間の長い行は撮らない）、1 枚は PAINT_CLIP_MAX_ROWS 行まで
+      // Bands cover only the candidates' rows (long gaps are skipped), at most PAINT_CLIP_MAX_ROWS each
+      const bands = run.bandSession ? paintClipsFor(scaled, run.shotHeight) : null;
+      const weight = paintGroupWeight(bands, run.shotHeight);
+      const predictedMs = predictGroupMs(spentMs, spentWeight, weight);
+      // 最後の判定（ループの後で待つ）も予算に入れる: 直前の判定にかかった時間を残りから引く
+      // The last judgement (awaited after the loop) counts too: the previous judgement's time is
+      // kept out of what is left
+      const usable = left - judging.lastMs;
+      if (!shouldStartGroup(budgetMs, run.checkedGroups, usable, predictedMs)) break;
+      const groupStartedAt = now();
+      // 組の撮影すべてで残りの予算を分ける（注入された時計で測る）。時間切れなら確認済みの組だけで
+      // 終える（予算を守る）。最初の組だけは 1 枚あたり PAINT_MIN_SHOT_TIMEOUT_MS まで待つ
+      // All captures of the group share what is left, on the injected clock; on a timeout stop with
+      // the groups checked so far. Only the first group waits at least PAINT_MIN_SHOT_TIMEOUT_MS
+      const clock: ShotClock = {
+        endAt: groupStartedAt + Math.max(0, usable),
+        now,
+        floorMs: run.checkedGroups === 0 ? PAINT_MIN_SHOT_TIMEOUT_MS : 0,
+      };
+      const captured = await captureGroupShots(run, group, bands, clock);
+      if (!captured) break;
+      run.checkedGroups++;
+      // 前の組の判定を待ってから、この組の判定を始める。判定（decode と画素の比較）は次の組の撮影
+      // （ブラウザ側の時間）と重なる。decode した画素を持つのは 1 組分まで
+      // Wait for the previous group's judgement, then start this one's; judging (decode and
+      // pixel comparison) overlaps the next group's capture (browser time). Decoded pixels are
+      // held for one group at a time
+      await judging.wait();
+      judging.start(judgeGroup(run, group, scaled, captured));
+      spentMs += now() - groupStartedAt;
+      // フルページに戻ったときは実際に撮った形で重みを数える / Weigh what was actually captured
+      spentWeight += paintGroupWeight(captured.bands, run.shotHeight);
+    }
+    await judging.wait();
+  } finally {
+    if (groups.length > 0) await removeIsolation(run.page);
+    await run.bandSession?.detach().catch(() => undefined);
+  }
+  return groupIndex;
+}
+
+/**
+ * 実行中の組の判定（1 つまで）。失敗はすぐに受け取って覚え、`wait` で投げる（待つ前に未処理の
+ * reject にならない）。
+ * The group judgement in flight (at most one). A failure is caught at once and rethrown by
+ * `wait`, so it is never an unhandled rejection before it is awaited.
+ */
+export class PendingJudgement {
+  private pending: Promise<void> | null = null;
+  private error: unknown = null;
+  private failed = false;
+  /** 直前に終わった判定にかかった時間（ms）/ Time the last finished judgement took (ms) */
+  lastMs = 0;
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  start(work: Promise<void>): void {
+    const startedAt = this.now();
+    this.pending = work
+      .catch((error: unknown) => {
+        this.failed = true;
+        this.error = error;
+      })
+      .finally(() => {
+        this.lastMs = this.now() - startedAt;
+      });
+  }
+
+  async wait(): Promise<void> {
+    const p = this.pending;
+    this.pending = null;
+    if (p) await p;
+    if (this.failed) {
+      this.failed = false;
+      throw this.error;
+    }
+  }
+}
+
+/** 描画確認の組（優先する候補があれば `groupForPaintCheck`、無ければ大きい順）/ Paint-check groups */
+function paintGroupsFor(inside: PartGeometryMap, priority?: ReadonlySet<number>): number[][] {
+  if (priority) return groupForPaintCheck(inside, priority);
+  return groupDisjointRects(inside).sort((p, q) => q.length - p.length);
 }
 
 /** ビューポートの大きさ（取れなければ 0 × 0）/ Viewport size (0 × 0 when unknown) */
@@ -806,6 +1701,125 @@ export function groupDisjointRects(geometry: PartGeometryMap): number[][] {
 }
 
 /**
+ * 描画確認の優先度を決める帯の高さ（px）。抽出はセクションごと・タイプごとに上限
+ * （`maxPartsPerType`）まで選ぶが、取り込みの時点ではセクションが決まっていないので、ページを
+ * この高さの帯に分けてセクションの代わりにする。帯はセクションより小さめにする（統一ビューポート
+ * 1080px の半分。帯が小さいほど優先する候補が増え、セクションの枠を取りこぼしにくい）。
+ * Height (px) of the slabs that stand in for sections when ranking the paint check. Extraction keeps
+ * up to `maxPartsPerType` per type and section, but sections are not known at ingest, so the page is
+ * cut into slabs of this height instead. Slabs are kept smaller than a section (half the unified
+ * 1080px viewport): smaller slabs prioritize more candidates and miss fewer section slots.
+ */
+export const PART_PAINT_PRIORITY_SLAB_PX = 540;
+
+/**
+ * 帯とタイプごとに、文書順で先頭からこの数の候補を優先する（抽出のタイプ別の上限と同じ）。
+ * Per slab and type, this many candidates in document order are prioritized (extraction's per-type
+ * cap).
+ */
+export const PART_PAINT_PRIORITY_PER_TYPE = DEFAULT_PART_EXTRACTION_CONFIG.maxPartsPerType;
+
+/**
+ * 描画確認で先に確かめる候補（抽出が残しそうなもの）を選ぶ。位置を測れた候補を、上端の y で
+ * `slabPx` の帯に分け、帯とタイプごとに番号の小さい順（= 文書順）で `perType` 件まで選ぶ。
+ * タイプの分からない候補は選ばない。
+ * Picks the candidates the paint check should reach first (the ones extraction is likely to keep):
+ * measured candidates are put in `slabPx` slabs by their top y, and per slab and type the first
+ * `perType` by pid (document order) are picked. Candidates of unknown type are not picked.
+ */
+export function paintCheckPriority(
+  geometry: PartGeometryMap,
+  types: ReadonlyMap<number, PartType>,
+  slabPx: number = PART_PAINT_PRIORITY_SLAB_PX,
+  perType: number = PART_PAINT_PRIORITY_PER_TYPE
+): Set<number> {
+  const slab = Math.max(1, slabPx);
+  const counts = new Map<string, number>();
+  const out = new Set<number>();
+  for (const pid of [...geometry.keys()].sort((p, q) => p - q)) {
+    const g = geometry.get(pid)!;
+    const type = types.get(pid);
+    if (!type || !hasPosition(g)) continue;
+    const key = `${Math.floor(Math.max(0, g.y) / slab)}:${type}`;
+    const n = counts.get(key) ?? 0;
+    if (n >= perType) continue;
+    counts.set(key, n + 1);
+    out.add(pid);
+  }
+  return out;
+}
+
+/** 描画確認の組（メンバー・行の範囲・優先する候補の数）/ A paint-check group under construction */
+interface PaintGroup {
+  members: Array<[number, PartLiveGeometry]>;
+  top: number;
+  bottom: number;
+  priority: number;
+}
+
+function rectsOverlap(p: PartLiveGeometry, q: PartLiveGeometry): boolean {
+  return p.x < q.x + q.width && q.x < p.x + p.width && p.y < q.y + q.height && q.y < p.y + p.height;
+}
+
+function joinGroup(group: PaintGroup, item: [number, PartLiveGeometry], isPriority: boolean): void {
+  const g = item[1];
+  group.members.push(item);
+  group.top = Math.min(group.top, g.y);
+  group.bottom = Math.max(group.bottom, g.y + g.height);
+  if (isPriority) group.priority++;
+}
+
+/**
+ * 優先する候補を考えて、互いに重ならない矩形の組に分ける（入れ子も重なりとみなす）。まず優先する
+ * 候補を小さい順に、入る最初の組へ入れる（小さい葉の候補が同じ組にまとまり、1 組で多くの優先候補を
+ * 確かめられる）。残りの候補は小さい順に、重ならず、優先する候補のある組ならその行の範囲に収まる
+ * 最初の組へ相乗りさせ（撮影する行は増えない）、入らなければ新しい組にする。並びは、優先する候補の
+ * 多い組から、同数なら候補の多い組から。
+ * Splits the rects into non-overlapping groups (nesting counts as overlap) with the priority set in
+ * mind. Priority candidates go first, smallest first, into the first group they fit (small leaf
+ * candidates land together, so one group checks many of them). The other candidates, smallest
+ * first, join the first group they do not overlap (within its row range when it holds priority
+ * candidates, so no extra rows are captured), or else start a new group. Groups are ordered by
+ * priority count, then size, both descending.
+ */
+export function groupForPaintCheck(
+  geometry: PartGeometryMap,
+  priority: ReadonlySet<number>
+): number[][] {
+  const area = (g: PartLiveGeometry): number => g.width * g.height;
+  const items = [...geometry].sort((p, q) => area(p[1]) - area(q[1]) || p[0] - q[0]);
+  const groups: PaintGroup[] = [];
+  const fits = (gr: PaintGroup, g: PartLiveGeometry): boolean =>
+    gr.members.every(([, m]) => !rectsOverlap(m, g));
+  for (const item of items.filter(([pid]) => priority.has(pid))) {
+    const group = groups.find((gr) => fits(gr, item[1]));
+    if (group) joinGroup(group, item, true);
+    else
+      groups.push({
+        members: [item],
+        top: item[1].y,
+        bottom: item[1].y + item[1].height,
+        priority: 1,
+      });
+  }
+  for (const item of items.filter(([pid]) => !priority.has(pid))) {
+    const g = item[1];
+    const inRows = (gr: PaintGroup): boolean =>
+      gr.priority === 0 || (g.y >= gr.top && g.y + g.height <= gr.bottom);
+    const group = groups.find((gr) => inRows(gr) && fits(gr, g));
+    if (group) joinGroup(group, item, false);
+    else groups.push({ members: [item], top: g.y, bottom: g.y + g.height, priority: 0 });
+  }
+  return groups
+    .map((gr, i) => ({ gr, i }))
+    .sort(
+      (p, q) =>
+        q.gr.priority - p.gr.priority || q.gr.members.length - p.gr.members.length || p.i - q.i
+    )
+    .map(({ gr }) => gr.members.map(([pid]) => pid));
+}
+
+/**
  * 番号を振った要素のうち、パーツ種別に当たるものの番号だけを返す（抽出と同じ判定）。
  * Returns the pids whose tag / class / role identify a part type (same rule as extraction).
  */
@@ -818,6 +1832,41 @@ export function selectPartCandidatePids(metas: readonly NumberedElementMeta[]): 
 }
 
 /**
+ * 番号 → パーツ種別（抽出と同じ判定、種別の無い要素は入れない）。
+ * pid → part type (same rule as extraction; elements without a type are left out).
+ */
+export function partTypesByPid(metas: readonly NumberedElementMeta[]): Map<number, PartType> {
+  const out = new Map<number, PartType>();
+  for (const m of metas) {
+    const type = identifyPartTypeFromAttrs(m.tagName, m.classAttr, m.role);
+    if (type !== null) out.set(m.pid, type);
+  }
+  return out;
+}
+
+/**
+ * 描画確認の予算（ms）。上限・取り込みの締め切りまでの残りから余裕を引いたもの・取り込みに
+ * ここまでかかった時間の `PART_PAINT_CHECK_SHARE` 倍の最小。
+ * The paint-check budget (ms): the smallest of the cap, what is left before the ingest deadline
+ * minus the margin, and `PART_PAINT_CHECK_SHARE` of the time the ingest has taken so far.
+ */
+export function paintCheckBudgetMs(
+  deadlineAt?: number,
+  now: number = Date.now(),
+  startedAt?: number
+): number {
+  const byDeadline =
+    deadlineAt === undefined
+      ? PART_PAINT_CHECK_BUDGET_MS
+      : deadlineAt - now - PART_PAINT_DEADLINE_MARGIN_MS;
+  const byShare =
+    startedAt === undefined
+      ? PART_PAINT_CHECK_BUDGET_MS
+      : Math.max(0, now - startedAt) * PART_PAINT_CHECK_SHARE;
+  return Math.min(PART_PAINT_CHECK_BUDGET_MS, byDeadline, byShare);
+}
+
+/**
  * 取り込み 1 回分の測定。`start` → `page.content()` → `beforeScreenshot` → screenshot →
  * `afterScreenshot` の順に呼ぶ。失敗しても例外は投げず、位置なし（null）で続ける。
  * One ingest's measurement: call start → page.content() → beforeScreenshot → screenshot →
@@ -825,19 +1874,51 @@ export function selectPartCandidatePids(metas: readonly NumberedElementMeta[]): 
  */
 export class PartGeometryCapture {
   private candidates: number[] = [];
+  private candidateTypes = new Map<number, PartType>();
   private before: PartGeometryMap | null = null;
   private duplicates = new Set<number>();
   private failed = false;
   private animationSession: CDPSession | null = null;
   private paintOrderSnapshot: unknown = null;
+  private numbered = false;
+
+  /**
+   * 番号を振れたか（セクションの実測が番号を共有する、ADR-0056）。
+   * Whether numbering succeeded (section geometry shares the numbering, ADR-0056).
+   */
+  get isNumbered(): boolean {
+    return this.numbered;
+  }
 
   /** 番号を振り、パーツ候補を決める / Numbers elements and picks part candidates */
   async start(page: Page): Promise<void> {
     try {
-      this.candidates = selectPartCandidatePids(await assignPartPids(page));
+      const metas = await assignPartPids(page);
+      this.numbered = true;
+      this.candidates = selectPartCandidatePids(metas);
+      this.candidateTypes = partTypesByPid(metas);
     } catch (error) {
       this.fail("assign", error);
     }
+  }
+
+  /** 描画確認が動くか（測れた候補があり、締め切りまでに予算が残る）/ Whether a paint check will run */
+  private paintCheckWillRun(deadlineAt: number | undefined): boolean {
+    const positioned = [...(this.before?.values() ?? [])].some(hasPosition);
+    return positioned && paintCheckBudgetMs(deadlineAt) > 0;
+  }
+
+  /**
+   * パーツ候補の番号（実測が null のとき style だけを測る経路が使う）。
+   * Part candidate pids (used by the styles-only read when the live geometry comes back null).
+   */
+  get candidatePids(): readonly number[] {
+    return this.candidates;
+  }
+
+  /** 2 回以上現れた番号（使わない）/ Pids that occurred more than once (not used) */
+  get duplicatePids(): ReadonlySet<number> {
+    return this.duplicates;
   }
 
   /**
@@ -855,7 +1936,7 @@ export class PartGeometryCapture {
    * check ends (fewer elements moving during the shot or changing between the isolated shots);
    * `release` resumes them.
    */
-  async beforeScreenshot(page: Page): Promise<void> {
+  async beforeScreenshot(page: Page, deadlineAt?: number): Promise<void> {
     if (this.failed || this.candidates.length === 0) return;
     await this.pauseAnimations(page);
     try {
@@ -864,6 +1945,11 @@ export class PartGeometryCapture {
       this.fail("measure-before", error);
       return;
     }
+    // 描画確認をしないと分かっていれば重なり順は撮らない（測れた候補が無い・締め切りまでに予算が
+    // 残らない。tracked L-12）
+    // Skip the paint order when no paint check will run: no measured candidate, or no budget left
+    // before the ingest deadline (tracked L-12)
+    if (!this.paintCheckWillRun(deadlineAt)) return;
     // 重なり順はスクリーンショットの前に撮る（大きなページでは撮影後の取得がブラウザの後処理を
     // 待って数十秒かかる）。止めたアニメーションと同じセッションを使う。
     // Take the paint order before the screenshot (on large pages a capture after the shot waits
@@ -898,45 +1984,58 @@ export class PartGeometryCapture {
   }
 
   /**
-   * スクリーンショット直後に測り直し、ずれなかったものだけを返す。fullPage でないときは
-   * スクリーンショットに写る範囲（先頭のビューポート）に収まる要素だけを残す。
-   * Re-measures after the screenshot and keeps only stable elements; for a viewport-only
-   * screenshot keeps only elements inside the first viewport.
+   * スクリーンショット直後に測り直し、ずれず、描画確認を通ったものだけに位置を残す。それ以外の
+   * 測った候補（ずれた・切り取られた・描画が写らない・確認が届かない・fullPage でないときの先頭の
+   * ビューポート外）は捨てずに位置なし（`unverified`）で返し、非表示と確かめた候補は `hidden` で返す。
+   * Re-measures after the screenshot and keeps a position only for elements that stayed put and
+   * passed the paint check. Every other measured candidate (moved, clipped, paint not shown, not
+   * reached, outside the first viewport for a viewport-only shot) comes back without a position
+   * (`unverified`), never dropped; proven-hidden ones come back as `hidden`.
    */
   async afterScreenshot(
     page: Page,
     fullPage: boolean,
     viewportHeight: number,
     screenshot?: Buffer,
-    deadlineAt?: number
+    deadlineAt?: number,
+    startedAt?: number
   ): Promise<PartGeometryMap | null> {
     if (this.failed || !this.before) {
       await this.release();
       return null;
     }
     try {
-      const after = await measurePartGeometry(page, [...this.before.keys()], false);
-      const stable = keepStableGeometry(this.before, after);
+      const positioned = positionedOnly(this.before);
+      const after = await measurePartGeometry(page, [...positioned.keys()], false);
+      const stable = keepStableGeometry(positioned, after);
       for (const pid of this.duplicates) stable.delete(pid);
       if (!fullPage) {
         for (const [pid, g] of stable) {
           if (g.y < 0 || g.y + g.height > viewportHeight) stable.delete(pid);
         }
       }
-      let kept = stable;
+      let checked = stable;
       if (screenshot) {
-        const budget = Math.min(
-          PART_PAINT_CHECK_BUDGET_MS,
-          deadlineAt === undefined
-            ? PART_PAINT_CHECK_BUDGET_MS
-            : deadlineAt - Date.now() - PART_PAINT_DEADLINE_MARGIN_MS
+        if (paintCheckBudgetMs(deadlineAt) <= 0) {
+          return this.skip("no time left before the ingest deadline");
+        }
+        // 予算が割合で 0 に近くても最初の組は確認する（keepPaintedGeometry は最初の組を必ず始める）
+        // Even a near-zero share budget checks the first group (keepPaintedGeometry always starts it)
+        const budget = Math.max(1, paintCheckBudgetMs(deadlineAt, Date.now(), startedAt));
+        // 抽出が残しそうな候補を先に確かめる（PLG-DEFAULT-M-1）/ Reach the likely-kept candidates first
+        checked = await keepPaintedGeometry(
+          page,
+          stable,
+          screenshot,
+          fullPage,
+          budget,
+          Date.now,
+          { snapshot: this.paintOrderSnapshot },
+          paintCheckPriority(stable, this.candidateTypes)
         );
-        if (budget <= 0) return this.skip("no time left before the ingest deadline");
-        kept = await keepPaintedGeometry(page, stable, screenshot, fullPage, budget, Date.now, {
-          snapshot: this.paintOrderSnapshot,
-        });
       }
-      // 1 件も残らなければ従来の経路に戻す / With nothing kept, fall back to the usual path
+      const kept = this.withUncheckedCandidates(checked);
+      // 測った候補が 1 件も無ければ従来の経路に戻す / With no measured candidate, use the usual path
       return kept.size > 0 ? kept : this.skip("no part kept");
     } catch (error) {
       this.fail("measure-after", error);
@@ -945,6 +2044,24 @@ export class PartGeometryCapture {
       this.paintOrderSnapshot = null;
       await this.release();
     }
+  }
+
+  /**
+   * 確認の結果に、位置を残せなかった測った候補を位置なしで足す（従来の経路と同じくパーツとして残る）。
+   * 2 回現れる番号は要素を決められないので、style も持たせない。
+   * Adds every measured candidate that did not keep a position, without one (it stays a part, as on
+   * the usual path). A pid that occurs twice cannot name one element, so it carries no styles.
+   */
+  private withUncheckedCandidates(checked: PartGeometryMap): PartGeometryMap {
+    const out: PartGeometryMap = new Map(checked);
+    for (const [pid, g] of this.before ?? []) {
+      if (this.duplicates.has(pid)) {
+        out.set(pid, { x: 0, y: 0, width: 0, height: 0, unverified: true });
+      } else if (!out.has(pid)) {
+        out.set(pid, g.hidden ? g : asUnverified(g));
+      }
+    }
+    return out;
   }
 
   /**
@@ -1017,9 +2134,13 @@ export class PartGeometryCapture {
 }
 
 /**
- * 機能フラグ `PART_LIVE_GEOMETRY_ENABLED`（既定は無効、`"true"` のときだけ有効）。
- * Feature flag `PART_LIVE_GEOMETRY_ENABLED` (off by default; on only for `"true"`).
+ * 機能フラグ `PART_LIVE_GEOMETRY_ENABLED`（既定は有効、ADR-0056 Amendment 14 revision 4）。前後の空白を
+ * 除き大文字小文字を区別せずに `"false"` のときだけ無効。未設定・空・`"true"`・それ以外の値
+ * （`0`・`off`・タイプミスを含む）は有効。
+ * Feature flag `PART_LIVE_GEOMETRY_ENABLED` (on by default, ADR-0056 Amendment 14 revision 4). Off
+ * only for `"false"` (surrounding spaces and case ignored); unset, empty, `"true"` and any other value
+ * (including `0`, `off` and typos) keep it on.
  */
 export function isPartLiveGeometryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env["PART_LIVE_GEOMETRY_ENABLED"] === "true";
+  return (env["PART_LIVE_GEOMETRY_ENABLED"] ?? "").trim().toLowerCase() !== "false";
 }

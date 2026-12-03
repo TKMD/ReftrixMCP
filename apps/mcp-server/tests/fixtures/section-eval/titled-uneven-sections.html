@@ -1,0 +1,109 @@
+<!doctype html>
+<!-- 合成 fixture: main の無い構造。非セマンティックな div の中に、題名の h1 を 1 つだけ持つヒーロー（h3 の補足つき）、自分の h2、h3 のカードを持つサービス、価格、短い声、問い合わせの帯が、不揃いな高さ（760 / 700 / 1100 / 470 / 600px）で続く。h1 を飛ばして h2 の行で分け、ヒーローを先頭の帯にするのが正しい（tracked-issues §51 (g)、ADR-0056 Amendment 7）。titled-h2-sections とは形が違う（main が無い、h3 が混ざる、帯の高さが不揃い）。
+     Synthetic fixture: no main. Inside a non-semantic div, an h1 hero (with an h3 tagline), an own h2, services with h3 cards, pricing, a short voices band and a contact band follow with uneven heights (760 / 700 / 1100 / 470 / 600px). Skipping the h1 and splitting at the h2 rows, with the hero as the leading band, is correct (tracked-issues §51 (g), ADR-0056 Amendment 7). The shape differs from titled-h2-sections (no main, h3 mixed in, uneven band heights). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Titled uneven sections</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .page {
+        padding: 0 160px;
+        box-sizing: border-box;
+      }
+      .top {
+        height: 760px;
+        padding: 220px 40px;
+        box-sizing: border-box;
+        background: #135;
+        color: #fff;
+      }
+      .page > h2 {
+        height: 66px;
+        margin: 100px 0 0;
+        font-size: 28px;
+      }
+      .cards {
+        height: 700px;
+        margin: 40px 0 0;
+        display: flex;
+        gap: 40px;
+      }
+      .cards > div {
+        flex: 1;
+        height: 640px;
+      }
+      .page > section {
+        margin: 120px 0 0;
+        box-sizing: border-box;
+      }
+      .pricing {
+        height: 1100px;
+      }
+      .voices {
+        height: 470px;
+      }
+      .contact {
+        height: 600px;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <div class="page">
+      <div class="top" data-eval-label="hero">
+        <h1>Studio</h1>
+        <h3>Since 2012</h3>
+      </div>
+      <h2>Our services</h2>
+      <div class="cards" data-eval-label="feature">
+        <div>
+          <h3>Design</h3>
+          <p>Brand and interface design.</p>
+        </div>
+        <div>
+          <h3>Build</h3>
+          <p>Websites that load fast.</p>
+        </div>
+      </div>
+      <section class="pricing" data-eval-label="pricing">
+        <h2>Pricing</h2>
+        <h3>Basic</h3>
+        <p>For a single page.</p>
+        <h3>Pro</h3>
+        <p>For a whole site.</p>
+      </section>
+      <section class="voices" data-eval-label="testimonial">
+        <h2>Customer voices</h2>
+        <p>They answered every question the same day.</p>
+      </section>
+      <section class="contact" data-eval-label="contact">
+        <h2>Contact us</h2>
+        <p>Write to us and a person answers within a day.</p>
+      </section>
+    </div>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

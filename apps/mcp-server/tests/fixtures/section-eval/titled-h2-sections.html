@@ -1,0 +1,107 @@
+<!doctype html>
+<!-- 合成 fixture: main の中に、題名の h1 を 1 つだけ持つ先頭の部分（lead）と、その後に h2 の見出し行が続く（自分の h2 + 本文、h2 を持つ 2 つの section、最後の誘導）。h1 は 1 行にしかならないので、次のレベルの h2 の行で分け、題名を含む先頭の部分は 1 つの帯にするのが正しい。見出しの直前には 1px の空のスペーサーがある（tracked-issues §51 (g)、ADR-0056 Amendment 7）。
+     Synthetic fixture: inside main, a lead with the single title h1 is followed by h2 heading rows (an own h2 with its copy, two sections with their own h2, a closing call to action). One h1 is a single row, so the rows are the next level (h2) and the leading part holding the title is a band of its own. Empty 1px spacers sit before the headings (tracked-issues §51 (g), ADR-0056 Amendment 7). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Titled h2 sections</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .page {
+        padding: 0 120px;
+        box-sizing: border-box;
+      }
+      .lead {
+        height: 1000px;
+        padding: 280px 40px;
+        box-sizing: border-box;
+        background: #135;
+        color: #fff;
+      }
+      .spacer {
+        height: 1px;
+      }
+      .intro {
+        height: 120px;
+        margin: 100px 0 0;
+        font-size: 32px;
+      }
+      .benefits {
+        height: 480px;
+        margin: 40px 0 0;
+        box-sizing: border-box;
+      }
+      .page section {
+        height: 1100px;
+        margin: 100px 0 0;
+        padding: 80px 0 0;
+        box-sizing: border-box;
+      }
+      .page section.closing {
+        height: 600px;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <main>
+      <div class="page">
+        <div class="lead" data-eval-label="hero">
+          <h1>Titled sections hero</h1>
+          <p>One title for the whole page.</p>
+        </div>
+        <div class="spacer"></div>
+        <h2 class="intro">About our approach</h2>
+        <div class="benefits" data-eval-label="about">
+          <p>We build small tools for people who run shops.</p>
+        </div>
+        <div class="spacer"></div>
+        <section data-eval-label="feature">
+          <div>
+            <h2>Intake features</h2>
+            <p>Bring the requests in from every channel.</p>
+          </div>
+          <div><p>An illustration of the intake board.</p></div>
+        </section>
+        <div class="spacer"></div>
+        <section data-eval-label="feature">
+          <div>
+            <h2>Planning features</h2>
+            <p>Plan the work across the quarter.</p>
+          </div>
+          <div><p>An illustration of the planning timeline.</p></div>
+        </section>
+        <div class="spacer"></div>
+        <section class="closing" data-eval-label="cta">
+          <div>
+            <h2>Get started</h2>
+            <p>Create a workspace in a minute.</p>
+          </div>
+        </section>
+      </div>
+    </main>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

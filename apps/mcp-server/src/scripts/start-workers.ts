@@ -161,6 +161,8 @@ import { assertBudgetBelowKillThreshold } from "../config/budget-guard";
 // 経由) する。
 import type { StartMode, WorkerType } from "../types/worker-type";
 import { WORKER_TYPES as SSOT_WORKER_TYPES } from "../types/worker-type";
+import { sweepStaleFrameDirsAtStart } from "../utils/frame-dir-guard";
+import { JobFailureError, normalizeProgress } from "../utils/job-failure";
 
 // ============================================================================
 // Worker Instances
@@ -359,10 +361,10 @@ async function recoverOrphanedEmbeddingBackfillJobs(): Promise<void> {
           // progress >= 90 on backfill jobs usually means mid-processing (not yet
           // DB-saved); safer to retry.
           await job.moveToFailed(
-            new Error(
-              `Worker restarted during backfill (progress: ${progress}%). ` +
-                "Job orphaned at startup recovery."
-            ),
+            new JobFailureError({
+              code: "WORKER_RESTART_DURING_BACKFILL",
+              progress: normalizeProgress(progress),
+            }),
             "0",
             false
           );
@@ -376,7 +378,7 @@ async function recoverOrphanedEmbeddingBackfillJobs(): Promise<void> {
           recoveredCount++;
         } else {
           await job.moveToFailed(
-            new Error("Worker restarted before backfill completed. Retrying automatically."),
+            new JobFailureError({ code: "WORKER_RESTART_BEFORE_BACKFILL" }),
             "0",
             false
           );
@@ -428,6 +430,7 @@ async function recoverOrphanedEmbeddingBackfillJobs(): Promise<void> {
  * - processing_interrupted (0 < progress < 90): failedに遷移
  * - never_started (progress = 0): waitingに戻す（failed → retry）
  */
+// eslint-disable-next-line complexity -- pre-existing; monorepo-wide complexity rollout backlog (the scope-limited override is for startWorkers' extraction)
 async function recoverOrphanedPageAnalyzeJobs(): Promise<void> {
   console.log("[WorkerStartup] Checking for orphaned active jobs...");
 
@@ -485,10 +488,10 @@ async function recoverOrphanedPageAnalyzeJobs(): Promise<void> {
           case "processing_interrupted": {
             // 処理中断（0 < progress < 90%）: failedに遷移
             await job.moveToFailed(
-              new Error(
-                `Worker restarted during processing (progress: ${progress}%). ` +
-                  "Job orphaned at startup recovery."
-              ),
+              new JobFailureError({
+                code: "WORKER_STARTUP_RESTART_DURING_PROCESSING",
+                progress: normalizeProgress(progress),
+              }),
               "0",
               false
             );
@@ -501,9 +504,7 @@ async function recoverOrphanedPageAnalyzeJobs(): Promise<void> {
             // 未開始（progress = 0）: waitingに戻す
             // BullMQ API: active → failed → retry → waiting
             await job.moveToFailed(
-              new Error(
-                "Worker restarted before processing started. Job will be retried automatically."
-              ),
+              new JobFailureError({ code: "WORKER_STARTUP_RESTART_BEFORE_PROCESSING" }),
               "0",
               false
             );
@@ -584,21 +585,17 @@ function setupIpcShutdownHandler(): void {
 }
 
 /**
- * Start workers based on type
+ * Recover orphaned jobs from previous crashes and start the requested workers.
+ * 前回クラッシュの orphaned job を回収し、要求された Worker を起動する。
+ *
+ * Extracted from `startWorkers` (behaviour-preserving, cyclomatic complexity <= 10).
+ * `startWorkers` から抽出 (挙動不変、循環的複雑度 <= 10)。
  */
-async function startWorkers(mode: StartMode): Promise<void> {
-  // Initialize services first
-  await initializeServices();
-
-  // Check Redis
-  await checkRedis();
-
+async function recoverAndStartWorkers(
+  includesPage: boolean,
+  includesBackfill: boolean
+): Promise<void> {
   // Recover orphaned jobs from previous crashes before starting new workers.
-  // PR-D-8 §3.2.1: StartMode semantics — "all" means every WorkerType,
-  // specific WorkerType values target only that worker.
-  const includesPage = mode === "page" || mode === "all";
-  const includesBackfill = mode === "embedding-backfill" || mode === "all";
-
   if (includesPage) {
     await recoverOrphanedPageAnalyzeJobs();
   }
@@ -619,7 +616,13 @@ async function startWorkers(mode: StartMode): Promise<void> {
     // for both "all" and the dedicated "embedding-backfill" mode.
     embeddingBackfillWorker = startEmbeddingBackfillWorker();
   }
+}
 
+/**
+ * Wire observability-only `"duplicated"` QueueEvents listeners (non-fatal).
+ * observability 専用の `"duplicated"` QueueEvents listener を配線する (非致命)。
+ */
+function registerDuplicatedListeners(includesPage: boolean, includesBackfill: boolean): void {
   // PR-D-6 Registry v4 §15.2 Patch Binding B (FIND-TPA-IMPL-02 +
   // FIND-SEC-04 co-close): wire observability-only `"duplicated"` listeners on
   // both Queue's QueueEvents instances so a BullMQ jobId collision (case (a)(b)
@@ -649,140 +652,167 @@ async function startWorkers(mode: StartMode): Promise<void> {
       sanitizeErrorMessage(error)
     );
   }
+}
 
-  // v0.4.0 PR6: Schedule periodic maintenance cron jobs alongside workers.
-  // v0.4.0 PR6: Worker と並行して定期メンテナンス cron を起動する。
-  if (includesBackfill) {
-    // Screenshot 保持: 旧 TTL cleanup cron (PR-SS-A/B で構造撤去、ADR-0041) とは別物。
-    // 終端ページ (completed / failed / not_required / skipped_screenshot_missing) だけを
-    // `updated_at` から N 日 (REFTRIX_SCREENSHOT_RETENTION_DAYS、既定 7、1..30)
-    // 後に失効させる。非終端 (backfill が path を読む行) は対象外。下の
-    // scheduleScreenshotRetentionCron がその定期実行 (ADR-0041 Amendment 3)。
+/**
+ * Backfill reconciliation cron (non-fatal on scheduling failure).
+ * Backfill reconciliation cron を起動する (起動失敗は非致命)。
+ */
+function scheduleReconciliationCronNonFatal(): void {
+  try {
+    const reconcileQueue = createEmbeddingBackfillQueue();
+    // TPA R-2: 起動直後の stale backfill job 回収を有効化（1h 待機せず即時実行）。
+    //          BACKFILL_RECONCILIATION_RUN_ON_START=false で無効化可能。
+    // TPA R-2: Enable stale backfill job recovery immediately on startup.
+    //          Disable via BACKFILL_RECONCILIATION_RUN_ON_START=false.
+    const reconcileOpts: Parameters<typeof scheduleBackfillReconciliationCron>[0] = {
+      prisma: prisma as unknown as Parameters<
+        typeof scheduleBackfillReconciliationCron
+      >[0]["prisma"],
+      queue: reconcileQueue,
+      runOnStart: process.env.BACKFILL_RECONCILIATION_RUN_ON_START !== "false",
+    };
+    const reconcileInterval = parseIntEnv(process.env.BACKFILL_RECONCILIATION_INTERVAL_MS);
+    if (reconcileInterval !== undefined) reconcileOpts.intervalMs = reconcileInterval;
+    // Item 2 / CO-30: cron polling cadence default 5min (was 1h pre-CO-30 closure).
+    // Override via BACKFILL_RECONCILIATION_INTERVAL_MS for ops tuning.
+    // Note: effective reconciliation upper bound = max(staleThresholdMs=1h,
+    // intervalMs=5min) = 1h+5min worst-tail. True 12x SLO improvement requires
+    // staleThresholdMs reduction, deferred to CO-30-FOLLOWUP M 2026-Q4.
     //
-    // Screenshot retention: unrelated to the removed TTL cleanup cron (PR-SS-A/B, ADR-0041).
-    // Only terminal pages are expired, N days after `updated_at`; non-terminal rows (the
-    // backfill still reads their path) are never touched. Scheduled right below
-    // (ADR-0041 Amendment 3).
-    try {
-      const reconcileQueue = createEmbeddingBackfillQueue();
-      // TPA R-2: 起動直後の stale backfill job 回収を有効化（1h 待機せず即時実行）。
-      //          BACKFILL_RECONCILIATION_RUN_ON_START=false で無効化可能。
-      // TPA R-2: Enable stale backfill job recovery immediately on startup.
-      //          Disable via BACKFILL_RECONCILIATION_RUN_ON_START=false.
-      const reconcileOpts: Parameters<typeof scheduleBackfillReconciliationCron>[0] = {
-        prisma: prisma as unknown as Parameters<
-          typeof scheduleBackfillReconciliationCron
-        >[0]["prisma"],
-        queue: reconcileQueue,
-        runOnStart: process.env.BACKFILL_RECONCILIATION_RUN_ON_START !== "false",
-      };
-      const reconcileInterval = parseIntEnv(process.env.BACKFILL_RECONCILIATION_INTERVAL_MS);
-      if (reconcileInterval !== undefined) reconcileOpts.intervalMs = reconcileInterval;
-      // Item 2 / CO-30: cron polling cadence default 5min (was 1h pre-CO-30 closure).
-      // Override via BACKFILL_RECONCILIATION_INTERVAL_MS for ops tuning.
-      // Note: effective reconciliation upper bound = max(staleThresholdMs=1h,
-      // intervalMs=5min) = 1h+5min worst-tail. True 12x SLO improvement requires
-      // staleThresholdMs reduction, deferred to CO-30-FOLLOWUP M 2026-Q4.
-      //
-      // Item 2 / CO-30: cron ポーリング間隔のデフォルトは 5min (CO-30 closure 前は 1h)。
-      // 運用チューニングは BACKFILL_RECONCILIATION_INTERVAL_MS で override。
-      // 注: 実 reconciliation 上限 = max(staleThresholdMs=1h, intervalMs=5min) = 1h+5min worst-tail。
-      // 真の 12x SLO 改善は staleThresholdMs 短縮が必要、CO-30-FOLLOWUP M 2026-Q4 へ繰越。
-      const reconcileStale = parseIntEnv(process.env.BACKFILL_RECONCILIATION_STALE_THRESHOLD_MS);
-      if (reconcileStale !== undefined) reconcileOpts.staleThresholdMs = reconcileStale;
-      const reconcileBatch = parseIntEnv(process.env.BACKFILL_RECONCILIATION_BATCH_LIMIT);
-      if (reconcileBatch !== undefined) reconcileOpts.batchLimit = reconcileBatch;
-      backfillReconciliationCron = scheduleBackfillReconciliationCron(reconcileOpts);
-      console.log("[WorkerStartup] Backfill reconciliation cron scheduled");
-    } catch (error) {
-      // PR-D-7 Wave 4: sanitize error.message via SSOT mapping (CWE-209 closure).
-      // PR-D-7 Wave 4: SSOT マッピング経由でサニタイズ（CWE-209 対応）。
-      console.warn(
-        "[WorkerStartup] Failed to schedule reconciliation cron (non-fatal):",
-        sanitizeErrorMessage(error)
-      );
-    }
-
-    // PR-B (v0.4.0 PR7e P4 / LCC-M3-03): Phase 0 stale row cleanup cron.
-    // PHASE0_EARLY_INSERT=true で生成される failed row (robots.txt / SSRF /
-    // DNS fail 等) を TTL ベース (default 7d) で掃除する。cadence は 24h、
-    // runOnStart は default false。(PR-SS-A + PR-SS-B: 旧 screenshot cleanup
-    // cadence への参照を除去 — TTL cron は構造撤去済、ADR-0041。)
-    //
-    // PR-B (v0.4.0 PR7e P4 / LCC-M3-03): Phase 0 stale row cleanup. Deletes
-    // failed rows generated by PHASE0_EARLY_INSERT=true (robots.txt / SSRF /
-    // DNS failures) on a TTL basis (default 7d). Cadence 24h; runOnStart
-    // defaults to false. (PR-SS-A: dropped the stale reference to the removed
-    // screenshot cleanup cadence.)
-    try {
-      const phase0Service = createPhase0CleanupService({
-        prisma: prisma as unknown as Parameters<typeof createPhase0CleanupService>[0]["prisma"],
-      });
-      const phase0Opts: Parameters<typeof schedulePhase0CleanupCron>[0] = {
-        service: phase0Service,
-        runOnStart: process.env.PHASE0_CLEANUP_RUN_ON_START === "true",
-      };
-      const phase0Interval = parseIntEnv(process.env.PHASE0_CLEANUP_INTERVAL_MS);
-      if (phase0Interval !== undefined) phase0Opts.intervalMs = phase0Interval;
-      const phase0OlderThan = parseIntEnv(process.env.PHASE0_CLEANUP_OLDER_THAN_MS);
-      if (phase0OlderThan !== undefined) phase0Opts.olderThanMs = phase0OlderThan;
-      const phase0Batch = parseIntEnv(process.env.PHASE0_CLEANUP_MAX_BATCH_SIZE);
-      if (phase0Batch !== undefined) phase0Opts.maxBatchSize = phase0Batch;
-      phase0CleanupCron = schedulePhase0CleanupCron(phase0Opts);
-      console.log("[WorkerStartup] Phase 0 stale row cleanup cron scheduled");
-    } catch (error) {
-      console.warn(
-        "[WorkerStartup] Failed to schedule Phase 0 cleanup cron (non-fatal):",
-        sanitizeErrorMessage(error)
-      );
-    }
-
-    // Screenshot retention cron (ADR-0041 Amendment 3). Non-fatal on failure to schedule,
-    // like the sibling crons; the CLI `expire-screenshots-past-retention` is the fallback.
-    try {
-      const retentionService = createScreenshotRetentionService({ prisma });
-      screenshotRetentionCron = scheduleScreenshotRetentionCron({ service: retentionService });
-      if (screenshotRetentionCron.scheduled) {
-        console.log("[WorkerStartup] Screenshot retention cron scheduled");
-      } else {
-        console.error(
-          "[WorkerStartup] Screenshot retention cron NOT scheduled (invalid REFTRIX_SCREENSHOT_RETENTION_DAYS); screenshots are not being expired"
-        );
-      }
-    } catch (error) {
-      console.warn(
-        "[WorkerStartup] Failed to schedule screenshot retention cron (non-fatal):",
-        sanitizeErrorMessage(error)
-      );
-    }
-
-    // PR-C4 §3 D4 (INV-BACKFILL-RECOVERY-CRON-WIRED-008): periodic auto-recovery
-    // for `failed_with_known_reason` orphan rows. Previously landed but unwired
-    // (the `failed_with_known_reason` periodic recovery ran dark in production).
-    // Wired here in the same lifecycle as the reconciliation cron; gated by the
-    // `isRecoveryReconciliationEnabled()` feature flag inside `runOnce` and
-    // bounded by `BACKFILL_RECOVERY_MAX_AUTO_RETRIES=5` (SEC-PLAN-05).
-    try {
-      const recoveryQueue = createEmbeddingBackfillQueue();
-      const recoveryOpts: Parameters<typeof scheduleBackfillRecoveryCron>[0] = {
-        prisma: prisma as unknown as Parameters<typeof scheduleBackfillRecoveryCron>[0]["prisma"],
-        queue: recoveryQueue,
-        runOnStart: process.env.BACKFILL_RECOVERY_RUN_ON_START === "true",
-      };
-      const recoveryInterval = parseIntEnv(process.env.BACKFILL_RECOVERY_INTERVAL_MS);
-      if (recoveryInterval !== undefined) recoveryOpts.intervalMs = recoveryInterval;
-      const recoveryBatch = parseIntEnv(process.env.BACKFILL_RECOVERY_BATCH_LIMIT);
-      if (recoveryBatch !== undefined) recoveryOpts.batchLimit = recoveryBatch;
-      backfillRecoveryCron = scheduleBackfillRecoveryCron(recoveryOpts);
-      console.log("[WorkerStartup] Backfill recovery cron scheduled");
-    } catch (error) {
-      console.warn(
-        "[WorkerStartup] Failed to schedule backfill recovery cron (non-fatal):",
-        sanitizeErrorMessage(error)
-      );
-    }
+    // Item 2 / CO-30: cron ポーリング間隔のデフォルトは 5min (CO-30 closure 前は 1h)。
+    // 運用チューニングは BACKFILL_RECONCILIATION_INTERVAL_MS で override。
+    // 注: 実 reconciliation 上限 = max(staleThresholdMs=1h, intervalMs=5min) = 1h+5min worst-tail。
+    // 真の 12x SLO 改善は staleThresholdMs 短縮が必要、CO-30-FOLLOWUP M 2026-Q4 へ繰越。
+    const reconcileStale = parseIntEnv(process.env.BACKFILL_RECONCILIATION_STALE_THRESHOLD_MS);
+    if (reconcileStale !== undefined) reconcileOpts.staleThresholdMs = reconcileStale;
+    const reconcileBatch = parseIntEnv(process.env.BACKFILL_RECONCILIATION_BATCH_LIMIT);
+    if (reconcileBatch !== undefined) reconcileOpts.batchLimit = reconcileBatch;
+    backfillReconciliationCron = scheduleBackfillReconciliationCron(reconcileOpts);
+    console.log("[WorkerStartup] Backfill reconciliation cron scheduled");
+  } catch (error) {
+    // PR-D-7 Wave 4: sanitize error.message via SSOT mapping (CWE-209 closure).
+    // PR-D-7 Wave 4: SSOT マッピング経由でサニタイズ（CWE-209 対応）。
+    console.warn(
+      "[WorkerStartup] Failed to schedule reconciliation cron (non-fatal):",
+      sanitizeErrorMessage(error)
+    );
   }
+}
 
+/**
+ * Phase 0 stale row cleanup cron (non-fatal on scheduling failure).
+ * Phase 0 stale row cleanup cron を起動する (起動失敗は非致命)。
+ */
+function schedulePhase0CleanupCronNonFatal(): void {
+  // PR-B (v0.4.0 PR7e P4 / LCC-M3-03): Phase 0 stale row cleanup cron.
+  // PHASE0_EARLY_INSERT=true で生成される failed row (robots.txt / SSRF /
+  // DNS fail 等) を TTL ベース (default 7d) で掃除する。cadence は 24h、
+  // runOnStart は default false。(PR-SS-A + PR-SS-B: 旧 screenshot cleanup
+  // cadence への参照を除去 — TTL cron は構造撤去済、ADR-0041。)
+  //
+  // PR-B (v0.4.0 PR7e P4 / LCC-M3-03): Phase 0 stale row cleanup. Deletes
+  // failed rows generated by PHASE0_EARLY_INSERT=true (robots.txt / SSRF /
+  // DNS failures) on a TTL basis (default 7d). Cadence 24h; runOnStart
+  // defaults to false. (PR-SS-A: dropped the stale reference to the removed
+  // screenshot cleanup cadence.)
+  try {
+    const phase0Service = createPhase0CleanupService({
+      prisma: prisma as unknown as Parameters<typeof createPhase0CleanupService>[0]["prisma"],
+    });
+    const phase0Opts: Parameters<typeof schedulePhase0CleanupCron>[0] = {
+      service: phase0Service,
+      runOnStart: process.env.PHASE0_CLEANUP_RUN_ON_START === "true",
+    };
+    const phase0Interval = parseIntEnv(process.env.PHASE0_CLEANUP_INTERVAL_MS);
+    if (phase0Interval !== undefined) phase0Opts.intervalMs = phase0Interval;
+    const phase0OlderThan = parseIntEnv(process.env.PHASE0_CLEANUP_OLDER_THAN_MS);
+    if (phase0OlderThan !== undefined) phase0Opts.olderThanMs = phase0OlderThan;
+    const phase0Batch = parseIntEnv(process.env.PHASE0_CLEANUP_MAX_BATCH_SIZE);
+    if (phase0Batch !== undefined) phase0Opts.maxBatchSize = phase0Batch;
+    phase0CleanupCron = schedulePhase0CleanupCron(phase0Opts);
+    console.log("[WorkerStartup] Phase 0 stale row cleanup cron scheduled");
+  } catch (error) {
+    console.warn(
+      "[WorkerStartup] Failed to schedule Phase 0 cleanup cron (non-fatal):",
+      sanitizeErrorMessage(error)
+    );
+  }
+}
+
+/**
+ * Screenshot retention cron (non-fatal on scheduling failure).
+ * Screenshot 保持 cron を起動する (起動失敗は非致命)。
+ */
+function scheduleScreenshotRetentionCronNonFatal(): void {
+  // Screenshot 保持: 旧 TTL cleanup cron (PR-SS-A/B で構造撤去、ADR-0041) とは別物。
+  // 終端ページ (completed / failed / not_required / skipped_screenshot_missing) だけを
+  // `updated_at` から N 日 (REFTRIX_SCREENSHOT_RETENTION_DAYS、既定 7、1..30)
+  // 後に失効させる。非終端 (backfill が path を読む行) は対象外。下の
+  // scheduleScreenshotRetentionCron がその定期実行 (ADR-0041 Amendment 3)。
+  //
+  // Screenshot retention: unrelated to the removed TTL cleanup cron (PR-SS-A/B, ADR-0041).
+  // Only terminal pages are expired, N days after `updated_at`; non-terminal rows (the
+  // backfill still reads their path) are never touched. Scheduled right below
+  // (ADR-0041 Amendment 3).
+  //
+  // Screenshot retention cron (ADR-0041 Amendment 3). Non-fatal on failure to schedule,
+  // like the sibling crons; the CLI `expire-screenshots-past-retention` is the fallback.
+  try {
+    const retentionService = createScreenshotRetentionService({ prisma });
+    screenshotRetentionCron = scheduleScreenshotRetentionCron({ service: retentionService });
+    if (screenshotRetentionCron.scheduled) {
+      console.log("[WorkerStartup] Screenshot retention cron scheduled");
+    } else {
+      console.error(
+        "[WorkerStartup] Screenshot retention cron NOT scheduled (invalid REFTRIX_SCREENSHOT_RETENTION_DAYS); screenshots are not being expired"
+      );
+    }
+  } catch (error) {
+    console.warn(
+      "[WorkerStartup] Failed to schedule screenshot retention cron (non-fatal):",
+      sanitizeErrorMessage(error)
+    );
+  }
+}
+
+/**
+ * Backfill recovery cron (non-fatal on scheduling failure).
+ * Backfill recovery cron を起動する (起動失敗は非致命)。
+ */
+function scheduleRecoveryCronNonFatal(): void {
+  // PR-C4 §3 D4 (INV-BACKFILL-RECOVERY-CRON-WIRED-008): periodic auto-recovery
+  // for `failed_with_known_reason` orphan rows. Previously landed but unwired
+  // (the `failed_with_known_reason` periodic recovery ran dark in production).
+  // Wired here in the same lifecycle as the reconciliation cron; gated by the
+  // `isRecoveryReconciliationEnabled()` feature flag inside `runOnce` and
+  // bounded by `BACKFILL_RECOVERY_MAX_AUTO_RETRIES=5` (SEC-PLAN-05).
+  try {
+    const recoveryQueue = createEmbeddingBackfillQueue();
+    const recoveryOpts: Parameters<typeof scheduleBackfillRecoveryCron>[0] = {
+      prisma: prisma as unknown as Parameters<typeof scheduleBackfillRecoveryCron>[0]["prisma"],
+      queue: recoveryQueue,
+      runOnStart: process.env.BACKFILL_RECOVERY_RUN_ON_START === "true",
+    };
+    const recoveryInterval = parseIntEnv(process.env.BACKFILL_RECOVERY_INTERVAL_MS);
+    if (recoveryInterval !== undefined) recoveryOpts.intervalMs = recoveryInterval;
+    const recoveryBatch = parseIntEnv(process.env.BACKFILL_RECOVERY_BATCH_LIMIT);
+    if (recoveryBatch !== undefined) recoveryOpts.batchLimit = recoveryBatch;
+    backfillRecoveryCron = scheduleBackfillRecoveryCron(recoveryOpts);
+    console.log("[WorkerStartup] Backfill recovery cron scheduled");
+  } catch (error) {
+    console.warn(
+      "[WorkerStartup] Failed to schedule backfill recovery cron (non-fatal):",
+      sanitizeErrorMessage(error)
+    );
+  }
+}
+
+/**
+ * Crash report watcher in the parent process (non-fatal on failure).
+ * 親プロセスの crash report watcher を起動する (失敗は非致命)。
+ */
+async function startCrashReportWatcherNonFatal(): Promise<void> {
   // Plan v4.5 PR1 P0.2 (Wave 3 retro wiring per Plan v3 Wave 3 Task #41
   // landed-but-unwired closure): start crash-report watcher in the parent
   // process so SIGABRT/SIGSEGV/uncaughtException reports get sanitised and
@@ -813,7 +843,13 @@ async function startWorkers(mode: StartMode): Promise<void> {
       sanitizeErrorMessage(error)
     );
   }
+}
 
+/**
+ * Worker stderr cleanup cron (non-fatal on scheduling failure).
+ * Worker stderr cleanup cron を起動する (起動失敗は非致命)。
+ */
+function scheduleStderrCleanupCronNonFatal(): void {
   // Plan v4.5 PR1 NEW-U-11: stderr cleanup cron (L1 6h cleanup + L3 30s disk
   // monitor). Owns the disk-pressure auto-failover that flips
   // REFTRIX_WORKER_STDERR_REDIRECT_ENABLED=false when available < 1GB.
@@ -836,6 +872,40 @@ async function startWorkers(mode: StartMode): Promise<void> {
       sanitizeErrorMessage(error)
     );
   }
+}
+
+/**
+ * Start workers based on type
+ */
+async function startWorkers(mode: StartMode): Promise<void> {
+  // Initialize services first
+  await initializeServices();
+
+  // 古い frame 用の専用ディレクトリを回収（throw しない）
+  sweepStaleFrameDirsAtStart();
+
+  // Check Redis
+  await checkRedis();
+
+  // PR-D-8 §3.2.1: StartMode semantics — "all" means every WorkerType,
+  // specific WorkerType values target only that worker.
+  const includesPage = mode === "page" || mode === "all";
+  const includesBackfill = mode === "embedding-backfill" || mode === "all";
+
+  await recoverAndStartWorkers(includesPage, includesBackfill);
+  registerDuplicatedListeners(includesPage, includesBackfill);
+
+  // v0.4.0 PR6: Schedule periodic maintenance cron jobs alongside workers.
+  // v0.4.0 PR6: Worker と並行して定期メンテナンス cron を起動する。
+  if (includesBackfill) {
+    scheduleReconciliationCronNonFatal();
+    schedulePhase0CleanupCronNonFatal();
+    scheduleScreenshotRetentionCronNonFatal();
+    scheduleRecoveryCronNonFatal();
+  }
+
+  await startCrashReportWatcherNonFatal();
+  scheduleStderrCleanupCronNonFatal();
 
   // Setup IPC shutdown handler (for WorkerSupervisor graceful shutdown)
   setupIpcShutdownHandler();
@@ -862,6 +932,7 @@ function parseIntEnv(value: string | undefined): number | undefined {
 /**
  * Gracefully shutdown workers
  */
+// eslint-disable-next-line complexity -- pre-existing; monorepo-wide complexity rollout backlog (the scope-limited override is for startWorkers' extraction)
 async function shutdownWorkers(): Promise<void> {
   console.log("\n[WorkerStartup] Shutting down workers...");
 
@@ -1060,6 +1131,7 @@ let standaloneLockWorkerType: WorkerType | null = null;
  * Redis 失敗時は warning のみで起動継続 (Redis 障害時に operator を締め出さない
  * ため fail-open; PR7d-2 以前と同等の挙動を維持)。
  */
+// eslint-disable-next-line complexity -- pre-existing; monorepo-wide complexity rollout backlog (the scope-limited override is for startWorkers' extraction)
 async function evaluateDualRunGuard(workerType: WorkerType): Promise<void> {
   // 1. Test mode — skip entirely to avoid Vitest's maxWorkers parallelism
   //    racing on the same Redis key across test processes.
@@ -1226,6 +1298,7 @@ async function releaseStandaloneLock(): Promise<void> {
 // Main
 // ============================================================================
 
+// eslint-disable-next-line complexity -- pre-existing; monorepo-wide complexity rollout backlog (the scope-limited override is for startWorkers' extraction)
 async function main(): Promise<void> {
   loadEnvLocal();
 

@@ -1,0 +1,133 @@
+<!doctype html>
+<!-- 合成 fixture: ポータルの本文（幅 960px、ビューポートの 1.5 倍以上）が、横に並ぶ子の行で組まれる。
+     幅いっぱいの題名の行・2 つ並ぶ行・2 つ並ぶ行・題名とカードの行。行の間の余白は 20px（48px 未満）。
+     行にまとめ、最も高いレベルの見出し（h2）の行ごとに帯に分ける（ADR-0056 Amendment 12）。複数の
+     兄弟にまたがるラベルは `data-eval-group` でまとめる。
+     Synthetic fixture: a portal body (960px wide, over 1.5 viewports) built from rows of side-by-side
+     children: a full-width titled row, two rows of two, and a title with a row of cards, 20px apart
+     (under 48px). The rows are grouped and split at each row of the top heading level (h2) (ADR-0056
+     Amendment 12). Labels spanning siblings are merged with `data-eval-group`. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Side-by-side rows</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 120px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+        box-sizing: border-box;
+      }
+      .kv {
+        height: 500px;
+        padding: 180px 40px 0;
+        box-sizing: border-box;
+        background: #135;
+        color: #fff;
+      }
+      .portal {
+        width: 960px;
+        margin: 40px auto;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        column-gap: 20px;
+        row-gap: 20px;
+      }
+      h2,
+      h3 {
+        margin: 0 0 12px;
+      }
+      .what {
+        width: 960px;
+        height: 300px;
+      }
+      .notice {
+        width: 620px;
+        height: 340px;
+      }
+      .weather {
+        width: 320px;
+        height: 280px;
+      }
+      .service {
+        width: 310px;
+        height: 300px;
+      }
+      .living {
+        width: 630px;
+        height: 300px;
+      }
+      .updates-title {
+        width: 960px;
+        margin: 0;
+      }
+      .card {
+        width: 306px;
+        height: 640px;
+      }
+      footer {
+        height: 300px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #333;
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">City of Example</a><a href="/life">Living</a><a href="/admin">City hall</a
+      ><a href="/tourism">Tourism</a>
+    </header>
+    <div class="kv" aria-roledescription="carousel" data-eval-label="hero">
+      <p>Welcome to the City of Example.</p>
+    </div>
+    <div class="portal">
+      <div class="what" data-eval-label="feature">
+        <h2>When you need</h2>
+        <a href="/w1">Certificates</a> <a href="/w2">Marriage</a> <a href="/w3">Childcare</a>
+        <a href="/w4">Moving</a> <a href="/w5">Health</a> <a href="/w6">Disaster</a>
+      </div>
+      <div class="notice" data-eval-label="stories" data-eval-group="notices">
+        <h2>Important notices</h2>
+        <p><a href="/notice">Website maintenance on Sunday</a></p>
+      </div>
+      <div class="weather" data-eval-label="stories" data-eval-group="notices">
+        <h2>Reservoir level</h2>
+        <p>46.5% as of 04:00 today</p>
+      </div>
+      <div class="service" data-eval-label="feature" data-eval-group="services">
+        <h2>Online services</h2>
+        <p><a href="/apply">Apply online</a></p>
+      </div>
+      <div class="living" data-eval-label="feature" data-eval-group="services">
+        <h2>Living information</h2>
+        <p><a href="/safety">Safety</a> <a href="/consumer">Consumer advice</a></p>
+      </div>
+      <h2 class="updates-title" data-eval-label="stories" data-eval-group="updates">What's new</h2>
+      <div class="card" data-eval-label="stories" data-eval-group="updates">
+        <h3>Procedures</h3>
+        <p><a href="/u1">Dog registration</a></p>
+      </div>
+      <div class="card" data-eval-label="stories" data-eval-group="updates">
+        <h3>Education</h3>
+        <p><a href="/u2">Teacher recruitment</a></p>
+      </div>
+      <div class="card" data-eval-label="stories" data-eval-group="updates">
+        <h3>Health</h3>
+        <p><a href="/u3">Dementia supporter course</a></p>
+      </div>
+    </div>
+    <footer data-eval-label="footer">
+      <p>City of Example, 1-8-1 Example Street</p>
+      <small>&copy; 2026 City of Example</small>
+    </footer>
+  </body>
+</html>

@@ -666,9 +666,11 @@ describe("section-postprocessor.service", () => {
       expect(result.sections.length).toBeGreaterThan(1);
       expect(result.stats.splitCount).toBe(1);
       expect(result.stats.splitSectionsGenerated).toBeGreaterThan(1);
-      // 各分割セクションのtypeが元と同じ / Each split section retains original type
-      for (const s of result.sections) {
-        expect(s.type).toBe("feature");
+      // ADR-0056 Amendment 2: 先頭の断片だけが元の型、残りは unknown（挙動の変更）
+      // Only the first fragment keeps the original type; the rest are unknown (behaviour change)
+      expect(result.sections[0]!.type).toBe("feature");
+      for (const s of result.sections.slice(1)) {
+        expect(s.type).toBe("unknown");
       }
     });
 

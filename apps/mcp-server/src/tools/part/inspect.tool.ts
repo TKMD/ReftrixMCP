@@ -18,6 +18,7 @@
  * @module tools/part/inspect.tool
  */
 
+import { PAGE_SUPPLIED_TEXT_NOTE } from "../../utils/page-meta-text";
 import { ZodError } from "zod";
 import { createDIFactory } from "../../utils/di-factory";
 import { logger, isDevelopment } from "../../utils/logger";
@@ -332,7 +333,9 @@ export const partInspectToolDefinition = {
     "特定のUIコンポーネントパーツの詳細情報を取得します。" +
     "スタイル、HTML、バウンディングボックス、インタラクション情報、Embedding有無等を返します。" +
     " / Inspect a specific UI component part by ID. " +
-    "Returns styles, HTML, bounding box, interaction info, embedding status, etc.",
+    "Returns styles, HTML, bounding box, interaction info, embedding status, etc." +
+    " " +
+    PAGE_SUPPLIED_TEXT_NOTE,
   annotations: {
     title: "Part Inspect",
     readOnlyHint: true,

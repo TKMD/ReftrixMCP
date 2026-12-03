@@ -9,6 +9,7 @@
  * @module tests/unit/tools/page/handlers/js-animation-handler
  */
 
+import { BROWSER_LAUNCH_FAILED_MESSAGE } from "../../../../../src/utils/browser-launch-error";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // モック変数（hoistedモック内で使用）
@@ -261,8 +262,8 @@ describe("js-animation-handler", () => {
       expect(result.js_animation_error).toBeDefined();
       // Phase 3: Browserエラーは専用コードを持つ
       expect(result.js_animation_error?.code).toBe("JS_ANIMATION_BROWSER_ERROR");
-      // sanitizeErrorMessage適用後のメッセージ + hint
-      expect(result.js_animation_error?.message).toContain("An internal error occurred");
+      // launchChromium() の固定文言 + hint（ADR-0058 SEC L-2）
+      expect(result.js_animation_error?.message).toContain(BROWSER_LAUNCH_FAILED_MESSAGE);
     });
 
     it("ページナビゲーションエラーを適切に処理する", async () => {

@@ -32,6 +32,12 @@ const mockPrismaClient = vi.fn(function () {
 vi.mock("@prisma/client", () => ({
   PrismaClient: mockPrismaClient,
 }));
+// The OSS build rewrites src/utils/admin-operation.ts to import from "../generated/prisma"
+// (scripts/prepare-oss.sh transform_database_for_publish), so mock that path too.
+// OSS 版は src/utils/admin-operation.ts の import 先を "../generated/prisma" に書き換えるので、そちらもモックする。
+vi.mock("../../../src/generated/prisma", () => ({
+  PrismaClient: mockPrismaClient,
+}));
 
 describe("Admin Operation Utilities", () => {
   // 元の環境変数を保存

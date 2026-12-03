@@ -42,6 +42,13 @@ vi.mock("@prisma/client", () => {
   };
 });
 
+// The OSS build rewrites src/client.ts to construct PrismaClient from "./generated/prisma"
+// (scripts/prepare-oss.sh transform_database_for_publish), so mock that path too.
+// OSS 版は src/client.ts の PrismaClient の読み込み先を "./generated/prisma" に書き換えるので、そちらもモックする。
+vi.mock("../../src/generated/prisma", () => ({
+  PrismaClient: mockPrismaClient,
+}));
+
 describe("Prisma Client Singleton", () => {
   // 各テスト前に環境をリセット
   beforeEach(() => {

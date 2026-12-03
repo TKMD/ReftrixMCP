@@ -18,6 +18,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
+import { ollamaGenerateResponse } from "../helpers/ollama-generate-response";
 
 // =============================================================================
 // インポート（動的インポートで TDD RED Phase を実現）
@@ -212,9 +213,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
   describe("mood in page.analyze response", () => {
     it("should include mood in page.analyze response", async () => {
       // Arrange: Ollamaのmood分析レスポンスをモック
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "professional",
@@ -224,8 +224,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -251,9 +251,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should validate mood conforms to MoodSchema", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "elegant",
@@ -263,8 +262,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -302,9 +301,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should return null mood if confidence < 0.6", async () => {
       // Arrange: 低信頼度レスポンス
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "playful",
@@ -313,8 +311,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: false,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -338,9 +336,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
   describe("brandTone in page.analyze response", () => {
     it("should include brandTone in page.analyze response", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryTone: "corporate",
@@ -355,8 +352,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -380,9 +377,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should validate brandTone conforms to BrandToneSchema", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryTone: "tech-forward",
@@ -397,8 +393,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -478,17 +474,15 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
     it("should continue analysis if mood extraction fails", async () => {
       // Arrange: mood分析が失敗
       mockFetch
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
+        .mockResolvedValueOnce(
+          ollamaGenerateResponse({
             model: "llama3.2-vision",
             response: "invalid json response",
             done: true,
-          }),
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
+          })
+        )
+        .mockResolvedValueOnce(
+          ollamaGenerateResponse({
             model: "llama3.2-vision",
             response: JSON.stringify({
               primaryTone: "corporate",
@@ -502,8 +496,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
               colorContextUsed: false,
             }),
             done: true,
-          }),
-        });
+          })
+        );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -522,9 +516,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should set visionAiAvailable flag correctly", async () => {
       // Arrange: Ollama利用可能
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "professional",
@@ -533,8 +526,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -558,9 +551,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
   describe("visualFeatures completeness", () => {
     it("should include all required visualFeatures fields", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "minimal",
@@ -570,8 +562,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -606,9 +598,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should validate full visualFeatures against schema", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "bold",
@@ -618,8 +609,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: true,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -665,9 +656,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
 
     it("should enable Vision AI by default (useVision: true)", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "professional",
@@ -676,8 +666,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: false,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -701,9 +691,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
   describe("performance", () => {
     it("should complete analysis within timeout", async () => {
       // Arrange
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      mockFetch.mockResolvedValue(
+        ollamaGenerateResponse({
           model: "llama3.2-vision",
           response: JSON.stringify({
             primaryMood: "professional",
@@ -712,8 +701,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
             colorContextUsed: false,
           }),
           done: true,
-        }),
-      });
+        })
+      );
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 
@@ -738,9 +727,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
       let callCount = 0;
       mockFetch.mockImplementation(() => {
         callCount++;
-        return Promise.resolve({
-          ok: true,
-          json: async () => ({
+        return Promise.resolve(
+          ollamaGenerateResponse({
             model: "llama3.2-vision",
             response: JSON.stringify({
               primaryMood: "minimal",
@@ -749,8 +737,8 @@ describe.skip("page.analyze Vision Mood/BrandTone Integration", () => {
               colorContextUsed: false,
             }),
             done: true,
-          }),
-        });
+          })
+        );
       });
 
       const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
@@ -784,9 +772,8 @@ describe.skip("page.analyze E2E Integration", () => {
 
   it("should complete full workflow with Vision AI", async () => {
     // Arrange
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    mockFetch.mockResolvedValue(
+      ollamaGenerateResponse({
         model: "llama3.2-vision",
         response: JSON.stringify({
           primaryMood: "professional",
@@ -796,8 +783,8 @@ describe.skip("page.analyze E2E Integration", () => {
           colorContextUsed: true,
         }),
         done: true,
-      }),
-    });
+      })
+    );
 
     const { handlePageAnalyze } = await import("@/tools/page/handlers/analyze.handler");
 

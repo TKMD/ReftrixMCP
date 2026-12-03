@@ -29,7 +29,7 @@ import {
   type PageGetJobStatusData,
 } from "./schemas";
 import { logger, isDevelopment } from "../../utils/logger";
-import { sanitizeErrorMessage, sanitizeAnalysisErrorForClient } from "../../utils/sanitize-error";
+import { sanitizeErrorMessage, clientFailureFromStatus } from "../../utils/sanitize-error";
 import { pageGetBatchStatusHandler } from "./get-batch-status.tool";
 import type { GetBatchStatusCombinedOutput } from "./batch-analyze.schemas";
 import {
@@ -221,14 +221,13 @@ export async function pageGetJobStatusHandler(
     }
 
     if (status.state === "failed" && status.error) {
-      // Plan v3 Track T4 (PR-V3-T4) SEC H-01: sanitise FailedKnownReason
-      // canonical enum values to client-safe `analysis_pipeline_interrupted`
-      // generic literal (CWE-209 information exposure defense). Pass-through
-      // for non-T4 reasons (legacy errors, BullMQ messages, etc.).
-      // Plan v3 T4 SEC H-01 client-facing sanitiser application.
-      const sanitised = sanitizeAnalysisErrorForClient(status.error);
-      if (sanitised !== null) {
-        data.failedReason = sanitised;
+      // ADR-0060 (CWE-209; a non-wire string such as a T4 reason is INTERNAL_ERROR): the queue boundary already decoded the
+      // failure into `errorCode` + text, which pass through; a status without `errorCode` is decoded here
+      // (defense in depth). Precondition: only the queue boundary tags text with `errorCode`.
+      const failure = clientFailureFromStatus(status);
+      if (failure !== null) {
+        data.failedReason = failure.text;
+        data.failedCode = failure.code;
       }
     }
 

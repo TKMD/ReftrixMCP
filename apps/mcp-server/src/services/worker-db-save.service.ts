@@ -23,6 +23,7 @@
 import { v7 as uuidv7 } from "uuid";
 import { logger, isDevelopment } from "../utils/logger";
 import { sanitizeHtml } from "../utils/html-sanitizer";
+import { buildSectionLayoutInfoKeys, type SectionLayoutGeometry } from "./section/section-geometry";
 import {
   type QualityServiceResult,
   type JSAnimationFullResult,
@@ -83,6 +84,13 @@ export interface LayoutSection {
    * so the bbox-resolve / section-fallback paths can re-query the live container.
    */
   sectionSelector?: string;
+  /**
+   * 取り込み時に実測した位置と根要素のレイアウト（ADR-0056）。実測できたセクションだけに付き、
+   * `layout_info` の additive key（bbox / measured / viewport / grid / spacing）になる。
+   * Measured geometry and root layout from ingest (ADR-0056); only on measured sections, written
+   * as additive `layout_info` keys (bbox / measured / viewport / grid / spacing).
+   */
+  layoutGeometry?: SectionLayoutGeometry;
   visionFeatures?: unknown;
   visualFeatures?: unknown;
 }
@@ -327,6 +335,12 @@ export async function saveSectionPatterns(
       if (section.sectionSelector) {
         layoutInfo.sectionSelector = section.sectionSelector;
       }
+      // ADR-0056: 実測位置の additive key。bbox の y・高さは position から取る（後処理の後も一致）。
+      // ADR-0056: additive measured-geometry keys; bbox y / height follow position.
+      Object.assign(
+        layoutInfo,
+        buildSectionLayoutInfoKeys(section.position, section.layoutGeometry)
+      );
 
       // components JSON（htmlSnippetから簡易抽出）
       const components = extractComponentsFromSection(section.htmlSnippet);

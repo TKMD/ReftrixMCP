@@ -66,9 +66,13 @@ import { logger } from "../../utils/logger";
 import type {
   LlamaVisionAdapterConfig,
   OllamaGenerateRequest,
-  OllamaGenerateResponse,
   OllamaTagsResponse,
 } from "./llama-vision.types";
+import {
+  isUndiciTimeoutError,
+  OllamaStreamError,
+  readOllamaGenerateStream,
+} from "../vision/ollama-generate-stream.js";
 import { DEFAULT_CONFIG } from "./llama-vision.types";
 
 // 後方互換性のためre-export
@@ -1211,7 +1215,15 @@ export class LlamaVisionAdapter implements IVisionAnalyzer {
   // ===========================================================================
 
   /**
-   * Ollama /api/generate にリクエストを送信
+   * Ollama /api/generate にリクエストを送信。
+   * `stream: true` で受けて NDJSON を連結する（header は最初の token とともに届くので、生成全体では
+   * なく最初の token までが undici の headersTimeout 300 秒の対象になる）。timeout は本文を読み終える
+   * までを覆う。undici の headersTimeout / bodyTimeout は timeout（リトライ可能）、壊れた行はリトライしない。
+   *
+   * Sends a `/api/generate` request with `stream: true` and joins the NDJSON chunks (headers arrive
+   * with the first token, so undici's 300 s headersTimeout covers the time to the first token, not
+   * the whole generation); the timeout covers the body read. undici's headersTimeout / bodyTimeout
+   * are a retryable timeout; a malformed line is not retried.
    */
   private async sendGenerateRequest(
     base64Image: string,
@@ -1228,7 +1240,7 @@ export class LlamaVisionAdapter implements IVisionAnalyzer {
         model: this.modelName,
         prompt,
         images: [base64Image],
-        stream: false,
+        stream: true,
         options: {
           temperature: 0.1,
           num_predict: 4096,
@@ -1244,25 +1256,11 @@ export class LlamaVisionAdapter implements IVisionAnalyzer {
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
-
       if (!response.ok) {
-        const statusCode = response.status;
-        const statusText = response.statusText;
-
-        // 4xxエラーはリトライ不可としてマーク
-        if (statusCode >= 400 && statusCode < 500) {
-          const error = new Error(`HTTP ${statusCode}: ${statusText}`) as Error & {
-            noRetry?: boolean;
-          };
-          error.noRetry = true;
-          throw error;
-        }
-
-        throw new Error(`HTTP ${statusCode}: ${statusText}`);
+        throw httpStatusError(response.status, response.statusText);
       }
 
-      const data = (await response.json()) as OllamaGenerateResponse;
+      const data = await readOllamaGenerateStream(response);
 
       if (!data.response) {
         throw new Error("Empty response from Ollama");
@@ -1270,13 +1268,9 @@ export class LlamaVisionAdapter implements IVisionAnalyzer {
 
       return data.response;
     } catch (error) {
+      throw toGenerateError(error);
+    } finally {
       clearTimeout(timeoutId);
-
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new Error("Request timeout");
-      }
-
-      throw error;
     }
   }
 
@@ -2251,4 +2245,34 @@ export class LlamaVisionAdapter implements IVisionAnalyzer {
 
     return "";
   }
+}
+
+/**
+ * `/api/generate` の失敗を対応付ける。abort と undici の headersTimeout / bodyTimeout は
+ * "Request timeout"（リトライ可能）、壊れた NDJSON 行と上限超えは `noRetry`、それ以外はそのまま。
+ * Maps a `/api/generate` failure: abort and undici's headersTimeout / bodyTimeout become
+ * "Request timeout" (retryable), a malformed NDJSON line or an over-cap stream is `noRetry`,
+ * anything else is unchanged.
+ */
+function toGenerateError(error: unknown): unknown {
+  if (isUndiciTimeoutError(error) || (error instanceof Error && error.name === "AbortError")) {
+    return new Error("Request timeout");
+  }
+  if (error instanceof OllamaStreamError && !error.retryable) {
+    // 壊れた行・上限超えはリトライしても直らない / a malformed line or an over-cap stream does not heal on retry
+    return Object.assign(error, { noRetry: true });
+  }
+  return error;
+}
+
+/**
+ * HTTP エラー応答を Error にする。4xx はリトライしない（`noRetry`）。
+ * Maps an HTTP error status to an Error; 4xx is marked `noRetry`.
+ */
+function httpStatusError(statusCode: number, statusText: string): Error {
+  const error = new Error(`HTTP ${statusCode}: ${statusText}`) as Error & { noRetry?: boolean };
+  if (statusCode >= 400 && statusCode < 500) {
+    error.noRetry = true;
+  }
+  return error;
 }

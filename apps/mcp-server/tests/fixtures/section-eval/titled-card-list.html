@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- 合成 fixture（否定例）: main の中に、題名の h1 が 1 つと、h2 の見出しを持つ 300px の記事カードが 7 つ縦に並ぶ 1 つの一覧。h1 を飛ばして h2 の行で分けると、カードごとの帯に刻んでしまう。カードは低いので、1 つのセクションのままが正しい（tracked-issues §51 (g)、ADR-0056 Amendment 7）。
+     Synthetic fixture (negative case): inside main, one title h1 and seven stacked 300px article cards, each with its own h2. Skipping the h1 and cutting at the h2 rows would carve one band per card; the cards are short, so it must stay one section (tracked-issues §51 (g), ADR-0056 Amendment 7). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Titled card list</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      header {
+        height: 80px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .hero {
+        height: 900px;
+        background: #135;
+        color: #fff;
+        padding: 240px 40px;
+        box-sizing: border-box;
+      }
+      footer {
+        height: 260px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #222;
+        color: #ddd;
+      }
+      .list {
+        padding: 0 240px;
+        box-sizing: border-box;
+      }
+      .list h1 {
+        height: 100px;
+        margin: 0;
+        padding-top: 60px;
+      }
+      .list article {
+        height: 300px;
+        margin: 80px 0 0;
+        box-sizing: border-box;
+      }
+      .list article:last-child {
+        margin-bottom: 80px;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-eval-label="navigation">
+      <a href="/">Logo</a>
+      <nav><a href="/a">Plans</a><a href="/b">Support</a><a href="/c">Contact</a></nav>
+    </header>
+    <section class="hero" data-eval-label="hero"><p>Welcome to the titled card list</p></section>
+    <main class="list" data-eval-label="stories">
+      <div>
+        <h1>Latest news</h1>
+        <article>
+          <h2>Second office opens</h2>
+          <p>We opened a second office in the east of the city.</p>
+        </article>
+        <article>
+          <h2>New plans are available</h2>
+          <p>Three plans now cover the small, medium and large teams.</p>
+        </article>
+        <article>
+          <h2>Summer support hours</h2>
+          <p>Support answers from nine to five throughout the summer.</p>
+        </article>
+        <article>
+          <h2>A new help centre</h2>
+          <p>Guides and answers are now in one searchable place.</p>
+        </article>
+        <article>
+          <h2>Quarterly roadmap</h2>
+          <p>What we are building next quarter, in plain words.</p>
+        </article>
+        <article>
+          <h2>Customer meetup</h2>
+          <p>Join the autumn meetup and meet the team behind the tools.</p>
+        </article>
+        <article>
+          <h2>Security update</h2>
+          <p>Two-factor sign-in is now available to every account.</p>
+        </article>
+      </div>
+    </main>
+    <footer data-eval-label="footer">
+      <p>&copy; 2026 Example Inc.</p>
+    </footer>
+  </body>
+</html>

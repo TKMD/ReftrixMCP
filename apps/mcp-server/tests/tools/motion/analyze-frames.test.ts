@@ -55,7 +55,7 @@ import {
  */
 async function createTempFrameDir(): Promise<string> {
   const tempDir = path.join("/tmp", `reftrix-test-frames-${Date.now()}`);
-  await fs.mkdir(tempDir, { recursive: true });
+  await fs.mkdir(tempDir, { recursive: true, mode: 0o700 });
   return tempDir;
 }
 
@@ -328,12 +328,23 @@ describe("motion.analyze_frames Handler", () => {
 
     it("should return error for non-existent directory", async () => {
       const result = await motionAnalyzeFramesHandler({
-        frame_dir: "/nonexistent/path/to/frames",
+        frame_dir: path.join(tempDir, "nonexistent", "frames"),
       });
 
       expect(result.success).toBe(false);
       if (!result.success) {
         expect(result.error?.code).toBe(ANALYZE_FRAMES_ERROR_CODES.DIRECTORY_NOT_FOUND);
+      }
+    });
+
+    it("rejects an absolute frame_dir outside tmpdir / cwd without revealing whether it exists", async () => {
+      for (const dir of ["/etc", "/nonexistent/path/to/frames", "/tmpevil/frames"]) {
+        const result = await motionAnalyzeFramesHandler({ frame_dir: dir });
+        expect(result.success).toBe(false);
+        if (!result.success) {
+          expect(result.error?.code).toBe(ANALYZE_FRAMES_ERROR_CODES.VALIDATION_ERROR);
+          expect(result.error?.message).not.toContain(dir);
+        }
       }
     });
 

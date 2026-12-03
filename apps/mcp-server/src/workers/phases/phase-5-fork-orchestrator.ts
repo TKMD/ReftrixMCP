@@ -53,6 +53,7 @@ import {
 } from "./phase-5-child-ipc";
 import type { EmbeddingPhaseParams, EmbeddingPhaseResult, EmbeddingSkipReason } from "./types";
 import { extendJobLock, truncateSkipDetail } from "./types";
+import { PHASE5_VISUAL_CHILD_TIMEOUT_DEFAULT_MS } from "./phase-time-caps";
 import { cleanupPhase5TempDir } from "./phase-5-raw-decode";
 
 // PR-V3-T1a §3.2 (FIND-V3-IO-H-01 closure): emit audit_logs entries for the
@@ -100,10 +101,14 @@ const TEXT_CHILD_TIMEOUT_MS = safeParseInt(process.env.PHASE5_TEXT_TIMEOUT_MS, 3
 });
 
 /** Timeout for visual embedding child process (ms) */
-const VISUAL_CHILD_TIMEOUT_MS = safeParseInt(process.env.PHASE5_VISUAL_TIMEOUT_MS, 600_000, {
-  min: 60_000,
-  max: 3_600_000,
-});
+const VISUAL_CHILD_TIMEOUT_MS = safeParseInt(
+  process.env.PHASE5_VISUAL_TIMEOUT_MS,
+  PHASE5_VISUAL_CHILD_TIMEOUT_DEFAULT_MS,
+  {
+    min: 60_000,
+    max: 3_600_000,
+  }
+);
 
 /** Heartbeat timeout — if no heartbeat in this interval, kill child (ms) */
 const HEARTBEAT_TIMEOUT_MS = safeParseInt(process.env.PHASE5_HEARTBEAT_TIMEOUT_MS, 60_000, {
@@ -678,18 +683,20 @@ async function runChildProcess(opts: ChildRunOptions): Promise<ChildRunResult> {
 
       switch (msg.type) {
         case "heartbeat":
-          // v0.4.0 PR3: Parent-side RSS kill switch now operates on `rssDeltaMb`
-          // (child's currentRss - initialRss). Absolute-value thresholds were
-          // removed because fork() Copy-on-Write causes the child to inherit
-          // the parent's RSS, producing false positives (Stripe bug: parent
-          // RSS 4610MB → child ONNX load tripped absolute 5120MB threshold
-          // at delta ~500MB, yielding 0 embeddings).
+          // v0.4.0 PR3: Parent-side RSS kill switch operates on `rssDeltaMb`
+          // (child's currentRss - initialRss). child_process.fork() starts a new
+          // Node process that does not inherit the parent's RSS (initial RSS
+          // ~70-190 MB), so CHILD_RSS_KILL_DELTA_MB effectively acts as an
+          // absolute cap on the child's RSS. (An earlier comment attributed the
+          // v0.3.0 Stripe zero-embedding failure to Copy-on-Write inheritance of
+          // the parent's RSS; that premise was wrong.)
           //
           // v0.4.0 PR3: 親側 RSS kill switch は delta ベース
           // (rssDeltaMb = 子の currentRss - initialRss) で動作する。
-          // 絶対値閾値は fork() COW により親の RSS を継承するため偽陽性を
-          // 生む (Stripe バグ: 親 RSS 4610MB → 子 ONNX ロードで delta ~500MB
-          // でも絶対値 5120MB を超過し 0 件生成)。
+          // child_process.fork() は新しい Node プロセスを起動し親の RSS を
+          // 引き継がない (初期 RSS ~70-190MB) ため、CHILD_RSS_KILL_DELTA_MB は
+          // 実質的に子の RSS の絶対上限として働く (以前のコメントの「COW で
+          // 親の RSS を継承」という前提は誤り)。
           //
           // killedByRssSwitch flag prevents duplicate SIGKILL / log spam when
           // multiple heartbeats arrive before the child actually exits.

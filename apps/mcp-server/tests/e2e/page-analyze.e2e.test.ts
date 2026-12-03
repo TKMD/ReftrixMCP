@@ -29,6 +29,16 @@ import {
 } from "../../src/tools/page";
 
 import { TEST_DATABASE_URL } from "./test-database-url";
+import { normalizeUrlForStorage } from "../../src/utils/url-normalizer";
+
+/**
+ * A URL only this test writes: page.analyze upserts WebPages by URL, so a shared
+ * URL would reuse (and the afterEach would delete) another test's row.
+ * このテストだけが書く URL。共有 URL だと他のテストの行を再利用・削除してしまう。
+ */
+function uniqueE2eUrl(): string {
+  return `https://example.com/?e2e=${uuidv7()}`;
+}
 
 // ============================================================================
 // Prismaクライアント設定
@@ -149,7 +159,9 @@ describe("page.analyze E2Eテスト", () => {
       console.log("[E2E][page.analyze] PrismaClientFactory configured");
     } catch (error) {
       console.error("[E2E][page.analyze] Database connection failed:", error);
-      throw new Error("Database connection failed. Ensure PostgreSQL is running on port 26432.");
+      throw new Error(
+        "Database connection failed. Pass a throwaway DATABASE_URL (never the development DB on 26432)."
+      );
     }
   }, 30000);
 
@@ -694,8 +706,9 @@ describe("page.analyze E2Eテスト", () => {
       "saveToDb=true でWebPageがDBに保存されること",
       async () => {
         // Arrange
+        const pageUrl = uniqueE2eUrl();
         const input = {
-          url: "https://example.com/",
+          url: pageUrl,
           layoutOptions: {
             saveToDb: true,
             autoAnalyze: false, // Embedding生成は別テスト
@@ -710,7 +723,6 @@ describe("page.analyze E2Eテスト", () => {
           auto_timeout: false, // v6.x: pre-flight probeオーバーヘッド回避
           narrativeOptions: { enabled: false }, // E2Eテスト: narrative処理のオーバーヘッドを回避
         };
-
         // Act
         const result = await pageAnalyzeHandler(input);
 
@@ -739,17 +751,19 @@ describe("page.analyze E2Eテスト", () => {
             if (data.layout.success) {
               // pageIdが存在する場合のみDB検証
               if (data.layout.pageId) {
-                savedWebPageId = data.layout.pageId;
-                expect(isValidUUIDv7(savedWebPageId)).toBe(true);
+                const pageId = data.layout.pageId;
+                savedWebPageId = pageId;
+                expect(isValidUUIDv7(pageId)).toBe(true);
 
                 // DBから直接確認
                 const webPage = await prisma.webPage.findUnique({
-                  where: { id: savedWebPageId },
+                  where: { id: pageId },
                 });
                 expect(webPage).not.toBeNull();
-                expect(webPage?.url).toBe("https://example.com/");
+                // db-handler stores normalizeUrlForStorage(url).
+                expect(webPage?.url).toBe(normalizeUrlForStorage(pageUrl));
 
-                console.log("[E2E] WebPage saved to DB:", savedWebPageId);
+                console.log("[E2E] WebPage saved to DB:", pageId);
               } else {
                 // pageIdがnullの場合はwarningsを確認
                 console.log("[E2E] pageId is null, checking warnings:", data.warnings);
@@ -780,7 +794,7 @@ describe("page.analyze E2Eテスト", () => {
       async () => {
         // Arrange
         const input = {
-          url: "https://example.com/",
+          url: uniqueE2eUrl(),
           layoutOptions: {
             saveToDb: true,
             autoAnalyze: true, // セクション解析とEmbedding生成を有効化
@@ -875,7 +889,7 @@ describe("page.analyze E2Eテスト", () => {
       async () => {
         // Arrange
         const input = {
-          url: "https://example.com/",
+          url: uniqueE2eUrl(),
           layoutOptions: {
             saveToDb: true,
             autoAnalyze: true,

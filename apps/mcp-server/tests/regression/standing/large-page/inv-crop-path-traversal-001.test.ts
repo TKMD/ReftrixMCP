@@ -35,6 +35,11 @@
  * re-introduced, restore a runtime validator and a symlink-escape test in the same PR
  * (ADR-0052).
  *
+ * Removed surface (2026-11-20, ADR-0044 Amendment 3): surface 4 pinned the legacy crop
+ * bulk-deletion script `purge-legacy-crops.ts`, which was deleted together with the
+ * `crop_storage_path` columns after it ran. The `data.delete` crop-dir cascade still
+ * deletes only through `buildSafeCropDir` (`INV-CROP-RETENTION-001`).
+ *
  * This is a P0 standing regression (large-page domain). CI-failing executable
  * invariant. `.skip()` / `.todo()` / `describe.skip` are prohibited.
  *
@@ -176,42 +181,5 @@ describe("INV-CROP-PATH-TRAVERSAL-001: crop path traversal shares the screenshot
       /\[0-9a-f\]\{8\}-\[0-9a-f\]\{4\}/.test(helper),
       "crop helper must NOT re-declare a bare UUID regex literal (use imported UUID_REGEX)"
     ).toBe(false);
-  });
-
-  // ==========================================================================
-  // Surface 4 — the bulk-deletion script deletes only through buildSafeCropDir
-  // ==========================================================================
-
-  it("INV-CROP-PATH-TRAVERSAL-001: surface 4 — purge-legacy-crops imports buildSafeCropDir, removes only the directory it returns, and has no resolver of its own", () => {
-    const script = stripLineComments(
-      fs.readFileSync(path.resolve(__dirname, "../../../../scripts/purge-legacy-crops.ts"), "utf8")
-    );
-    expect(
-      /import\s*\{[^}]*\bbuildSafeCropDir\b[^}]*\}\s*from\s*["'][^"']*part\/crop-persistence\.helper["']/.test(
-        script
-      ),
-      "the script must import buildSafeCropDir from the crop helper"
-    ).toBe(true);
-    // every recursive removal takes the validated directory, never a raw join
-    const removals = script.match(/fs\.rm\(([^,)]*)/g) ?? [];
-    expect(removals.length, "the script must remove directories").toBeGreaterThan(0);
-    for (const call of removals) {
-      expect(call, "fs.rm must be given the buildSafeCropDir result").toBe("fs.rm(dir");
-    }
-    const dirAssignments = script.match(/const\s+dir\s*=\s*[^;]+;/g) ?? [];
-    expect(dirAssignments.length, "the script must build directories").toBeGreaterThan(0);
-    for (const assignment of dirAssignments) {
-      expect(assignment, "every `dir` must come from buildSafeCropDir").toMatch(
-        /=\s*await\s+buildSafeCropDir\(/
-      );
-    }
-    // no second allowlist resolver / realpath chain
-    expect(
-      /\.startsWith\([^)]*path\.sep/.test(script),
-      "the script must not implement its own startsWith allowlist resolver"
-    ).toBe(false);
-    expect(/\brealpath\b/.test(script), "the script must not resolve real paths itself").toBe(
-      false
-    );
   });
 });

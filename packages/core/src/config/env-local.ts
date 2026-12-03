@@ -118,6 +118,36 @@ function parseLine(line: string): [string, string] | null {
 }
 
 /**
+ * Read one `.env.local` file and merge its keys into `process.env` (never overwriting).
+ * 1 つの `.env.local` を読み、既存の env を上書きせずに取り込む。
+ */
+function loadEnvFile(candidate: string, verbose: boolean): LoadEnvLocalResult {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(candidate, "utf8");
+  } catch {
+    // Read failure — treat as not-found to keep the function side-effect free.
+    return { loaded: false, keysLoaded: 0 };
+  }
+  let keysLoaded = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const parsed = parseLine(line);
+    if (!parsed) continue;
+    const [key, value] = parsed;
+    // SEC-β-07: preserve existing env; never overwrite.
+    if (!(key in process.env) || process.env[key] === undefined) {
+      process.env[key] = value;
+      keysLoaded++;
+    }
+  }
+  if (verbose) {
+    // eslint-disable-next-line no-console
+    console.error(`[loadEnvLocal] Loaded .env.local from ${candidate} (${keysLoaded} keys)`);
+  }
+  return { loaded: true, path: candidate, keysLoaded };
+}
+
+/**
  * Load the nearest `.env.local` (walking up from `cwd`) into `process.env`.
  *
  * 既存の `process.env[key]` は絶対に上書きしない。
@@ -138,31 +168,7 @@ export function loadEnvLocal(options: LoadEnvLocalOptions = {}): LoadEnvLocalRes
   let dir = cwd;
   for (let depth = 0; depth < maxDepth; depth++) {
     const candidate = path.join(dir, ".env.local");
-    if (fs.existsSync(candidate)) {
-      let raw: string;
-      try {
-        raw = fs.readFileSync(candidate, "utf8");
-      } catch {
-        // Read failure — treat as not-found to keep the function side-effect free.
-        return { loaded: false, keysLoaded: 0 };
-      }
-      let keysLoaded = 0;
-      for (const line of raw.split(/\r?\n/)) {
-        const parsed = parseLine(line);
-        if (!parsed) continue;
-        const [key, value] = parsed;
-        // SEC-β-07: preserve existing env; never overwrite.
-        if (!(key in process.env) || process.env[key] === undefined) {
-          process.env[key] = value;
-          keysLoaded++;
-        }
-      }
-      if (verbose) {
-        // eslint-disable-next-line no-console
-        console.error(`[loadEnvLocal] Loaded .env.local from ${candidate} (${keysLoaded} keys)`);
-      }
-      return { loaded: true, path: candidate, keysLoaded };
-    }
+    if (fs.existsSync(candidate)) return loadEnvFile(candidate, verbose);
     const parent = path.dirname(dir);
     if (parent === dir) break; // reached filesystem root
     dir = parent;

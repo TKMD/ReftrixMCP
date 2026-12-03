@@ -45,6 +45,7 @@ import {
 
 import type { PageAnalyzeInput, AnalysisWarning } from "../schemas";
 import type { PageAnalyzeData } from "../schemas";
+import { truncateAuditTargetId } from "../../../services/audit-log.service";
 
 // =====================================================
 // 共通ヘルパー (TDA-RC2)
@@ -467,7 +468,7 @@ async function executeSnapshot(
     if (!snapshotResult.success || !snapshotResult.snapshot_id) {
       const reason = snapshotResult.error ?? "Snapshot creation failed";
       logger.warn("[page.analyze] Phase 7.5c: Snapshot creation failed", {
-        webPageId: savedWebPageId.slice(0, 8) + "...",
+        webPageId: truncateAuditTargetId(savedWebPageId),
         error: reason,
       });
       return { skipped: true, reason };
@@ -475,7 +476,7 @@ async function executeSnapshot(
 
     if (isDevelopment()) {
       logger.info("[page.analyze] Phase 7.5c: Snapshot created", {
-        snapshotId: snapshotResult.snapshot_id.slice(0, 8) + "...",
+        snapshotId: truncateAuditTargetId(snapshotResult.snapshot_id),
         sectionCount: snapshotResult.section_count,
       });
     }

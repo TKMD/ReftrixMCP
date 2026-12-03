@@ -39,7 +39,7 @@ Reftrix is a platform that aggregates web design as a "searchable knowledge base
 | **メモリ / Memory** | 32GB RAM 以上 / 32GB RAM or more                                                                                                                           |
 | **CPU**             | 8コア以上 / 8 cores or more                                                                                                                                |
 | **SSD**             | 必須（データベースパフォーマンス向上）/ Required (improves database performance)                                                                           |
-| **GPU**             | NVIDIA GPU (CUDA 12対応) - Embedding/Vision高速化 / NVIDIA GPU (CUDA 12 compatible) - Embedding/Vision acceleration                                        |
+| **GPU**             | NVIDIA GPU（CUDA 13 対応ドライバ）- Embedding/Vision高速化 / NVIDIA GPU (driver supporting CUDA 13) - Embedding/Vision acceleration                        |
 | **Apple Silicon**   | M1/M2/M3+ は自動検出。Metal GPUがネイティブで利用され、追加設定不要 / M1/M2/M3+ auto-detected. Metal GPU used natively, no additional configuration needed |
 
 ---
@@ -159,6 +159,8 @@ npx playwright@1.64.1 install chromium
 - (c) 本プロジェクトの AGPL-3.0-only はこれらのブラウザには及びません。本プロジェクトはブラウザを再配布しません。各ブラウザの利用条件は、取得した利用者に適用されます。
 - (d) 版は本パッケージが使う Playwright の版（<!-- gen:ver-playwright -->1.64.1<!-- /gen:ver-playwright -->）に固定しています。版を指定しない `npx playwright install` は別の revision のブラウザを入れることがあります。
 - ブラウザは本パッケージの SBOM に含まれません。
+- (e) ブラウザは Chromium の sandbox を有効にして起動します。Linux では非特権の user namespace が使えることが前提です（root ではない一般ユーザー、Docker の既定の seccomp ではない、Ubuntu 24.04 以降なら `kernel.apparmor_restrict_unprivileged_userns=0`）。使えない環境では固定文言のエラーになります。対処は [トラブルシューティング 2.13](04-troubleshooting.md) を参照してください。
+- (f) **full 版（Google Chrome for Testing。Google の正式ビルドで Chrome 追加利用規約が適用されます。[docs/LICENSE-THIRD-PARTY.md](../LICENSE-THIRD-PARTY.md) を参照）が必要です。** 共有の取り込みブラウザはこのビルド（Playwright の `channel: "chromium"`）で起動し、ネットワーク処理（NetworkService）にも sandbox をかけます。`npx playwright install chromium` は full 版と headless shell の両方を入れます。**`--only-shell` は付けないでください**（full 版が無いと、ブラウザ未導入の固定文言で失敗し、headless shell に黙って切り替えません）。運用者が明示的に headless shell を選ぶ場合だけ、環境変数 `REFTRIX_SHARED_BROWSER_BUILD=headless-shell`（worker の環境と MCP クライアントの `env` の両方）を設定します（ネットワーク処理の sandbox は無効になり、起動のたびに警告が出ます）。
 
 English:
 
@@ -167,6 +169,8 @@ English:
 - (c) This project's AGPL-3.0-only license does not extend to these browsers, and this project does not redistribute them. Each browser's terms apply to you as the person who downloads it.
 - (d) The version is pinned to the Playwright version this package uses (<!-- gen:ver-playwright -->1.64.1<!-- /gen:ver-playwright -->). Running `npx playwright install` without a version may install a browser from a different revision.
 - The browser is not part of this package's SBOM.
+- (e) The browser starts with the Chromium sandbox on. On Linux this needs unprivileged user namespaces (a non-root user, not Docker's default seccomp, and on Ubuntu 24.04+ `kernel.apparmor_restrict_unprivileged_userns=0`). Where they are unavailable the error is a fixed message; see [Troubleshooting 2.13](04-troubleshooting.md).
+- (f) **The full build (Google Chrome for Testing, an official Google build under the Google Chrome Additional Terms of Service; see [docs/LICENSE-THIRD-PARTY.md](../LICENSE-THIRD-PARTY.md)) is required.** The shared ingest browser runs this build (Playwright's `channel: "chromium"`) so that its network service (NetworkService) is sandboxed too. `npx playwright install chromium` installs both the full build and the headless shell. **Do not pass `--only-shell`**: without the full build the call fails with the fixed browser-not-installed message and never silently falls back to the headless shell. Only an operator who explicitly wants the headless shell sets `REFTRIX_SHARED_BROWSER_BUILD=headless-shell` (in both the worker environment and the MCP client `env`; the network-stack sandbox is then off and every launch warns).
 
 npm パッケージを `npm install --ignore-scripts` で入れた場合は Prisma client の生成が走りません。install したディレクトリで次を実行してください。
 
@@ -516,17 +520,17 @@ pnpm build
 
 ### B. 環境変数一覧 / Environment Variables
 
-| 変数名 / Variable                | 説明 / Description                                                                            | デフォルト値 / Default   |
-| -------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------ |
-| `DATABASE_URL`                   | PostgreSQL接続URL（ポート: 26432）/ PostgreSQL connection URL (port: 26432)                   | -                        |
-| `REDIS_URL`                      | Redis接続URL / Redis connection URL                                                           | -                        |
-| `REDIS_HOST`                     | Redisホスト / Redis host                                                                      | `localhost`              |
-| `REDIS_PORT`                     | Redisポート / Redis port                                                                      | `27379`                  |
-| `NODE_ENV`                       | 環境（development/production）/ Environment (development/production)                          | development              |
-| `OLLAMA_BASE_URL`                | Ollama接続URL / Ollama connection URL                                                         | `http://localhost:11434` |
-| `ONNX_EXECUTION_PROVIDER`        | ONNX実行プロバイダ（cuda/rocm/未設定でCPU）/ ONNX execution provider (cuda/rocm/CPU if unset) | -                        |
-| `ONNXRUNTIME_NODE_INSTALL_CUDA`  | CUDAバイナリDL制御（skip/v12）/ CUDA binary download control (skip/v12)                       | `skip`                   |
-| `WORKER_MAX_JOBS_BEFORE_RESTART` | N件完了後にワーカーを再起動 / Restart worker after N jobs                                     | `1`                      |
+| 変数名 / Variable                | 説明 / Description                                                                                                                                                                                                                                            | デフォルト値 / Default          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `DATABASE_URL`                   | PostgreSQL接続URL（ポート: 26432）/ PostgreSQL connection URL (port: 26432)                                                                                                                                                                                   | -                               |
+| `REDIS_URL`                      | Redis接続URL / Redis connection URL                                                                                                                                                                                                                           | -                               |
+| `REDIS_HOST`                     | Redisホスト / Redis host                                                                                                                                                                                                                                      | `localhost`                     |
+| `REDIS_PORT`                     | Redisポート / Redis port                                                                                                                                                                                                                                      | `27379`                         |
+| `NODE_ENV`                       | 環境（development/production）/ Environment (development/production)                                                                                                                                                                                          | development                     |
+| `OLLAMA_BASE_URL`                | Ollama接続URL / Ollama connection URL                                                                                                                                                                                                                         | `http://localhost:11434`        |
+| `ONNX_EXECUTION_PROVIDER`        | ONNX実行プロバイダ（cuda/rocm/未設定でCPU）/ ONNX execution provider (cuda/rocm/CPU if unset)                                                                                                                                                                 | -                               |
+| `ONNXRUNTIME_NODE_INSTALL`       | onnxruntime-node 1.30 の追加バイナリ取得（skip/cuda12）。CUDA EP は CUDA 13 が必要。`skip` はリポジトリの `.npmrc` による既定 / Extra binary download for onnxruntime-node 1.30 (skip/cuda12); the CUDA EP needs CUDA 13. `skip` is the repo `.npmrc` default | `skip`（clone 時 / repo clone） |
+| `WORKER_MAX_JOBS_BEFORE_RESTART` | N件完了後にワーカーを再起動 / Restart worker after N jobs                                                                                                                                                                                                     | `1`                             |
 
 > **注記 / Note**: 上記は主要な環境変数のみです。完全な環境変数リストは `.env.example` を参照してください。
 >
@@ -536,16 +540,16 @@ pnpm build
 >
 > **onnxruntime-node (optional dependency)**: `onnxruntime-node` is an `optionalDependency` that `pnpm install` / `npm install` installs by default (it powers the ML features — embedding generation and DINOv2 visual similarity search). If it fails to install on an unsupported platform, or you skip it with `pnpm install --no-optional`, the non-ML features (`layout.ingest` HTML parsing, `quality.evaluate`, `layout.inspect`, etc.) still work without onnxruntime-node.
 >
-> **CUDA GPU アクセラレーション / CUDA GPU Acceleration**: デフォルトではCUDAバイナリのダウンロードはスキップされます（onnxruntime-nodeがCUDA 12をCUDA 11と誤検出するため）。Embeddingは初期状態でCPUで実行されます。CUDA GPUアクセラレーションの有効化手順は [トラブルシューティング: onnxruntime CUDA検出エラー](04-troubleshooting.md#onnxruntime-cuda-detection) を参照してください。
+> **CUDA GPU アクセラレーション / CUDA GPU Acceleration**: リポジトリを clone した場合、`.npmrc` により CUDA バイナリのダウンロードはスキップされます。npm パッケージを入れる場合は `ONNXRUNTIME_NODE_INSTALL=skip` を付けてください（npm 11 は `.npmrc` の未知のキーに警告を出すため、環境変数を勧めます）。Embeddingは初期状態でCPUで実行されます。CUDA GPUアクセラレーションの有効化手順は [トラブルシューティング: onnxruntime CUDA検出エラー](04-troubleshooting.md#onnxruntime-cuda-detection) を参照してください。
 >
-> By default, CUDA binary download is skipped (onnxruntime-node misdetects CUDA 12 as CUDA 11). Embeddings run on CPU out of the box. For CUDA GPU acceleration setup, see [Troubleshooting: onnxruntime CUDA Detection Error](04-troubleshooting.md#onnxruntime-cuda-detection).
+> In a repo clone, `.npmrc` skips the CUDA binary download. When installing the npm package, set `ONNXRUNTIME_NODE_INSTALL=skip` (the environment variable is recommended because npm 11 warns about unknown `.npmrc` keys). Embeddings run on CPU out of the box. For CUDA GPU acceleration setup, see [Troubleshooting: onnxruntime CUDA Detection Error](04-troubleshooting.md#onnxruntime-cuda-detection).
 
 ### C. ディレクトリ構造 / Directory Structure
 
 ```
 reftrix/
 ├── apps/
-│   ├── mcp-server/         # MCPサーバー（27ツール）/ MCP server (27 tools)
+│   ├── mcp-server/         # MCPサーバー（28ツール）/ MCP server (28 tools)
 │   └── cli/                # スタンドアロンCLI（MCP非依存）/ Standalone CLI (MCP-independent)
 ├── packages/
 │   ├── database/           # Prismaスキーマ・マイグレーション / Prisma schema & migrations

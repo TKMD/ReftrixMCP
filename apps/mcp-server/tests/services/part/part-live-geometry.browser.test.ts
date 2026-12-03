@@ -5,7 +5,7 @@
  * 実 Chromium でのパーツ実測（VR-M-01）: 番号付け → 測定 → スクリーンショット → 描画確認。
  * Real-Chromium check of part live geometry: numbering, measurement, screenshot and paint check.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { chromium, type Browser, type Page } from "playwright";
 import {
   PART_PID_ATTR,
@@ -13,7 +13,10 @@ import {
   assignPartPids,
   groupDisjointRects,
   keepPaintedGeometry,
+  hasPosition,
+  type PartGeometryMap,
 } from "../../../src/services/part/part-live-geometry";
+import { logger } from "../../../src/utils/logger";
 
 let browser: Browser;
 beforeAll(async () => {
@@ -84,7 +87,11 @@ describe("PartGeometryCapture (real Chromium)", () => {
       const geo = await cap.afterScreenshot(page, true, 800, png);
       expect(geo).not.toBeNull();
 
-      const kept = async (id: string): Promise<boolean> => geo!.has((await pidOf(page, id))!);
+      // 位置を残したか（位置なしの候補もパーツとしては残る）/ Kept a position (unpositioned ones stay parts)
+      const kept = async (id: string): Promise<boolean> =>
+        hasPosition(geo!.get((await pidOf(page, id))!));
+      const entry = async (id: string): Promise<{ unverified?: true; hidden?: true } | undefined> =>
+        geo!.get((await pidOf(page, id))!);
       expect(await kept("visible")).toBe(true);
       expect(await kept("planted")).toBe(true);
       expect(await kept("nopointer")).toBe(true);
@@ -105,6 +112,16 @@ describe("PartGeometryCapture (real Chromium)", () => {
       expect(await kept("transparent")).toBe(false);
       expect(await kept("covered")).toBe(false);
       expect(await kept("clipped")).toBe(false);
+      // 非表示と確かめた候補（display:none）だけが hidden、覆われた・切り取られた候補は
+      // 位置なしでパーツとして残る（無効のときと同じ）
+      // Only proven-hidden candidates (display:none) are hidden; covered and clipped ones
+      // stay parts without a position (as with the flag off)
+      expect((await entry("hidden"))?.hidden).toBe(true);
+      // opacity:0 は表示の途中かもしれない（スクロールで現れる要素など）ので捨てずに位置なし
+      // opacity:0 may be mid-reveal (e.g. reveal on scroll): kept without a position, not dropped
+      expect((await entry("transparent"))?.unverified).toBe(true);
+      expect((await entry("covered"))?.unverified).toBe(true);
+      expect((await entry("clipped"))?.unverified).toBe(true);
 
       const v = geo!.get((await pidOf(page, "visible"))!)!;
       expect(v).toMatchObject({ x: 0, y: 0, width: 160, height: 48 });
@@ -147,7 +164,7 @@ describe("PartGeometryCapture (real Chromium)", () => {
       const png = await page.screenshot({ fullPage: true, type: "png" });
       const geo = await cap.afterScreenshot(page, true, 800, png);
       const kept = async (id: string): Promise<boolean> =>
-        geo?.has((await pidOf(page, id))!) ?? false;
+        hasPosition(geo?.get((await pidOf(page, id))!));
       expect(await kept("dimmed")).toBe(false);
       expect(await kept("sheet")).toBe(false);
     } finally {
@@ -175,7 +192,7 @@ describe("PartGeometryCapture (real Chromium)", () => {
       const png = await page.screenshot({ fullPage: true, type: "png" });
       const geo = await cap.afterScreenshot(page, true, 800, png);
       const kept = async (id: string): Promise<boolean> =>
-        geo?.has((await pidOf(page, id))!) ?? false;
+        hasPosition(geo?.get((await pidOf(page, id))!));
       expect(await kept("open")).toBe(true);
       expect(await kept("consent")).toBe(false);
     } finally {
@@ -225,7 +242,7 @@ describe("PartGeometryCapture (real Chromium)", () => {
     }
   }, 30_000);
 
-  it("stops after the time budget and drops candidates it could not check", async () => {
+  it("stops after the time budget and keeps unchecked candidates without a position", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     try {
       await page.setContent(`<!doctype html><html><body style="margin:0">
@@ -247,13 +264,116 @@ describe("PartGeometryCapture (real Chromium)", () => {
       // The clock advances 1 s per call: start, before group 1 (0.5 s left), before group 2 (none)
       let t = 0;
       const limited = await keepPaintedGeometry(page, stable, png, true, 1500, () => (t += 1000));
-      // 候補の多い組だけが確認される / Only the largest group is checked
+      // 候補の多い組だけが確認され、残りの組は位置なし（unverified）で残る
+      // Only the largest group is checked; the other groups stay without a position (unverified)
       const largest = [...groups].sort((p, q) => q.length - p.length)[0]!;
-      expect(limited.size).toBeGreaterThan(0);
-      expect([...limited.keys()].every((pid) => largest.includes(pid))).toBe(true);
-      expect(limited.size).toBeLessThan(unlimited.size);
-      // 予算 0 なら何も確認しない / With no budget nothing is checked
-      expect((await keepPaintedGeometry(page, stable, png, true, 0)).size).toBe(0);
+      const verified = [...limited].filter(([, g]) => !g.unverified).map(([pid]) => pid);
+      const unverified = [...limited].filter(([, g]) => g.unverified).map(([pid]) => pid);
+      expect(verified.length).toBeGreaterThan(0);
+      expect(verified.every((pid) => largest.includes(pid))).toBe(true);
+      expect(verified.length).toBeLessThan([...unlimited.values()].length);
+      const rest = groups.filter((g) => g !== largest).flat();
+      expect(unverified.sort()).toEqual([...rest].sort());
+      // 予算 0 なら何も確認せず、全候補が位置なしで残る / With no budget nothing is checked
+      const none = await keepPaintedGeometry(page, stable, png, true, 0);
+      expect(none.size).toBe(stable.size);
+      expect([...none.values()].every((g) => g.unverified === true)).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  it("counts an overflow ancestor as clipping only on the containing-block chain", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    try {
+      await page.setContent(`<!doctype html><html><body style="margin:0">
+        <div style="overflow:hidden;height:0">
+          <button id="fixedhead" style="${BTN};position:fixed;top:0;left:0">Fixed</button>
+        </div>
+        <div style="position:relative;margin-top:100px">
+          <div style="overflow:hidden;width:10px;height:10px">
+            <button id="escapes" style="${BTN};position:absolute;top:0;left:200px">Abs</button>
+          </div>
+        </div>
+        <div style="overflow:hidden;width:20px;height:20px;margin-top:100px">
+          <button id="clippedreal" style="${BTN}">Clipped</button>
+        </div>
+        <div style="position:relative;overflow:hidden;width:20px;height:20px;margin-top:40px">
+          <button id="clippedabs" style="${BTN};position:absolute;top:0;left:0">Abs</button>
+        </div>
+      </body></html>`);
+      const cap = new PartGeometryCapture();
+      await cap.start(page);
+      await page.content();
+      await cap.beforeScreenshot(page);
+      const before = (cap as unknown as { before: Map<number, { unverified?: true }> }).before;
+      const status = async (id: string): Promise<string> => {
+        const g = before.get((await pidOf(page, id))!);
+        return g === undefined ? "absent" : g.unverified ? "unverified" : "positioned";
+      };
+      // fixed は transform の無い祖先の overflow で切られない / fixed escapes ancestors without a transform
+      expect(await status("fixedhead")).toBe("positioned");
+      // absolute は位置指定の無い祖先の overflow で切られない / absolute escapes unpositioned ancestors
+      expect(await status("escapes")).toBe("positioned");
+      // 包含ブロックの連鎖にある祖先は切る（捨てずに位置なし）/ A chain ancestor clips (kept, no position)
+      expect(await status("clippedreal")).toBe("unverified");
+      expect(await status("clippedabs")).toBe("unverified");
+      await cap.release();
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  it("keeps off-screen content-visibility:auto and reveal-on-scroll parts (TDA M-2)", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    try {
+      await page.setContent(`<!doctype html><html><body style="margin:0">
+        <button id="top" style="${BTN}">Top</button>
+        <div style="height:3000px"></div>
+        <section style="content-visibility:auto;contain-intrinsic-size:auto 200px">
+          <button id="lazy" style="${BTN}">Lazy</button>
+        </section>
+        <button id="reveal" style="${BTN};opacity:0;transition:opacity .5s">Reveal</button>
+        <button id="gone" style="${BTN};display:none">Gone</button>
+      </body></html>`);
+      const cap = new PartGeometryCapture();
+      await cap.start(page);
+      await page.content();
+      await cap.beforeScreenshot(page);
+      const before = (cap as unknown as { before: PartGeometryMap }).before;
+      const get = async (id: string): Promise<{ unverified?: true; hidden?: true } | undefined> =>
+        before.get((await pidOf(page, id))!);
+      // 画面外の content-visibility:auto と opacity:0 は捨てない / Neither is dropped
+      expect((await get("lazy"))?.hidden).toBeUndefined();
+      expect(await get("lazy")).toBeDefined();
+      expect((await get("reveal"))?.unverified).toBe(true);
+      expect((await get("gone"))?.hidden).toBe(true);
+      await cap.release();
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  it("skips the paint-order snapshot when no paint check will run (L-12)", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    const snapshotOf = (cap: PartGeometryCapture): unknown =>
+      (cap as unknown as { paintOrderSnapshot: unknown }).paintOrderSnapshot;
+    try {
+      await page.setContent(
+        `<!doctype html><html><body><button style="${BTN}">Go</button></body></html>`
+      );
+      // 締め切りまでに予算が残らない / No budget left before the deadline
+      const late = new PartGeometryCapture();
+      await late.start(page);
+      await late.beforeScreenshot(page, Date.now());
+      expect(snapshotOf(late)).toBeNull();
+      await late.release();
+      // 予算があれば撮る / With a budget it is taken
+      const onTime = new PartGeometryCapture();
+      await onTime.start(page);
+      await onTime.beforeScreenshot(page, Date.now() + 60_000);
+      expect(snapshotOf(onTime)).not.toBeNull();
+      await onTime.release();
     } finally {
       await page.close();
     }
@@ -263,7 +383,7 @@ describe("PartGeometryCapture (real Chromium)", () => {
     page: Page,
     html: string,
     opts: { deadlineAt?: number; beforeContent?: () => Promise<void> } = {}
-  ): Promise<Map<number, unknown> | null> {
+  ): Promise<PartGeometryMap | null> {
     await page.setContent(html);
     const cap = new PartGeometryCapture();
     await cap.start(page);
@@ -286,8 +406,9 @@ describe("PartGeometryCapture (real Chromium)", () => {
             <div style="position:absolute;inset:0;background:rgb(200,30,30);transition:all 1s"></div>
           </div></body></html>`
       );
-      expect(geo!.has((await pidOf(page, "ok"))!)).toBe(true);
-      expect(geo!.has((await pidOf(page, "covered"))!)).toBe(false);
+      expect(hasPosition(geo!.get((await pidOf(page, "ok"))!))).toBe(true);
+      // 位置は残さず、パーツとしては残る / No position, but still a part
+      expect(geo!.get((await pidOf(page, "covered"))!)?.unverified).toBe(true);
     } finally {
       await page.close();
     }
@@ -311,14 +432,17 @@ describe("PartGeometryCapture (real Chromium)", () => {
           },
         }
       );
-      expect(geo!.has((await pidOf(page, "v"))!)).toBe(false);
-      expect(geo!.has((await pidOf(page, "other"))!)).toBe(true);
+      // 2 回現れる番号は位置も style も持たない / A pid that occurs twice has no position or styles
+      const copied = geo!.get((await pidOf(page, "v"))!);
+      expect(hasPosition(copied)).toBe(false);
+      expect(copied?.styles).toBeUndefined();
+      expect(hasPosition(geo!.get((await pidOf(page, "other"))!))).toBe(true);
     } finally {
       await page.close();
     }
   }, 60_000);
 
-  it("falls back (null) when no time is left before the ingest deadline or nothing is kept", async () => {
+  it("falls back (null) when no time is left, and keeps a covered part without a position", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     try {
       const html = `<!doctype html><html><body style="margin:0"><button style="${BTN}">Go</button></body></html>`;
@@ -327,7 +451,10 @@ describe("PartGeometryCapture (real Chromium)", () => {
       const covered = `<!doctype html><html><body style="margin:0"><div style="position:relative">
         <button style="${BTN}">Go</button>
         <div style="position:absolute;inset:0;background:#000"></div></div></body></html>`;
-      expect(await capture(page, covered)).toBeNull();
+      const geo = await capture(page, covered);
+      expect(geo).not.toBeNull();
+      expect([...geo!.values()].some((g) => hasPosition(g))).toBe(false);
+      expect([...geo!.values()].every((g) => g.unverified)).toBe(true);
     } finally {
       await page.close();
     }
@@ -348,4 +475,124 @@ describe("PartGeometryCapture (real Chromium)", () => {
       await page.close();
     }
   }, 30_000);
+
+  // PLG-DEFAULT-M-1: 予算が 1 組分しか無いとき、確かめるのは抽出が残しそうな候補を多く含む組。
+  // 大きさ順の分け方なら最初の組は nav と下のボタンで、nav の中のリンクは位置を失っていた。
+  // With a budget for one group only, the group checked is the one holding most likely-kept
+  // candidates; size-first grouping would check the nav and the buttons and leave the links
+  // inside the nav without a position.
+  it("spends a one-group budget on the leaf candidates rather than their container (PLG-DEFAULT-M-1)", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    const LINK =
+      "display:inline-block;margin:8px;padding:6px;background:rgb(20,90,200);color:#fff;font:16px sans-serif";
+    try {
+      await page.setContent(`<!doctype html><html><body style="margin:0;background:#fff">
+        <nav id="nav" style="width:700px;height:120px;background:rgb(230,230,230)">
+          <a id="l1" href="#1" style="${LINK}">One</a><a id="l2" href="#2" style="${LINK}">Two</a>
+        </nav>
+        <div style="height:400px"></div>
+        <button id="b1" style="${BTN}">B1</button>
+        <button id="b2" style="${BTN}">B2</button>
+      </body></html>`);
+      const cap = new PartGeometryCapture();
+      await cap.start(page);
+      await cap.beforeScreenshot(page);
+      const png = await page.screenshot({ fullPage: true, type: "png" });
+      // 開始時刻を今にすると割合の予算はほぼ 0 で、最初の組だけを確かめる
+      // A start time of "now" gives a near-zero share budget: only the first group is checked
+      const geo = (await cap.afterScreenshot(page, true, 600, png, undefined, Date.now()))!;
+      const kept = async (id: string): Promise<boolean> =>
+        hasPosition(geo.get((await pidOf(page, id))!));
+      expect(await kept("l1")).toBe(true);
+      expect(await kept("l2")).toBe(true);
+      expect(await kept("b1")).toBe(true);
+      expect(await kept("b2")).toBe(true);
+      expect(await kept("nav")).toBe(false);
+      expect(geo.get((await pidOf(page, "nav"))!)?.unverified).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+  it("judges a long page in row bands: gaps skipped, a tall part summed across bands (PLG-DEFAULT-M-1)", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const TALL = "position:absolute;top:100px;display:block;width:300px;height:9000px";
+    try {
+      await page.setContent(`<!doctype html><html><body style="margin:0;background:#fff">
+        <div style="position:relative;height:12000px">
+          <a id="tallok" href="#a" style="${TALL};left:0;background:rgb(30,140,60)"></a>
+          <a id="tallcov" href="#b" style="${TALL};left:400px;background:rgb(30,60,160)"></a>
+          <div style="position:absolute;left:400px;top:5500px;width:300px;height:3600px;background:rgb(200,30,30)"></div>
+          <button id="bottom" style="${BTN};position:absolute;left:0;top:11800px">Bottom</button>
+        </div>
+      </body></html>`);
+      const cap = new PartGeometryCapture();
+      await cap.start(page);
+      await cap.beforeScreenshot(page);
+      const png = await page.screenshot({ fullPage: true, type: "png" });
+      const info = vi.spyOn(logger, "info");
+      const geo = (await cap.afterScreenshot(page, true, 800, png))!;
+      // 帯の撮影を使った（フルページに戻っていない）/ Band captures were used (no full-page fallback)
+      const stats = info.mock.calls.find((c) => c[0] === "[PartLiveGeometry] Paint check")?.[1] as
+        | { bandGroups: number; checkedGroups: number }
+        | undefined;
+      info.mockRestore();
+      expect(stats?.bandGroups).toBeGreaterThan(0);
+      expect(stats?.bandGroups).toBe(stats?.checkedGroups);
+      const kept = async (id: string): Promise<boolean> =>
+        hasPosition(geo.get((await pidOf(page, id))!));
+      // 9,000 行の候補は 4,320 行ずつの帯にまたがって判定される。覆いは下の 40%（2 本目・3 本目の帯）
+      // The 9,000-row candidates span 4,320-row bands; the cover hides the lower 40% (2nd/3rd band)
+      expect(await kept("tallok")).toBe(true);
+      expect(await kept("tallcov")).toBe(false);
+      // 下のボタンは長い隙間の先の別の帯で撮られる / The bottom button is captured in its own band
+      expect(await kept("bottom")).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+  it("keeps full-page shots after the first group within the budget on the injected clock (TDA M-1)", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    try {
+      await page.setContent(`<!doctype html><html><body style="margin:0">
+        <div style="position:relative;width:300px">
+          <button style="${BTN}">Under</button>
+          <a href="#y" style="position:absolute;left:0;top:0;width:300px;height:60px;color:#000;font-size:20px">Over</a>
+        </div>
+        <nav style="width:400px;padding:8px;background:#eee">
+          <a href="#1" style="display:inline-block;padding:6px">One</a>
+          <a href="#2" style="display:inline-block;padding:6px">Two</a>
+        </nav>
+        <button style="${BTN};margin-top:20px">Alone</button></body></html>`);
+      const cap = new PartGeometryCapture();
+      await cap.start(page);
+      await cap.beforeScreenshot(page);
+      const png = await page.screenshot({ fullPage: false, type: "png" });
+      const stable = (await cap.afterScreenshot(page, false, 600))!;
+      expect(groupDisjointRects(stable).length).toBeGreaterThan(1);
+      // 注入した時計: 撮影 1 枚ごとに 700 ms 進む。フルページの経路（fullPage=false は帯を使わない）
+      // Injected clock: 700 ms per shot. The full-page path (fullPage=false never uses bands)
+      let t = 10_000;
+      // 予約（10%）と最初の組（2 枚 = 1,400 ms）の後に、2 組目が見込みどおり収まる予算
+      // A budget where, after the reserve (10%) and the first group (2 shots = 1,400 ms), the
+      // second group fits its prediction
+      const budget = 3_200;
+      const calls: Array<{ at: number; timeout: number }> = [];
+      const real = page.screenshot.bind(page);
+      page.screenshot = (async (options?: Parameters<Page["screenshot"]>[0]) => {
+        calls.push({ at: t, timeout: options?.timeout ?? Infinity });
+        t += 700;
+        return real(options);
+      }) as Page["screenshot"];
+      const out = await keepPaintedGeometry(page, stable, png, false, budget, () => t);
+      expect(calls.length).toBeGreaterThanOrEqual(4);
+      // 最初の組（2 枚）より後の撮影は、待ちを含めて予算の締め切りまでに終わる
+      // Every shot after the first group, including its wait, ends by the budget's deadline
+      for (const c of calls.slice(2)) expect(c.at + c.timeout).toBeLessThanOrEqual(10_000 + budget);
+      // 予算が尽きた組の候補は位置なしで残る / Candidates of unreached groups stay without a position
+      expect(out.size).toBe(stable.size);
+      expect([...out.values()].some((g) => g.unverified === true)).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
 });

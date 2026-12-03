@@ -209,6 +209,11 @@ describe("INV-BACKFILL-ANALYSIS-GUARD-008: backfill analysis-status guard + retr
     expect(state[0]?.embeddingBackfillStatus).toBe("queued");
     // job re-added to the SAME queue (NOT BullMQ retry).
     expect(addSpy).toHaveBeenCalledTimes(1);
+    // Under a retry jobId: the guard runs inside the job being re-run, so the
+    // plain `<webPageId>__<category>` id would hit that running job and queue
+    // nothing (tracked-issues/testing.md §43).
+    const opts = addSpy.mock.calls[0]?.[2] as { jobId?: string } | undefined;
+    expect(opts?.jobId).toMatch(new RegExp(`^${PAGE_ID}__part_visual__retry_[0-9a-f-]{36}$`));
   });
 
   // --------------------------------------------------------------------------

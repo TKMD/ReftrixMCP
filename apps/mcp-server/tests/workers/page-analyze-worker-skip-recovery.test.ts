@@ -125,7 +125,15 @@ describe("PR7b: page-analyze-worker skip recovery (ADR-0008)", () => {
       expect(workerSource).not.toMatch(/^\s*const SKIP_RECOVERY_RETRY_CAP\s*=\s*5/m);
     });
 
-    it("retry cap 超過時に failed 固定 + audit log を呼ぶ / pins to failed + audit log on cap exceeded", () => {
+    // 2026-11-25: worker の skip recovery にあった上限の分岐は削除した。retry 回数は解析
+    // 1 回あたりの予算で、同じ解析が開始時と skipped_* の書き込みで 0 に戻すため、この
+    // 分岐には到達しなかった（ADR-0008 §8 追記）。上限は reconciliation cron が見る
+    // （tests/services/backfill-reconciliation-skip-recovery.test.ts）。
+    // 2026-11-25: the worker's skip-recovery cap branch was removed. The retry count is
+    // a per-analysis budget the same analysis resets at its start and in its skipped_*
+    // write, so the branch was unreachable (ADR-0008 §8 addendum). The reconciliation
+    // cron enforces the cap (tests/services/backfill-reconciliation-skip-recovery.test.ts).
+    it("worker の skip recovery は上限で failed に固定しない / the worker's skip recovery has no cap branch", () => {
       const start = workerSource.indexOf("async function dispatchSkipRecoveryBackfill");
       expect(start).toBeGreaterThan(0);
       // 次の top-level async function 宣言までを抽出（body 全体を確実にカバー）
@@ -134,9 +142,9 @@ describe("PR7b: page-analyze-worker skip recovery (ADR-0008)", () => {
       const nextFn = rest.indexOf("\nasync function ");
       const end = nextFn >= 0 ? start + 1 + nextFn : workerSource.length;
       const body = workerSource.substring(start, end);
-      expect(body).toMatch(/currentRetryCount\s*>=\s*SKIP_RECOVERY_RETRY_CAP/);
-      expect(body).toMatch(/embeddingBackfillStatus:\s*["']failed["']/);
-      expect(body).toContain('action: "backfill_retry_exhausted"');
+      expect(body).not.toMatch(/currentRetryCount\s*>=\s*SKIP_RECOVERY_RETRY_CAP/);
+      expect(body).not.toMatch(/embeddingBackfillStatus:\s*["']failed["']/);
+      expect(body).not.toContain('action: "backfill_retry_exhausted"');
     });
   });
 

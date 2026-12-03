@@ -612,6 +612,97 @@ describe("INV-SEC-IMAGE-INPUT-GATE-001", () => {
       fake(png.length + extra, [png.subarray(0, 9), png.subarray(9)]);
       expect((await snap("/virtual/a.png")).equals(png)).toBe(true);
     });
+
+    it("boundary: a file of exactly maxBytes is accepted", async () => {
+      const png = await solid(7, 7, 7);
+      fake(png.length, [png]);
+      expect((await snap("/virtual/a.png", png.length)).equals(png)).toBe(true);
+    });
+
+    it("boundary: one byte over maxBytes is file_too_large from fstat, before any read", async () => {
+      const png = await solid(8, 8, 8);
+      const f = fake(png.length, [png]);
+      expect((await asErr(snap("/virtual/a.png", png.length - 1)))["reason"]).toBe(
+        "file_too_large"
+      );
+      expect(f.close).toHaveBeenCalledTimes(1);
+    });
+
+    it("a directory is not_a_regular_file (real fs, no mock)", async () => {
+      expect((await asErr(snap(makeDir())))["reason"]).toBe("not_a_regular_file");
+    });
+
+    it("an fstat failure is open_failed carrying the errno enum, and the handle is closed", async () => {
+      const close = vi.fn(async () => undefined);
+      const stat = vi.fn(async () => {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      });
+      vi.spyOn(fs.promises, "open").mockResolvedValueOnce({ stat, close } as never);
+      const err = await asErr(snap("/virtual/a.png"));
+      expect([err["reason"], err["fsCode"]]).toEqual(["open_failed", "OTHER"]);
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it("a read failure is open_failed and the handle is closed", async () => {
+      const close = vi.fn(async () => undefined);
+      const stat = vi.fn(async () => ({ isFile: (): boolean => true, size: 10 }));
+      const read = vi.fn(async () => {
+        throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+      });
+      vi.spyOn(fs.promises, "open").mockResolvedValueOnce({ stat, read, close } as never);
+      const err = await asErr(snap("/virtual/a.png"));
+      expect([err["reason"], err["fsCode"]]).toEqual(["open_failed", "EMFILE"]);
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it("a non-raster body is unsupported_image_format and the handle is closed", async () => {
+      const f = fake(SVG_PLAIN.length, [Buffer.from(SVG_PLAIN)]);
+      expect((await asErr(snap("/virtual/a.png")))["reason"]).toBe("unsupported_image_format");
+      expect(f.close).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])(
+      "an invalid maxBytes (%s) is a TypeError and the file is never opened",
+      async (bad) => {
+        const open = vi.spyOn(fs.promises, "open");
+        await expect(snap("/virtual/a.png", bad)).rejects.toBeInstanceOf(TypeError);
+        expect(open).not.toHaveBeenCalled();
+      }
+    );
+
+    it("platform guard: O_NONBLOCK / O_NOCTTY are checked with typeof and refused with a TypeError, never defaulted to 0", () => {
+      // fs.constants is non-configurable, so the guard cannot be exercised by swapping the flags
+      // in-process; the structure is pinned on the source instead.
+      const fn = new Project({ skipAddingFilesFromTsConfig: true })
+        .addSourceFileAtPath(path.join(MCP_ROOT, GATE_SRC))
+        .getFunctionOrThrow("readRasterFileSnapshot");
+      const guard = fn
+        .getDescendantsOfKind(SyntaxKind.IfStatement)
+        .find((i) => /typeof O_NONBLOCK !== "number"/.test(i.getExpression().getText()));
+      expect(guard).toBeDefined(); // locator-guard
+      const cond = guard?.getExpression();
+      expect(cond?.getText()).toMatch(/typeof O_NOCTTY !== "number"/);
+      // either flag missing must refuse: the two checks are joined with ||, never &&
+      expect(cond?.asKindOrThrow(SyntaxKind.BinaryExpression).getOperatorToken().getKind()).toBe(
+        SyntaxKind.BarBarToken
+      );
+      expect(guard?.getThenStatement().getText()).toMatch(/throw new TypeError\(/);
+      // the flags come straight from fs.constants with no default (a `= 0` would defeat the guard)
+      const flagBindings = fn
+        .getDescendantsOfKind(SyntaxKind.BindingElement)
+        .filter((e) => ["O_NONBLOCK", "O_NOCTTY"].includes(e.getName()));
+      expect(flagBindings.map((e) => e.getName()).sort()).toEqual(["O_NOCTTY", "O_NONBLOCK"]);
+      for (const e of flagBindings) expect(e.getInitializer()).toBeUndefined();
+      // the open flags use both constants, and the guard comes before the open call
+      const openCall = fn
+        .getDescendantsOfKind(SyntaxKind.CallExpression)
+        .find((c) => c.getExpression().getText() === "fs.promises.open");
+      expect(openCall).toBeDefined(); // locator-guard
+      const flagsArg = openCall?.getArguments()[1]?.getText() ?? "";
+      expect(flagsArg).toContain("O_NONBLOCK");
+      expect(flagsArg).toContain("O_NOCTTY");
+      expect(guard?.getStart()).toBeLessThan(openCall?.getStart() ?? 0);
+    });
   });
 
   describe("(h) P3a loadFrameAsRawPixels", () => {
@@ -728,6 +819,34 @@ describe("INV-SEC-IMAGE-INPUT-GATE-001", () => {
       expect(JSON.stringify(err.toJSON())).not.toMatch(new RegExp(`${dir}|${errno}`));
     });
 
+    it.each([
+      [
+        "not_a_regular_file",
+        "NOT_A_FILE",
+        (dir: string, f: string) => fs.mkdirSync(f, { recursive: !dir }),
+      ],
+      [
+        "file_too_large",
+        "FILE_TOO_LARGE",
+        (_dir: string, f: string) => {
+          fs.closeSync(fs.openSync(f, "w"));
+          fs.truncateSync(f, 64 * 1024 * 1024);
+        },
+      ],
+    ] as const)(
+      "snapshot reason %s maps to %s with a fixed message",
+      async (_reason, code, make) => {
+        const dir = makeDir();
+        const file = path.join(dir, frameName(1));
+        make(dir, file);
+        const err = (await loader(dir)
+          .loadFrame(file)
+          .catch((e: unknown) => e)) as FrameLoaderError;
+        expect(err.code).toBe(code);
+        expect(JSON.stringify(err.toJSON())).not.toContain(dir);
+      }
+    );
+
     it("the per-frame catch warns in every environment with basename + reason only", async () => {
       const dir = makeDir();
       const [a, bad, c] = [1, 2, 3].map((i) => path.join(dir, frameName(i)));
@@ -771,6 +890,21 @@ describe("INV-SEC-IMAGE-INPUT-GATE-001", () => {
       resetSpies();
       await motion(dir);
       expectSharpFedBySnapshots(2);
+    });
+
+    it("a frame over the snapshot cap rejects the comparison as file_too_large before sharp", async () => {
+      const gate = await loadGate();
+      const dir = makeDir();
+      fs.writeFileSync(path.join(dir, frameName(1)), await solid(1, 2, 3));
+      const big = path.join(dir, frameName(2));
+      fs.closeSync(fs.openSync(big, "w"));
+      fs.truncateSync(big, gate.FRAME_CAPTURE_SNAPSHOT_MAX_BYTES + 1);
+      resetSpies();
+      const err = await asErr(motion(dir));
+      expect(err).toBeInstanceOf(gate.FrameSnapshotError);
+      expect(err["reason"]).toBe("file_too_large");
+      expect(err["message"]).not.toContain(dir);
+      expect(sharpSpy).toHaveBeenCalledTimes(0);
     });
 
     it("an SVG in the pair rejects the comparison before sharp is reached", async () => {

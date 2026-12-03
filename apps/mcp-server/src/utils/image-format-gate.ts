@@ -33,6 +33,14 @@ export const FRAME_RASTER_ALLOW: readonly RasterFormat[] = ["png", "jpeg"];
 export const UNSUPPORTED_IMAGE_FORMAT_MESSAGE =
   "Unsupported image format. Accepted formats are PNG, JPEG and WebP.";
 
+/** 画像入力 1 件の decode 後の上限（10 MiB）/ Max decoded bytes of one image input */
+export const IMAGE_INPUT_MAX_BYTES = 10 * 1024 * 1024;
+/**
+ * 上限の base64 文字数 = ceil(bytes / 3) * 4 + data URI 接頭辞の余裕 256。
+ * Max base64 characters: ceil(bytes / 3) * 4 plus 256 for a data URI prefix.
+ */
+export const IMAGE_BASE64_MAX_CHARS = Math.ceil(IMAGE_INPUT_MAX_BYTES / 3) * 4 + 256;
+
 /** 先頭 byte の判定に十分な長さ / Bytes needed to decide the format */
 const HEAD_BYTES = 16;
 /** P2 が先頭 HEAD_BYTES を得るまで decode する base64 文字数の上限 / Head-decode char limit */
@@ -106,6 +114,60 @@ export function normalizeScreenshotBase64(s: string): string {
   return s.replace(/^data:[^,]*;base64,/i, "");
 }
 
+/**
+ * response body を上限付きで読む。上限超過で reader を cancel して throw（CWE-770）。
+ * Reads a response body with a hard cap; cancels the reader and throws once the cap is exceeded.
+ */
+/** signal の abort で reader を cancel する。解除関数を返す / Cancels the reader on abort; returns the disposer */
+function cancelReaderOnAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined
+): () => void {
+  if (signal === undefined) return () => undefined;
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return () => signal.removeEventListener("abort", onAbort);
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error("Image download timed out");
+}
+
+export async function readResponseBodyCapped(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const body = response.body;
+  if (!body) {
+    return Buffer.alloc(0);
+  }
+  const reader = body.getReader();
+  // signal が abort されたら reader を cancel し、読み取り中の read() を終わらせる（slow-drip 対策）
+  const release = cancelReaderOnAbort(reader, signal);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      throwIfAborted(signal);
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Image size exceeds maximum ${maxBytes / 1024 / 1024}MB`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    release();
+  }
+  return Buffer.concat(chunks, total);
+}
+
 export interface NonRasterScreenshotRejection {
   readonly success: false;
   readonly error: { readonly code: "VALIDATION_ERROR"; readonly message: string };
@@ -138,6 +200,12 @@ export function rejectNonRasterScreenshot(
 
 /** 最大 viewport。Zod の上限と INV で照合する / Max viewport, pinned to the Zod bounds by the INV */
 export const FRAME_VIEWPORT_MAX = { width: 4096, height: 4096 } as const;
+/**
+ * frame の decode 先（sharp）に渡す入力 pixel 上限 = 最大 viewport の面積。sharp 既定（約 2.7 億）より小さい。
+ * Input pixel cap for frame decode sinks = the max viewport area, below sharp's default (~268M).
+ */
+export const FRAME_INPUT_PIXEL_LIMIT = FRAME_VIEWPORT_MAX.width * FRAME_VIEWPORT_MAX.height;
+export const FRAME_SHARP_INPUT_OPTIONS = { limitInputPixels: FRAME_INPUT_PIXEL_LIMIT } as const;
 export const PNG_ROW_FILTER_BYTES = 1; // 行ごとの filter byte / per-row filter byte
 export const PNG_DEFLATE_MARGIN_DIVISOR = 100; // 1%（実測の膨張 +0.33% を上回る）/ 1% margin
 export const PNG_CONTAINER_OVERHEAD_BYTES = 4096; // signature / IHDR / chunk header / IEND

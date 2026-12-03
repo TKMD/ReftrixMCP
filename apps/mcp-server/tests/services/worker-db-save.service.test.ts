@@ -18,6 +18,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type {
+  SectionMediaItem,
+  SectionTypeScale,
+} from "../../src/services/section/section-geometry-extras";
 import {
   saveSectionPatterns,
   type SectionPatternPrismaClient,
@@ -221,6 +225,142 @@ describe("saveSectionPatterns", () => {
       expect(layoutInfo.type).toBe("hero");
       expect(layoutInfo.confidence).toBe(0.95);
       expect(layoutInfo.position).toEqual(position);
+    });
+
+    // ADR-0056: 実測した位置は additive key（bbox / measured / viewport / measuredGrid / spacing）で残す。
+    // 既存の `grid`（layout-to-code が読む `{ columns, gap: string }`）は書かない（TDA M-1）
+    // ADR-0056: measured geometry is written as additive keys
+    it("writes bbox / viewport / measuredGrid / spacing and measured:true, never the legacy grid key", async () => {
+      const mockPrisma = createMockPrisma();
+      const position = { startY: 120, endY: 820, height: 700 };
+      const sections = [
+        createSampleSection({
+          position,
+          layoutGeometry: {
+            bbox: { x: 8, y: 120, width: 1424, height: 700 },
+            viewport: { width: 1440, height: 900 },
+            grid: { display: "grid", columns: 3, gap: 24, template: "1fr 1fr 1fr" },
+            spacing: { paddingTop: 64, paddingBottom: 64, marginTop: 0, marginBottom: 0 },
+          },
+        }),
+      ];
+
+      await saveSectionPatterns(mockPrisma, webPageId, sections);
+
+      const call = vi.mocked(mockPrisma.sectionPattern.createMany).mock.calls[0];
+      const data = (call?.[0] as { data: Record<string, unknown>[] })?.data;
+      const layoutInfo = data?.[0]?.layoutInfo as Record<string, unknown>;
+      expect(layoutInfo.position).toEqual(position);
+      expect(layoutInfo.measured).toBe(true);
+      expect(layoutInfo.bbox).toEqual({ x: 8, y: 120, width: 1424, height: 700 });
+      expect(layoutInfo.viewport).toEqual({ width: 1440, height: 900 });
+      expect(layoutInfo.grid).toBeUndefined();
+      expect(layoutInfo.measuredGrid).toEqual({
+        display: "grid",
+        columns: 3,
+        gap: 24,
+        template: "1fr 1fr 1fr",
+      });
+      expect(layoutInfo.spacing).toEqual({
+        paddingTop: 64,
+        paddingBottom: 64,
+        marginTop: 0,
+        marginBottom: 0,
+      });
+      // 既存 key は残る / Existing keys stay
+      expect(layoutInfo.type).toBe("hero");
+      expect(layoutInfo.confidence).toBe(0.95);
+    });
+
+    // ADR-0056 Amendment 3: 再生成向けの key（typeScale / media / alignment）も additive に残す
+    // ADR-0056 Amendment 3: the regeneration keys are persisted additively too
+    it("writes typeScale / media / alignment next to measuredGrid and spacing", async () => {
+      const mockPrisma = createMockPrisma();
+      const typeScale: SectionTypeScale = {
+        headings: [
+          { level: 1, fontSize: 48, lineHeight: 56, fontWeight: 700, fontFamily: "Arial" },
+        ],
+        body: { fontSize: 16, lineHeight: 24 },
+      };
+      const media: SectionMediaItem[] = [
+        { kind: "img", bbox: { x: 10, y: 150, width: 600, height: 400 } },
+      ];
+      const sections = [
+        createSampleSection({
+          position: { startY: 120, endY: 820, height: 700 },
+          layoutGeometry: {
+            bbox: { x: 0, y: 120, width: 1440, height: 700 },
+            viewport: { width: 1440, height: 900 },
+            grid: { display: "block" },
+            spacing: { paddingTop: 64 },
+            typeScale,
+            media,
+            alignment: "center",
+          },
+        }),
+      ];
+
+      await saveSectionPatterns(mockPrisma, webPageId, sections);
+
+      const call = vi.mocked(mockPrisma.sectionPattern.createMany).mock.calls[0];
+      const data = (call?.[0] as { data: Record<string, unknown>[] })?.data;
+      const layoutInfo = data?.[0]?.layoutInfo as Record<string, unknown>;
+      expect(layoutInfo.typeScale).toEqual(typeScale);
+      expect(layoutInfo.media).toEqual(media);
+      expect(layoutInfo.alignment).toBe("center");
+      expect(layoutInfo.grid).toBeUndefined();
+      // 保存する値は JSON に直列化できる（循環や関数を含まない）/ the stored value serializes to JSON
+      expect(JSON.parse(JSON.stringify(layoutInfo)).typeScale).toEqual(typeScale);
+    });
+
+    it("writes no regeneration keys for an estimated section", async () => {
+      const mockPrisma = createMockPrisma();
+      await saveSectionPatterns(mockPrisma, webPageId, [
+        createSampleSection({ position: { startY: 0, endY: 50, height: 50 } }),
+      ]);
+      const call = vi.mocked(mockPrisma.sectionPattern.createMany).mock.calls[0];
+      const data = (call?.[0] as { data: Record<string, unknown>[] })?.data;
+      const layoutInfo = data?.[0]?.layoutInfo as Record<string, unknown>;
+      expect(layoutInfo.typeScale).toBeUndefined();
+      expect(layoutInfo.media).toBeUndefined();
+      expect(layoutInfo.alignment).toBeUndefined();
+    });
+
+    it("keeps bbox.y equal to position.startY after post-processing moved the position", async () => {
+      const mockPrisma = createMockPrisma();
+      const sections = [
+        createSampleSection({
+          position: { startY: 120, endY: 2000, height: 1880 },
+          layoutGeometry: {
+            bbox: { x: 0, y: 120, width: 1440, height: 700 },
+            viewport: { width: 1440, height: 900 },
+          },
+        }),
+      ];
+
+      await saveSectionPatterns(mockPrisma, webPageId, sections);
+
+      const call = vi.mocked(mockPrisma.sectionPattern.createMany).mock.calls[0];
+      const data = (call?.[0] as { data: Record<string, unknown>[] })?.data;
+      const layoutInfo = data?.[0]?.layoutInfo as Record<string, unknown>;
+      expect(layoutInfo.bbox).toEqual({ x: 0, y: 120, width: 1440, height: 1880 });
+      expect(layoutInfo.measuredGrid).toBeUndefined();
+      expect(layoutInfo.grid).toBeUndefined();
+      expect(layoutInfo.spacing).toBeUndefined();
+    });
+
+    it("writes measured:false and no bbox for an estimated section", async () => {
+      const mockPrisma = createMockPrisma();
+      const sections = [createSampleSection({ position: { startY: 0, endY: 50, height: 50 } })];
+
+      await saveSectionPatterns(mockPrisma, webPageId, sections);
+
+      const call = vi.mocked(mockPrisma.sectionPattern.createMany).mock.calls[0];
+      const data = (call?.[0] as { data: Record<string, unknown>[] })?.data;
+      const layoutInfo = data?.[0]?.layoutInfo as Record<string, unknown>;
+      expect(layoutInfo.measured).toBe(false);
+      expect(layoutInfo.bbox).toBeUndefined();
+      expect(layoutInfo.viewport).toBeUndefined();
     });
 
     it("should omit position from layoutInfo when not present", async () => {

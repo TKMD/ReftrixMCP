@@ -46,14 +46,6 @@ export interface PartSummary {
   cssClasses: string[];
   /** Null for high-PII rows (redaction). */
   attributes: unknown;
-  /**
-   * Whether a persisted crop exists for this part (W6 Issue A PR-4a, F-L-04). Additive
-   * boolean derived from `crop_storage_path IS NOT NULL` — the raw path is NEVER exposed
-   * (CWE-209, same pattern as `hasScreenshot`). high-PII parts never carry a crop_storage_path
-   * (fail-closed), so `hasCrop:false` discloses no existence.
-   * Crop generation has ended: new pages are always `false`; `true` only where a legacy crop remains.
-   */
-  hasCrop: boolean;
 }
 
 /**
@@ -119,8 +111,6 @@ function toPartSummary(row: {
   htmlSnippet: string | null;
   cssClasses: string[];
   attributes: unknown;
-  // hasCrop (F-L-04): crop_storage_path presence only (raw path NEVER exposed).
-  embedding?: { cropStoragePath: string | null } | null;
 }): PartSummary {
   const isHighPii = row.piiRiskLevel === HIGH_PII;
   return {
@@ -132,7 +122,6 @@ function toPartSummary(row: {
     htmlSnippet: isHighPii ? null : row.htmlSnippet,
     cssClasses: isHighPii ? [] : row.cssClasses,
     attributes: isHighPii ? null : row.attributes,
-    hasCrop: row.embedding?.cropStoragePath != null,
   };
 }
 
@@ -199,8 +188,6 @@ export async function getSectionParts(
       htmlSnippet: true,
       cssClasses: true,
       attributes: true,
-      // hasCrop (F-L-04): crop_storage_path presence only (raw path NEVER exposed).
-      embedding: { select: { cropStoragePath: true } },
     },
   });
   return rows.map(toPartSummary);

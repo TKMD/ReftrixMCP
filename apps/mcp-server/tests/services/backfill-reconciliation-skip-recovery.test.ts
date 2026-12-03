@@ -98,9 +98,9 @@ function buildQueueMock(opts?: {
     }
     return null;
   });
-  const getWaitingCount = vi.fn(async () => opts?.waitingCount ?? 0);
+  const getJobCountByTypes = vi.fn(async () => opts?.waitingCount ?? 0);
   const add = opts?.addJob ?? vi.fn(async () => ({ id: "added" }));
-  return { getJob, getWaitingCount, add } as unknown as MockedQueue;
+  return { getJob, getJobCountByTypes, add } as unknown as MockedQueue;
 }
 
 function makeSkippedRow(

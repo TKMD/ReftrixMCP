@@ -341,6 +341,44 @@ describe("FrameLoader - loadFrame", () => {
       await expect(loader.loadFrame(nonExistentPath)).rejects.toThrow(FrameLoaderError);
     });
 
+    it("frame sink: 最大 viewport の面積を超える画像は decode せず LOAD_FAILED にする", async () => {
+      const bigPath = path.join(testDir, "big_pixels.png");
+      await sharp({
+        create: { width: 4096, height: 4097, channels: 3, background: "#000" },
+      })
+        .png({ compressionLevel: 9 })
+        .toFile(bigPath);
+      const l = new FrameLoader({ allowedDirectories: [testDir], maxFileSize: 10 * 1024 * 1024 });
+      const err = await l.loadFrame(bigPath).then(
+        () => null,
+        (e: unknown) => e
+      );
+      expect(err).toBeInstanceOf(FrameLoaderError);
+      expect((err as FrameLoaderError).code).toBe("LOAD_FAILED");
+      expect((err as FrameLoaderError).message).toBe("Failed to load frame");
+    });
+
+    it("CO-R2-94: デコード失敗の message / details に生の error を含めない", async () => {
+      // 先頭だけを残した壊れた PNG（signature と IHDR は有効、本体は欠損）
+      const full = await fs.promises.readFile(testPngPath);
+      const brokenPath = path.join(testDir, "broken_co_r2_94.png");
+      await fs.promises.writeFile(brokenPath, full.subarray(0, 40));
+      const l = new FrameLoader({ allowedDirectories: [testDir] });
+
+      for (const run of [() => l.loadFrame(brokenPath), () => l.getFrameMetadata(brokenPath)]) {
+        const err = await run().then(
+          () => null,
+          (e: unknown) => e
+        );
+        // 壊れた入力でも失敗すること（成功扱いなら本 test は無意味）
+        expect(err).toBeInstanceOf(FrameLoaderError);
+        const fe = err as FrameLoaderError;
+        expect(fe.code).toBe("LOAD_FAILED");
+        expect(fe.message).toMatch(/^Failed to (load frame|read metadata)$/);
+        expect(JSON.stringify(fe.toJSON())).not.toMatch(/originalError|Error:|libpng|vips|buffer/i);
+      }
+    });
+
     it("サイズ上限超過でエラーをスローする", async () => {
       const smallLoader = new FrameLoader({
         allowedDirectories: [testDir],

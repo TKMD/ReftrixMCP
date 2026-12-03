@@ -104,6 +104,10 @@ const SKIP_REASON_TO_BACKFILL_STATUS_MAPPING: Record<string, string> = {
   // `screenshot_truncated` (non-terminal, bounded-retryable) maps to the
   // `skipped_fork_error` retry bucket so it is actually re-enqueued.
   screenshot_truncated: "skipped_fork_error",
+  // transient-recapture-convergence (ADR-0018 Amendment 13 addendum): the
+  // NON-terminal, section-only transient re-capture marker maps to the same retry
+  // bucket as `screenshot_truncated`.
+  section_visual_recapture_transient: "skipped_fork_error",
   // Not-required bucket (6): no_embeddable_items + the 5 section_visual
   // terminal-skip reasons (2 from PR-BT-2 + section_visual_pii_excluded from
   // PR-C4 + section_visual_blank / section_visual_no_position from
@@ -259,7 +263,9 @@ describe("INV-EMBEDDING-INTEGRITY-003: status parity full landing (PR-D-4)", () 
       // ADR-0018 Amendment 13 (truncated-screenshot data-loss fix): +2 tail-append
       // (screenshot_truncated index 25 + screenshot_truncated_expired index 26).
       // 25 → 27.
-      expect(ssotValues).toHaveLength(27);
+      // transient-recapture-convergence (ADR-0018 Amendment 13 addendum): +1 tail-append
+      // (section_visual_recapture_transient index 27). 27 → 28.
+      expect(ssotValues).toHaveLength(28);
       // Spot-check a few existing values are preserved (SSOT-level guarantee)
       expect(ssotValues).toContain("v8_heap_headroom_low");
       expect(ssotValues).toContain("dispatch_phase_failed");
@@ -278,6 +284,7 @@ describe("INV-EMBEDDING-INTEGRITY-003: status parity full landing (PR-D-4)", () 
       expect(ssotValues).toContain("section_visual_no_position");
       expect(ssotValues).toContain("screenshot_truncated");
       expect(ssotValues).toContain("screenshot_truncated_expired");
+      expect(ssotValues).toContain("section_visual_recapture_transient");
     });
   });
 
@@ -339,15 +346,18 @@ describe("INV-EMBEDDING-INTEGRITY-003: status parity full landing (PR-D-4)", () 
       // screenshot_truncated adds 1 to the skipped_fork_error bucket (16 → 17,
       // bounded-retryable); screenshot_truncated_expired adds 1 to the not_required
       // bucket (6 → 7, terminal → page-completable, NOT failed). Sum 25 → 27.
+      // transient-recapture-convergence (ADR-0018 Amendment 13 addendum):
+      // section_visual_recapture_transient adds 1 to the skipped_fork_error bucket
+      // (17 → 18, non-terminal retryable). Sum 27 → 28.
       expect(bucketCounts.skipped_memory_pressure).toBe(3);
-      expect(bucketCounts.skipped_fork_error).toBe(17);
+      expect(bucketCounts.skipped_fork_error).toBe(18);
       expect(bucketCounts.not_required).toBe(7);
-      // Sum = 27 (INV-SCHEMA-ENUM-004 total enum value count post Amendment 13)
+      // Sum = 28 (INV-SCHEMA-ENUM-004 total enum value count post transient-recapture addendum)
       expect(
         bucketCounts.skipped_memory_pressure +
           bucketCounts.skipped_fork_error +
           bucketCounts.not_required
-      ).toBe(27);
+      ).toBe(28);
     });
 
     it("INV-EMBEDDING-INTEGRITY-003: B7 — parity_check_failed → skipped_fork_error AND NOT skipped_screenshot_missing (retry-bucket exclusion)", () => {

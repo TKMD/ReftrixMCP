@@ -27,6 +27,11 @@ describe("Redis Configuration", () => {
     process.env = { ...originalEnv };
     // Ensure tests start from a clean slate for the newly-introduced env var.
     delete process.env.REDIS_MAX_RETRIES_PER_REQUEST;
+    // These tests pin the defaults, so they must not inherit a REDIS_URL from
+    // the runner (vitest.config.mts points unit runs at an unreachable port).
+    delete process.env.REDIS_URL;
+    delete process.env.REDIS_HOST;
+    delete process.env.REDIS_PORT;
   });
 
   afterEach(() => {

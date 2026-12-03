@@ -16,6 +16,7 @@
  */
 
 import { logger } from "../../utils/logger";
+import { normalizeScreenshotBase64 } from "../../utils/image-format-gate";
 
 /**
  * Maximum allowed image size in bytes (5MB)
@@ -88,11 +89,7 @@ export function parseAndValidateImageInput(
     buffer = image;
   } else if (typeof image === "string") {
     // Remove data URL prefix if present
-    let base64Data = image;
-    if (image.includes("base64,")) {
-      const parts = image.split("base64,");
-      base64Data = parts[1] ?? "";
-    }
+    const base64Data = normalizeScreenshotBase64(image);
 
     // Validate base64 format
     const base64Regex = /^[A-Za-z0-9+/=]+$/;
@@ -185,11 +182,7 @@ export function parseImageInput(image: Buffer | string): Buffer {
 
   if (typeof image === "string") {
     // Remove data URL prefix if present
-    let base64Data = image;
-    if (image.includes("base64,")) {
-      const parts = image.split("base64,");
-      base64Data = parts[1] ?? "";
-    }
+    const base64Data = normalizeScreenshotBase64(image);
 
     // Validate base64
     const base64Regex = /^[A-Za-z0-9+/=]+$/;

@@ -32,6 +32,8 @@ import { z as z4 } from "zod";
 import * as layoutSchemas from "../../src/tools/layout/schemas";
 import * as motionSchemas from "../../src/tools/motion/detect.schemas";
 
+import { walkTsFiles } from "./support/zod-scan-common";
+
 const SRC_ROOT = path.resolve(__dirname, "../../src");
 const PACKAGES_ROOT = path.resolve(__dirname, "../../../../packages");
 const PACKAGE_SRC_ROOTS = fs
@@ -122,16 +124,6 @@ function locateProperty(
   return found;
 }
 
-function walkTs(dir: string, out: string[] = []): string[] {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      if (e.name !== "node_modules" && e.name !== "dist") walkTs(p, out);
-    } else if (p.endsWith(".ts")) out.push(p);
-  }
-  return out;
-}
-
 /**
  * `.default(x)` with an `.optional()` / `.nullish()` further out on the same chain, with any
  * methods (e.g. `.describe()`) in between. Returns the 1-based lines.
@@ -172,7 +164,7 @@ const CALLBACK_METHODS = new Set(["transform", "refine", "superRefine", "preproc
 /** Exported-or-not `const X = ...` declarations of every src file, by name. */
 function declarationsByName(): Map<string, ts.VariableDeclaration[]> {
   const out = new Map<string, ts.VariableDeclaration[]>();
-  for (const f of walkTs(SRC_ROOT)) {
+  for (const f of walkTsFiles(SRC_ROOT)) {
     const sf = ts.createSourceFile(f, fs.readFileSync(f, "utf8"), ts.ScriptTarget.Latest, true);
     const visit = (n: ts.Node): void => {
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
@@ -286,7 +278,7 @@ describe("INV-ZOD-DEFAULT-OPTIONAL-GOLDEN-001", () => {
       expect(PACKAGE_SRC_ROOTS.length).toBeGreaterThanOrEqual(4);
       const left: string[] = [];
       for (const root of [SRC_ROOT, ...PACKAGE_SRC_ROOTS]) {
-        for (const f of walkTs(root)) {
+        for (const f of walkTsFiles(root)) {
           const sf = ts.createSourceFile(
             f,
             fs.readFileSync(f, "utf8"),

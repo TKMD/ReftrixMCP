@@ -74,6 +74,7 @@
 import { logger } from "../../utils/logger";
 import { sanitizeErrorMessage } from "../../utils/sanitize-error";
 import { truncateId } from "../../utils/truncate-id";
+import { scrubUrlsForLog } from "../../utils/url-for-log";
 import {
   BackfillParentMessage,
   ERRORS_PAYLOAD_CAP,
@@ -182,10 +183,14 @@ process.on("message", (raw: unknown) => {
   }
   const params = parsed.data;
   void runBackfill(params).catch((error: unknown) => {
+    // Server-side log: the raw message and stack (sanitizeErrorMessage is for
+    // client responses only; it hid the root cause here, security.md).
+    // サーバー側のログには生のメッセージと stack を出す。
     logger.warn("[BackfillChild] runBackfill failed", {
       webPageId: truncateId(params.webPageId),
       category: params.category,
-      error: sanitizeErrorMessage(error),
+      error: scrubUrlsForLog(error instanceof Error ? error.message : String(error)),
+      stack: scrubUrlsForLog(error instanceof Error ? error.stack : undefined),
     });
     reportAndExit(error);
   });

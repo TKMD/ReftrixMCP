@@ -141,6 +141,10 @@ describe("layout.ingest DB保存機能", () => {
       });
       expect(upsertCall.create.htmlContent).toBeDefined();
       expect(upsertCall.create.htmlHash).toBeDefined();
+      // A new WebPage gets a UUIDv7 id (not the DB default gen_random_uuid() v4).
+      expect(upsertCall.create.id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      );
 
       if (result.success) {
         expect(result.data.id).toBe(mockSavedPage.id);

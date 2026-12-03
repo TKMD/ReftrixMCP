@@ -1,0 +1,80 @@
+<!doctype html>
+<!-- 合成 fixture: ページ中ほどの「バナー」（リンクのタイル）は hero ではない。本当の hero は最上部。
+     Synthetic fixture: a mid-page "banner" block (link tiles) is not a hero; the real hero is at the top. -->
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>Banner tiles</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 sans-serif;
+      }
+      .header {
+        height: 90px;
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 0 40px;
+      }
+      .mv {
+        height: 700px;
+        background: #2a6;
+        color: #fff;
+        padding: 200px 40px;
+        box-sizing: border-box;
+      }
+      .news {
+        height: 420px;
+        padding: 60px 40px;
+        box-sizing: border-box;
+      }
+      .banner-area {
+        padding: 60px 40px;
+        background: #f4f4f4;
+      }
+      .banner-area ul {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 20px;
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .banner-area li a {
+        display: block;
+        height: 160px;
+        background: #ccd;
+      }
+      .footer {
+        height: 300px;
+        padding: 40px;
+        box-sizing: border-box;
+        background: #333;
+        color: #eee;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header" data-eval-label="navigation">
+      <a href="/">Logo</a><a href="/a">事業</a><a href="/b">会社</a><a href="/c">採用</a>
+    </div>
+    <div class="mv" data-eval-label="hero"><h1>働く人を、もっと自由に。</h1></div>
+    <div class="news" data-eval-label="stories">
+      <h2>お知らせ</h2>
+      <ul>
+        <li>2026.11.01 新サービス開始</li>
+        <li>2026.10.15 オフィス移転</li>
+      </ul>
+    </div>
+    <div class="banner banner-area" data-eval-label="gallery">
+      <ul>
+        <li><a href="/x1">採用情報</a></li>
+        <li><a href="/x2">導入事例</a></li>
+        <li><a href="/x3">資料請求</a></li>
+        <li><a href="/x4">セミナー</a></li>
+      </ul>
+    </div>
+    <div class="footer" data-eval-label="footer"><p>&copy; 2026 Example株式会社</p></div>
+  </body>
+</html>

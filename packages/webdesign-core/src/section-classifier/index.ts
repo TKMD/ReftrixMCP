@@ -263,6 +263,14 @@ function evaluateRule(
  * SectionClassifier クラス
  *
  * セクションの分類を行う
+ *
+ * @deprecated 本番のセクション分類は `SectionDetector` の内部の 1 系統だけ（ADR-0056 Amendment 2）。
+ * このクラスはどの本番経路からも呼ばれず、公開 API の互換のためだけに残している。次のメジャー版で
+ * 削除する。新しいコードは `SectionDetector.detect()` の型を使うこと。
+ * Production classification is the single classifier inside `SectionDetector` (ADR-0056
+ * Amendment 2). No production path calls this class; it remains only for public-API
+ * compatibility and will be removed in the next major version. Use the types from
+ * `SectionDetector.detect()` instead.
  */
 export class SectionClassifier {
   private rules: ClassificationRule[];

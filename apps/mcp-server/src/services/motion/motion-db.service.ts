@@ -49,6 +49,8 @@ export const RESULT_TYPES = {
   ANIMATION_ZONE: "animation_zone",
   LAYOUT_SHIFT: "layout_shift",
   MOTION_VECTOR: "motion_vector",
+  /** Phase 0 で集めた実ブラウザでの動きの記録（ADR-0057 Amendment 1）/ Phase 0 live motion record */
+  LIVE_MOTION_INVENTORY: "live_motion_inventory",
 } as const;
 
 export type ResultType = (typeof RESULT_TYPES)[keyof typeof RESULT_TYPES];

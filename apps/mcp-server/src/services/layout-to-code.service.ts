@@ -26,7 +26,15 @@ import type {
 import type { Framework } from "../tools/layout/schemas";
 import { convertHtmlToJsx } from "./layout/html-to-jsx-converter";
 import { splitIntoComponents } from "./layout/component-splitter";
+import { JSDOM } from "jsdom";
 import { convertToSemanticHtml } from "./layout/semantic-html-converter";
+import { escapeHtmlText, escapeTemplateMarkup, safeHeadingLevel } from "./layout/code-text-escape";
+import {
+  buildSectionSkeleton,
+  toReactStyleAttr,
+  toStyleAttr,
+  type SectionSkeleton,
+} from "./section/section-skeleton";
 
 // =====================================================
 // インターフェース
@@ -98,6 +106,82 @@ export function resetLayoutToCodePrismaClientFactory(): void {
 // =====================================================
 // ヘルパー関数
 // =====================================================
+
+/** HTML 骨格の実測の style（ADR-0056 Amendment 3）/ Measured styles for the HTML skeleton */
+interface HtmlSkeletonView {
+  section: string;
+  body: string;
+  level: number;
+  hasGrid: boolean;
+  heading: (level: number) => string;
+}
+
+function htmlSkeletonView(pattern: SectionPattern): HtmlSkeletonView {
+  const sk = buildSectionSkeleton(pattern.layoutInfo);
+  return {
+    section: toStyleAttr(sk?.section ?? []),
+    body: toStyleAttr(sk?.body ?? []),
+    level: sk?.headingLevel ?? 2,
+    // 実測の grid / flex（display の宣言）があるときだけ旧来の grid クラスを外す / drop the legacy grid class only with a measured grid / flex
+    hasGrid: sk?.section.some(([prop]) => prop === "display") === true,
+    heading: (level) => toStyleAttr(sk?.headings[level] ?? []),
+  };
+}
+
+/** gap（"24px" など）→ Tailwind の gap クラス / gap text -> Tailwind gap class */
+function tailwindGapClass(gap: string): string {
+  if (gap.includes("32")) return "gap-8";
+  if (gap.includes("16")) return gap.includes("24") ? "gap-6" : "gap-4";
+  return "gap-6";
+}
+
+/** 列数 -> Tailwind の列クラス / column count -> Tailwind column class */
+function tailwindColumnClass(columns: number): string {
+  const classes: Record<number, string> = {
+    1: "",
+    2: "md:grid-cols-2",
+    3: "md:grid-cols-3",
+    4: "md:grid-cols-4",
+  };
+  return classes[columns] ?? "md:grid-cols-2";
+}
+
+/**
+ * HTML スニペットを持たないセクションの骨格（見出し + 説明）。実測のレイアウトがあれば
+ * セクション・見出し・本文に実測の style を付ける（ADR-0056 Amendment 3）。無ければ従来どおり。
+ * Skeleton (heading + description) of a section without an HTML snippet. With a measured layout,
+ * the section, heading and body get the measured styles (ADR-0056 Amendment 3); otherwise unchanged.
+ */
+function skeletonAttrs(
+  pattern: SectionPattern,
+  syntax: "css" | "react"
+): { section: string; heading: string; body: string; level: number } {
+  const sk: SectionSkeleton | null = buildSectionSkeleton(pattern.layoutInfo);
+  if (!sk) return { section: "", heading: "", body: "", level: 2 };
+  const attr = syntax === "react" ? toReactStyleAttr : toStyleAttr;
+  return {
+    // HTML スニペットを持つセクションは従来どおり（骨格ではない）/ unchanged for sections with an HTML snippet
+    section: pattern.htmlSnippet ? "" : attr(sk.section),
+    heading: attr(sk.headings[sk.headingLevel] ?? []),
+    body: attr(sk.body),
+    level: sk.headingLevel,
+  };
+}
+
+/**
+ * 実測のレイアウトの key を写す（実測の行だけ。検証は buildSectionSkeleton）。
+ * Copies the measured-layout keys (measured rows only; validated in buildSectionSkeleton).
+ */
+function copyMeasuredLayoutInfo(
+  source: Record<string, unknown>,
+  target: NonNullable<SectionPattern["layoutInfo"]>
+): void {
+  if (source.measured !== true) return;
+  target.measured = true;
+  for (const key of ["measuredGrid", "spacing", "typeScale"] as const) {
+    if (source[key] !== undefined) target[key] = source[key];
+  }
+}
 
 /**
  * DBレコードをSectionPatternに変換
@@ -173,6 +257,9 @@ function recordToSectionPattern(record: SectionPatternRecord): SectionPattern {
   if (typeof layoutInfo.alignment === "string") {
     layoutInfoResult.alignment = layoutInfo.alignment;
   }
+  // ADR-0056 Amendment 3: 実測のレイアウト（骨格の元。検証は buildSectionSkeleton）
+  // ADR-0056 Amendment 3: measured layout (source of the skeleton; validated in buildSectionSkeleton)
+  copyMeasuredLayoutInfo(layoutInfo, layoutInfoResult);
 
   // visualFeatures オブジェクトを構築（undefinedプロパティを除外）
   const visualFeaturesResult: SectionPattern["visualFeatures"] = {};
@@ -285,7 +372,10 @@ function generateComponentName(sectionType: string, customName?: string): string
   const pascalCase = sectionType
     .split(/[-_]/)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
-    .join("");
+    .join("")
+    // 識別子・コメントに入るので英数字以外は除く（sectionType は DB の文字列）
+    // It lands in identifiers and comments, so drop non-alphanumerics (sectionType is a DB string)
+    .replace(/[^A-Za-z0-9]/g, "");
 
   return `${pascalCase}Section`;
 }
@@ -375,10 +465,15 @@ interface ${componentName}Props {
   const containerClass = tailwind ? "w-full max-w-7xl mx-auto px-4 py-8" : "";
 
   // 見出しテキスト
-  const heading = pattern.layoutInfo?.heading || `${pattern.sectionType} Section`;
-  const description = pattern.layoutInfo?.description || "Section content goes here.";
+  const heading = escapeTemplateMarkup(
+    pattern.layoutInfo?.heading || `${pattern.sectionType} Section`
+  );
+  const description = escapeTemplateMarkup(
+    pattern.layoutInfo?.description || "Section content goes here."
+  );
 
   // コンテンツの生成
+  const sk = skeletonAttrs(pattern, "react");
   let content: string;
   if (pattern.htmlSnippet) {
     // REFTRIX-CODEGEN-02: セマンティックHTML変換
@@ -410,16 +505,17 @@ interface ${componentName}Props {
     content = `{/* Converted from original HTML structure */}
       ${jsxContent}`;
   } else {
-    content = `<h2 ${tailwind ? 'className="text-3xl font-bold mb-4"' : ""}>${heading}</h2>
-      <p ${tailwind ? 'className="text-gray-600"' : ""}>${description}</p>`;
+    content = `<h${sk.level}${tailwind ? ' className="text-3xl font-bold mb-4"' : ""}${sk.heading}>${heading}</h${sk.level}>
+      <p${tailwind ? ' className="text-gray-600"' : ""}${sk.body}>${description}</p>`;
   }
+  const sectionStyle = sk.section;
 
   return `${typescript ? "" : "// @ts-nocheck"}
 import React from 'react';
 ${propsType}
 export const ${componentName}${typescript ? `: React.FC<${componentName}Props>` : ""} = (${propsArg}) => {
   return (
-    <section className={\`${containerClass} \${className || ''}\`}>
+    <section className={\`${containerClass} \${className || ''}\`}${sectionStyle}>
       ${content}
     </section>
   );
@@ -443,8 +539,12 @@ function generateVueCode(pattern: SectionPattern, options: CodeGeneratorOptions)
   const containerClass = tailwind ? "w-full max-w-7xl mx-auto px-4 py-8" : "";
 
   // 見出しテキスト
-  const heading = pattern.layoutInfo?.heading || `${pattern.sectionType} Section`;
-  const description = pattern.layoutInfo?.description || "Section content goes here.";
+  const heading = escapeTemplateMarkup(
+    pattern.layoutInfo?.heading || `${pattern.sectionType} Section`
+  );
+  const description = escapeTemplateMarkup(
+    pattern.layoutInfo?.description || "Section content goes here."
+  );
 
   // スクリプトセクション
   const scriptSection = typescript
@@ -460,6 +560,7 @@ defineProps({
 </script>`;
 
   // コンテンツの生成
+  const sk = skeletonAttrs(pattern, "css");
   let content: string;
   if (pattern.htmlSnippet) {
     // REFTRIX-CODEGEN-02: セマンティックHTML変換
@@ -478,6 +579,7 @@ defineProps({
       removeEmptyAttributes: true,
       useTailwind: tailwind, // Tailwind変換を有効化
       removeProprietaryClasses: true, // 独自クラス名を除去
+      templateTarget: "vue", // <style> の本文は raw text（L-1）
     });
 
     // JSXからVueテンプレートへの変換（className→class）
@@ -495,14 +597,15 @@ defineProps({
     content = `<!-- Converted from original HTML structure -->
     ${vueContent}`;
   } else {
-    content = `<h2 ${tailwind ? 'class="text-3xl font-bold mb-4"' : ""}>${heading}</h2>
-    <p ${tailwind ? 'class="text-gray-600"' : ""}>${description}</p>`;
+    content = `<h${sk.level}${tailwind ? ' class="text-3xl font-bold mb-4"' : ""}${sk.heading}>${heading}</h${sk.level}>
+    <p${tailwind ? ' class="text-gray-600"' : ""}${sk.body}>${description}</p>`;
   }
+  const sectionStyle = sk.section;
 
   return `${scriptSection}
 
 <template>
-  <section :class="['${containerClass}', $props.class]">
+  <section :class="['${containerClass}', $props.class]"${sectionStyle}>
     ${content}
   </section>
 </template>
@@ -511,24 +614,6 @@ defineProps({
 /* ${componentName} styles */
 </style>
 `.trim();
-}
-
-/**
- * テンプレートテキストをHTMLエスケープする（コードインジェクション防止）
- *
- * ユーザー入力（heading, description等）に含まれる可能性がある
- * HTMLタグやイベントハンドラを無害化します。
- *
- * @param text - エスケープ対象のテキスト
- * @returns HTMLエスケープされたテキスト
- */
-function escapeTemplateText(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 /**
@@ -545,10 +630,10 @@ function generateSvelteCode(pattern: SectionPattern, options: CodeGeneratorOptio
   const containerClass = tailwind ? "w-full max-w-7xl mx-auto px-4 py-8" : "";
 
   // 見出しテキスト（エスケープ）
-  const heading = escapeTemplateText(
+  const heading = escapeTemplateMarkup(
     pattern.layoutInfo?.heading || `${pattern.sectionType} Section`
   );
-  const description = escapeTemplateText(
+  const description = escapeTemplateMarkup(
     pattern.layoutInfo?.description || "Section content goes here."
   );
 
@@ -561,6 +646,7 @@ function generateSvelteCode(pattern: SectionPattern, options: CodeGeneratorOptio
   export let className = "";`;
 
   // コンテンツの生成
+  const sk = skeletonAttrs(pattern, "css");
   let content: string;
   if (pattern.htmlSnippet) {
     // REFTRIX-CODEGEN-02: セマンティックHTML変換
@@ -579,6 +665,7 @@ function generateSvelteCode(pattern: SectionPattern, options: CodeGeneratorOptio
       removeEmptyAttributes: true,
       useTailwind: tailwind,
       removeProprietaryClasses: true,
+      templateTarget: "svelte", // <style> の本文は raw text（L-1）
     });
 
     // JSXからSvelteテンプレートへの変換（className→class）
@@ -596,9 +683,10 @@ function generateSvelteCode(pattern: SectionPattern, options: CodeGeneratorOptio
     content = `<!-- Converted from original HTML structure -->
     ${svelteContent}`;
   } else {
-    content = `<h2 ${tailwind ? 'class="text-3xl font-bold mb-4"' : ""}>${heading}</h2>
-    <p ${tailwind ? 'class="text-gray-600"' : ""}>${description}</p>`;
+    content = `<h${sk.level}${tailwind ? ' class="text-3xl font-bold mb-4"' : ""}${sk.heading}>${heading}</h${sk.level}>
+    <p${tailwind ? ' class="text-gray-600"' : ""}${sk.body}>${description}</p>`;
   }
+  const sectionStyle = sk.section;
 
   // Svelteコンポーネントのスタイルセクション
   const styleSection = tailwind
@@ -618,7 +706,7 @@ function generateSvelteCode(pattern: SectionPattern, options: CodeGeneratorOptio
 ${propsDecl}
 </script>
 
-<section class="${containerClass} {className}">
+<section class="${containerClass} {className}"${sectionStyle}>
   ${content}
 </section>${styleSection}
 `.trim();
@@ -638,10 +726,10 @@ function generateAstroCode(pattern: SectionPattern, options: CodeGeneratorOption
   const containerClass = tailwind ? "w-full max-w-7xl mx-auto px-4 py-8" : "";
 
   // 見出しテキスト（エスケープ）
-  const heading = escapeTemplateText(
+  const heading = escapeTemplateMarkup(
     pattern.layoutInfo?.heading || `${pattern.sectionType} Section`
   );
-  const description = escapeTemplateText(
+  const description = escapeTemplateMarkup(
     pattern.layoutInfo?.description || "Section content goes here."
   );
 
@@ -667,6 +755,7 @@ const { className = "" } = Astro.props;
 ---`;
 
   // コンテンツの生成
+  const sk = skeletonAttrs(pattern, "css");
   let content: string;
   if (pattern.htmlSnippet) {
     // REFTRIX-CODEGEN-02: セマンティックHTML変換
@@ -686,6 +775,7 @@ const { className = "" } = Astro.props;
       removeEmptyAttributes: true,
       useTailwind: tailwind,
       removeProprietaryClasses: true,
+      templateTarget: "astro", // <style> の本文は raw text（L-1）
     });
 
     // JSXからAstroテンプレートへの変換（className→class）
@@ -703,9 +793,10 @@ const { className = "" } = Astro.props;
     content = `<!-- Converted from original HTML structure -->
   ${astroContent}`;
   } else {
-    content = `<h2 ${tailwind ? 'class="text-3xl font-bold mb-4"' : ""}>${heading}</h2>
-  <p ${tailwind ? 'class="text-gray-600"' : ""}>${description}</p>`;
+    content = `<h${sk.level}${tailwind ? ' class="text-3xl font-bold mb-4"' : ""}${sk.heading}>${heading}</h${sk.level}>
+  <p${tailwind ? ' class="text-gray-600"' : ""}${sk.body}>${description}</p>`;
   }
+  const sectionStyle = sk.section;
 
   // Astroコンポーネントのスタイルセクション
   const styleSection = tailwind
@@ -724,7 +815,7 @@ const { className = "" } = Astro.props;
 
   return `${frontmatter}
 
-<section class={\`${containerClass} \${className}\`}>
+<section class={\`${containerClass} \${className}\`}${sectionStyle}>
   ${content}
 </section>${styleSection}
 `.trim();
@@ -1006,10 +1097,15 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
   const snippetCssComment = `CSS from database${cssFramework ? ` (${cssFramework})` : ""}`;
 
   // CSS内のURLを絶対URL化し、@importを除去
+  // `</style` で <style> を閉じて抜けられないよう `<\/style` にする（CSS の中では同じ意味）
+  // Neutralise `</style` so the CSS cannot close the <style> element (`<\/style` is the same in CSS)
+  const closeStyleGuard = (css: string): string => css.replace(/<\/(style)/gi, "<\\/$1");
   const normalizedExternalCss = hasExternalCssContent
-    ? normalizeCssUrls(externalCssContent, baseUrl)
+    ? closeStyleGuard(normalizeCssUrls(externalCssContent, baseUrl))
     : "";
-  const normalizedCssSnippet = hasCssSnippet ? normalizeCssUrls(sanitizedCssSnippet, baseUrl) : "";
+  const normalizedCssSnippet = hasCssSnippet
+    ? closeStyleGuard(normalizeCssUrls(sanitizedCssSnippet, baseUrl))
+    : "";
 
   const combinedCssBlocks = [
     normalizedExternalCss ? `/* ${externalCssComment} */\n    ${normalizedExternalCss}` : "",
@@ -1144,11 +1240,12 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
       });
     }
 
-    const heading = (pattern.layoutInfo?.heading as string) || `${pattern.sectionType} Section`;
+    const rawHeading = (pattern.layoutInfo?.heading as string) || `${pattern.sectionType} Section`;
+    const heading = escapeHtmlText(rawHeading);
 
     // REFTRIX-CODEGEN-02: セマンティックHTML変換
     // sectionTypeに基づいてセマンティック要素に変換し、aria-labelを追加
-    const htmlSectionName = pattern.sectionName || heading;
+    const htmlSectionName = pattern.sectionName || rawHeading;
     const semanticHtml = convertToSemanticHtml(pattern.htmlSnippet, {
       sectionType: pattern.sectionType,
       ...(htmlSectionName ? { sectionName: htmlSectionName } : {}),
@@ -1178,8 +1275,10 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
   const components = (pattern.components || []) as Array<Record<string, unknown>>;
 
   // 見出しテキスト
-  const heading = (layoutInfo?.heading as string) || `${pattern.sectionType} Section`;
-  const description = (layoutInfo?.description as string) || "";
+  const heading = escapeHtmlText(
+    String((layoutInfo?.heading as string) || `${pattern.sectionType} Section`)
+  );
+  const description = escapeHtmlText(String((layoutInfo?.description as string) || ""));
 
   // 開発環境でのデバッグログ
   if (isDevelopment()) {
@@ -1214,9 +1313,16 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
     }
   };
 
+  // 実測のレイアウト（ADR-0056 Amendment 3）。あれば従来の grid クラスの代わりに根の style に出す
+  // Measured layout (ADR-0056 Amendment 3): when present it replaces the legacy grid class
+  const view = htmlSkeletonView(pattern);
+  const skeletonLevel = view.level;
+  const headingStyle = view.heading;
+  const bodyStyle = view.body;
+
   // グリッドレイアウトクラス
   const getGridClass = (): string => {
-    if (!tailwind) return "";
+    if (!tailwind || view.hasGrid) return "";
 
     const grid = layoutInfo?.grid as Record<string, unknown> | undefined;
     if (!grid) return "";
@@ -1224,25 +1330,8 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
     const columns = (typeof grid.columns === "number" ? grid.columns : 1) as number;
     const gap = (typeof grid.gap === "string" ? grid.gap : "24px") as string;
 
-    // gapをTailwindクラスに変換（簡易版）
-    const gapClass = gap.includes("32")
-      ? "gap-8"
-      : gap.includes("24")
-        ? "gap-6"
-        : gap.includes("16")
-          ? "gap-4"
-          : "gap-6";
-
-    const columnClass =
-      columns === 1
-        ? ""
-        : columns === 2
-          ? "md:grid-cols-2"
-          : columns === 3
-            ? "md:grid-cols-3"
-            : columns === 4
-              ? "md:grid-cols-4"
-              : "md:grid-cols-2";
+    const gapClass = tailwindGapClass(gap);
+    const columnClass = tailwindColumnClass(columns);
 
     return columns > 1 ? `grid ${columnClass} ${gapClass}` : "";
   };
@@ -1252,13 +1341,14 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
     if (!tailwind) {
       // Tailwindなしの場合はシンプルなHTML
       if (comp.type === "heading") {
-        return `<h${comp.level || 2}>${comp.text || ""}</h${comp.level || 2}>`;
+        const lvl = safeHeadingLevel(comp.level);
+        return `<h${lvl}${headingStyle(lvl)}>${escapeHtmlText(String(comp.text || ""))}</h${lvl}>`;
       }
       if (comp.type === "text" || comp.type === "paragraph") {
-        return `<p>${comp.text || ""}</p>`;
+        return `<p${bodyStyle}>${escapeHtmlText(String(comp.text || ""))}</p>`;
       }
       if (comp.type === "button") {
-        return `<button>${comp.text || "Button"}</button>`;
+        return `<button>${escapeHtmlText(String(comp.text || "Button"))}</button>`;
       }
       return "";
     }
@@ -1266,7 +1356,7 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
     // Tailwindありの場合
     switch (comp.type) {
       case "heading": {
-        const level = comp.level || 2;
+        const level = safeHeadingLevel(comp.level);
         const headingClasses =
           level === 1
             ? "text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight"
@@ -1275,12 +1365,12 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
               : level === 3
                 ? "text-2xl sm:text-3xl font-semibold"
                 : "text-xl sm:text-2xl font-semibold";
-        return `<h${level} class="${headingClasses} text-gray-900 mb-4">${comp.text || ""}</h${level}>`;
+        return `<h${level} class="${headingClasses} text-gray-900 mb-4"${headingStyle(level)}>${escapeHtmlText(String(comp.text || ""))}</h${level}>`;
       }
 
       case "text":
       case "paragraph":
-        return `<p class="text-base sm:text-lg text-gray-600 leading-relaxed mb-4">${comp.text || ""}</p>`;
+        return `<p class="text-base sm:text-lg text-gray-600 leading-relaxed mb-4"${bodyStyle}>${escapeHtmlText(String(comp.text || ""))}</p>`;
 
       case "button": {
         const variant = comp.variant || "primary";
@@ -1288,11 +1378,11 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
           variant === "primary"
             ? "bg-blue-600 hover:bg-blue-700 text-white"
             : "bg-gray-200 hover:bg-gray-300 text-gray-900";
-        return `<button class="${buttonClasses} px-6 py-3 rounded-lg font-medium transition-colors duration-200">${comp.text || "Button"}</button>`;
+        return `<button class="${buttonClasses} px-6 py-3 rounded-lg font-medium transition-colors duration-200">${escapeHtmlText(String(comp.text || "Button"))}</button>`;
       }
 
       case "image":
-        return `<img src="${comp.src || "/placeholder.jpg"}" alt="${comp.alt || ""}" class="w-full h-auto rounded-lg shadow-lg" />`;
+        return `<img src="${escapeHtmlText(String(comp.src || "/placeholder.jpg"))}" alt="${escapeHtmlText(String(comp.alt || ""))}" class="w-full h-auto rounded-lg shadow-lg" />`;
 
       default:
         return "";
@@ -1304,10 +1394,10 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
     components.length > 0
       ? components.map(generateComponentHtml).join("\n    ")
       : tailwind
-        ? `<h2 class="text-3xl sm:text-4xl font-bold text-gray-900 mb-4">${heading}</h2>
-    ${description ? `<p class="text-lg text-gray-600 leading-relaxed">${description}</p>` : ""}`
-        : `<h2>${heading}</h2>
-    ${description ? `<p>${description}</p>` : ""}`;
+        ? `<h${skeletonLevel} class="text-3xl sm:text-4xl font-bold text-gray-900 mb-4"${headingStyle(skeletonLevel)}>${heading}</h${skeletonLevel}>
+    ${description ? `<p class="text-lg text-gray-600 leading-relaxed"${bodyStyle}>${description}</p>` : ""}`
+        : `<h${skeletonLevel}${headingStyle(skeletonLevel)}>${heading}</h${skeletonLevel}>
+    ${description ? `<p${bodyStyle}>${description}</p>` : ""}`;
 
   const containerClass = getContainerClass();
   const gridClass = getGridClass();
@@ -1324,7 +1414,7 @@ function generateHtmlCode(pattern: SectionPattern, options: CodeGeneratorOptions
   ${generateStyleSection()}
 </head>
 <body>
-  <section class="${containerClass}">
+  <section class="${containerClass}"${view.section}>
     ${contentWrapper}
   </section>
 </body>
@@ -1406,94 +1496,33 @@ function isExternalUrl(url: string): boolean {
  * @returns 画像URLが置き換えられたHTML文字列
  */
 function replaceExternalImageUrls(html: string): string {
-  let result = html;
-  let replacedCount = 0;
-  const replacedUrls: string[] = [];
   const placeholder = createPlaceholderSvg();
 
-  // 開発環境でのデバッグログ（関数呼び出し確認）
-  if (isDevelopment()) {
-    logger.debug("[replaceExternalImageUrls] 関数が呼び出されました", {
-      入力HTML長: html.length,
-      入力HTML先頭500文字: html.substring(0, 500),
-    });
+  // 文字列の置換ではなく DOM で書き換える。属性値の中の `<img src=…>` のような文字列を
+  // タグと取り違えて属性値を途中で閉じてしまうため（H-2）。
+  // Rewrite through the DOM, not string replacement: a string such as `<img src=…>` inside an
+  // attribute value was taken for a tag and closed the attribute early (H-2).
+  const isDocument = /^\s*(?:<!doctype\b|<html\b)/i.test(html);
+  const dom = new JSDOM(html);
+  const document = dom.window.document;
+
+  let replacedCount = rewriteImageSources(document, placeholder);
+  replacedCount += rewriteCssUrls(document, placeholder);
+  replacedCount += rewriteSrcsetUrls(document, placeholder);
+
+  // 属性値の `<` `>` は jsdom の serializer がそのまま出す（引用符の中なので解釈はされないが、
+  // 文字列で処理する側が誤認しうる）。実体参照にして出す。入力に使わない私用領域の文字を
+  // 目印にして、serialize の後で実体参照に置き換える（入力に目印があるときはしない）。
+  // jsdom's serializer writes `<` `>` in attribute values as they are (inert inside quotes, but easy
+  // for string-based consumers to misread). Mark them with private-use characters before
+  // serialising and turn the marks into entities afterwards (skipped when the input has a mark).
+  const canMark = !html.includes("") && !html.includes("");
+  if (canMark) markAttributeBrackets(document);
+
+  let result = isDocument ? dom.serialize() : document.body.innerHTML;
+  if (canMark) {
+    result = result.replace(//g, "&lt;").replace(//g, "&gt;");
   }
-
-  // パターン1: <img> タグのsrc属性を置き換え
-  // 属性の順序に依存しない方法: まずimgタグ全体をマッチし、その中のsrc属性を置き換え
-  result = result.replace(/<img\s+([^>]*)>/gi, (imgTag, attrs: string) => {
-    // src属性を探す（ダブルクォート、シングルクォート、クォートなしに対応）
-    const srcPatterns = [
-      /src\s*=\s*"([^"]*)"/i, // src="..."
-      /src\s*=\s*'([^']*)'/i, // src='...'
-      /src\s*=\s*([^\s>'"]+)/i, // src=... (クォートなし)
-    ];
-
-    for (const pattern of srcPatterns) {
-      const srcMatch = attrs.match(pattern);
-      if (srcMatch && srcMatch[1]) {
-        const srcUrl = srcMatch[1];
-        if (isExternalUrl(srcUrl)) {
-          replacedCount++;
-          replacedUrls.push(srcUrl);
-          // src属性を置き換え
-          const newAttrs = attrs.replace(pattern, `src="${placeholder}"`);
-          return `<img ${newAttrs}>`;
-        }
-        break; // src属性は見つかったので終了
-      }
-    }
-    return imgTag;
-  });
-
-  // パターン2: CSS内のbackground-image: url(...)を置き換え
-  // style属性内とstyleタグ内の両方に対応
-  result = result.replace(
-    /background(?:-image)?\s*:\s*url\(\s*(['"]?)([^'")]+)\1\s*\)/gi,
-    (match, _quote: string, url: string) => {
-      if (isExternalUrl(url)) {
-        replacedCount++;
-        replacedUrls.push(url);
-        return match.replace(url, placeholder);
-      }
-      return match;
-    }
-  );
-
-  // パターン3: srcset属性内の外部URLを置き換え
-  result = result.replace(/srcset\s*=\s*["']([^"']+)["']/gi, (match, srcsetValue: string) => {
-    let modified = false;
-    const newSrcset = srcsetValue.replace(/(https?:\/\/[^\s,]+)/gi, (srcUrl: string) => {
-      if (isExternalUrl(srcUrl)) {
-        replacedCount++;
-        replacedUrls.push(srcUrl);
-        modified = true;
-        return placeholder;
-      }
-      return srcUrl;
-    });
-    return modified ? `srcset="${newSrcset}"` : match;
-  });
-
-  // パターン4: <source> タグのsrc属性を置き換え（picture要素内）
-  result = result.replace(/<source\s+([^>]*)>/gi, (sourceTag, attrs: string) => {
-    const srcPatterns = [/src\s*=\s*"([^"]*)"/i, /src\s*=\s*'([^']*)'/i];
-
-    for (const pattern of srcPatterns) {
-      const srcMatch = attrs.match(pattern);
-      if (srcMatch && srcMatch[1]) {
-        const srcUrl = srcMatch[1];
-        if (isExternalUrl(srcUrl)) {
-          replacedCount++;
-          replacedUrls.push(srcUrl);
-          const newAttrs = attrs.replace(pattern, `src="${placeholder}"`);
-          return `<source ${newAttrs}>`;
-        }
-        break;
-      }
-    }
-    return sourceTag;
-  });
 
   // 開発環境でのデバッグログ（結果出力）
   if (isDevelopment()) {
@@ -1501,12 +1530,72 @@ function replaceExternalImageUrls(html: string): string {
       入力HTML長: html.length,
       出力HTML長: result.length,
       置き換え数: replacedCount,
-      置き換えURLリスト: replacedUrls,
-      出力HTML先頭500文字: result.substring(0, 500),
     });
   }
 
   return result;
+}
+
+/** <img src> と <source src> を置き換える（置き換えた数を返す） */
+function rewriteImageSources(document: Document, placeholder: string): number {
+  let count = 0;
+  for (const el of Array.from(document.querySelectorAll("img[src], source[src]"))) {
+    const src = el.getAttribute("src") ?? "";
+    if (src && isExternalUrl(src)) {
+      count++;
+      el.setAttribute("src", placeholder);
+    }
+  }
+  return count;
+}
+
+/** CSS の background(-image): url(...)（style 属性と style タグ）を置き換える */
+function rewriteCssUrls(document: Document, placeholder: string): number {
+  let count = 0;
+  const cssUrlPattern = /background(?:-image)?\s*:\s*url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  const rewrite = (css: string): string =>
+    css.replace(cssUrlPattern, (match, _quote: string, url: string) => {
+      if (!isExternalUrl(url)) return match;
+      count++;
+      return match.replace(url, placeholder);
+    });
+  for (const el of Array.from(document.querySelectorAll("[style]"))) {
+    const style = el.getAttribute("style") ?? "";
+    const rewritten = rewrite(style);
+    if (rewritten !== style) el.setAttribute("style", rewritten);
+  }
+  for (const el of Array.from(document.querySelectorAll("style"))) {
+    const css = el.textContent ?? "";
+    const rewritten = rewrite(css);
+    if (rewritten !== css) el.textContent = rewritten;
+  }
+  return count;
+}
+
+/** srcset 内の URL を置き換える */
+function rewriteSrcsetUrls(document: Document, placeholder: string): number {
+  let count = 0;
+  for (const el of Array.from(document.querySelectorAll("[srcset]"))) {
+    const value = el.getAttribute("srcset") ?? "";
+    const next = value.replace(/(https?:\/\/[^\s,]+)/gi, (srcUrl: string) => {
+      if (!isExternalUrl(srcUrl)) return srcUrl;
+      count++;
+      return placeholder;
+    });
+    if (next !== value) el.setAttribute("srcset", next);
+  }
+  return count;
+}
+
+/** 属性値の `<` `>` に目印の文字を付ける */
+function markAttributeBrackets(document: Document): void {
+  for (const el of Array.from(document.querySelectorAll("*"))) {
+    for (const attr of Array.from(el.attributes)) {
+      if (/[<>]/.test(attr.value)) {
+        el.setAttribute(attr.name, attr.value.replace(/</g, "").replace(/>/g, ""));
+      }
+    }
+  }
 }
 
 // =====================================================
