@@ -100,7 +100,7 @@ const CORE_PART_TYPE_SET: ReadonlySet<string> = new Set(ALL_PART_TYPES);
 const purifyWindow = new JSDOM("").window;
 const DOMPurify = createDOMPurify(purifyWindow);
 
-const PART_DOMPURIFY_CONFIG = {
+export const PART_DOMPURIFY_CONFIG = {
   FORBID_TAGS: [
     "script",
     "noscript",

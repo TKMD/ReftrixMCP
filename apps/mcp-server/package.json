@@ -80,7 +80,7 @@
     "bullmq": "^5.66.5",
     "cheerio": "^1.2.0",
     "culori": "^4.0.2",
-    "dompurify": "^3.4.16",
+    "dompurify": "^3.5.1",
     "express": "^5.2.1",
     "ioredis": "^5.9.2",
     "jsdom": "^27.2.0",

@@ -16,8 +16,8 @@
  * 命題 / Proposition (each manifest):
  *   (a)  `dependencies.dompurify` が存在し `parseSimpleRange` で non-null
  *   (a') 宣言形は `^` / `~` のみ (上限の無い `>=` 等は RED)
- *   (b)  floor >= 3.4.16
- *   (c)  3.4.15 / 3.4.13 / 3.4.12 を 1 つも admit しない
+ *   (b)  floor >= 3.5.0
+ *   (c)  3.4.18 / 3.4.17 / 3.4.15 / 3.4.13 / 3.4.12 を 1 つも admit しない
  * 上限は命題に入れない。override 側の上限は `inv-sec-override-bound-001` が pin する。
  * The declared upper bound is not part of the proposition; the override cap is pinned by the harness.
  *
@@ -52,9 +52,9 @@ import {
 
 /** この file が読む manifest (repo root 相対) / manifests this file reads */
 const MANIFEST_DIRS: readonly string[] = ["apps/mcp-server"];
-const PATCHED_FLOOR = "3.4.16";
-/** 宣言が 1 つも admit してはならない版 (GHSA-6688 / p98j の上端・下端と 3.4.12) */
-const VULNERABLE_PROBES: readonly string[] = ["3.4.15", "3.4.13", "3.4.12"];
+const PATCHED_FLOOR = "3.5.0";
+/** 宣言が 1 つも admit してはならない版 (GHSA-hrxw-jjj6-2g2j / GHSA-qm7q-q8h9-jg8q の 3.4.18・3.4.17、GHSA-6688 / p98j の上端・下端と 3.4.12) */
+const VULNERABLE_PROBES: readonly string[] = ["3.4.18", "3.4.17", "3.4.15", "3.4.13", "3.4.12"];
 
 interface ManifestRead {
   dir: string;
@@ -126,7 +126,7 @@ function writeFixtureRoot(
   const root = mkdtempSync(join(tmpdir(), "inv-sec-dompurify-declared-range-"));
   fixtureRoots.push(root);
   if (options.dropManifest === true) return root;
-  const declared = options.declared === undefined ? "^3.4.16" : options.declared;
+  const declared = options.declared === undefined ? "^3.5.0" : options.declared;
   for (const dir of MANIFEST_DIRS) {
     mkdirSync(join(root, dir), { recursive: true });
     const dependencies = declared === null ? {} : { dompurify: declared };
@@ -147,7 +147,7 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("INV-SEC-DOMPURIFY-DECLARED-RANGE-001 public half (large-page)", () => {
-  it("(a)(a')(b)(c) apps/mcp-server の dompurify 宣言が 3.4.16 以上で脆弱版を admit しない", () => {
+  it("(a)(a')(b)(c) apps/mcp-server の dompurify 宣言が 3.5.0 以上で脆弱版を admit しない", () => {
     expect(checkDeclared()).toEqual([]);
   });
 
@@ -157,7 +157,7 @@ describe("INV-SEC-DOMPURIFY-DECLARED-RANGE-001 public half (large-page)", () => 
   });
 
   describe("mutation controls (非空虚性 / non-vacuity)", () => {
-    it("positive control: 健全な fixture (^3.4.16) では違反 0", () => {
+    it("positive control: 健全な fixture (^3.5.0) では違反 0", () => {
       expect(checkDeclared(writeFixtureRoot())).toEqual([]);
     });
 
@@ -183,9 +183,9 @@ describe("INV-SEC-DOMPURIFY-DECLARED-RANGE-001 public half (large-page)", () => 
       ]);
     });
 
-    it("(v) >=3.4.16 は (a') のみ RED ((a)(b)(c) は GREEN のまま)", () => {
-      expect(checkDeclared(writeFixtureRoot({ declared: ">=3.4.16" }))).toEqual([
-        '(a\') apps/mcp-server: ">=3.4.16" は ^ / ~ の形ではない',
+    it("(v) >=3.5.0 は (a') のみ RED ((a)(b)(c) は GREEN のまま)", () => {
+      expect(checkDeclared(writeFixtureRoot({ declared: ">=3.5.0" }))).toEqual([
+        '(a\') apps/mcp-server: ">=3.5.0" は ^ / ~ の形ではない',
       ]);
     });
   });

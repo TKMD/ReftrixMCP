@@ -687,7 +687,7 @@ Packages are grouped by license type and sorted alphabetically.
 
 ### (MPL-2.0 OR Apache-2.0) (1 package)
 
-- **dompurify** v3.4.17 - Dr.-Ing. Mario Heiderich, Cure53
+- **dompurify** v3.5.1 - Dr.-Ing. Mario Heiderich, Cure53
   - https://github.com/cure53/DOMPurify
 
 ### 0BSD (1 package)

@@ -220,8 +220,9 @@ const CONTRACT_TABLE: readonly ContractRow[] = [
   // GHSA-wq5f-xc86-pv6w (sharp < 0.35.5, bundled librsvg).
   { name: "sharp", source: "overrides", contract: ">=0.35.5 <0.36" },
   // R2-D (E-47): floor at the first patched version and a major cap.
-  // GHSA-6688-9rhm-gjv2 / GHSA-p98j-92pf-mc4p (dompurify <= 3.4.15 range).
-  { name: "dompurify", source: "overrides", contract: ">=3.4.16 <4" },
+  // GHSA-6688-9rhm-gjv2 / GHSA-p98j-92pf-mc4p (dompurify <= 3.4.15 range); raised to 3.5.1 for
+  // GHSA-hrxw-jjj6-2g2j (< 3.5.0) / GHSA-qm7q-q8h9-jg8q (< 3.4.18), both SAFE_FOR_TEMPLATES bypasses.
+  { name: "dompurify", source: "overrides", contract: ">=3.5.1 <4" },
   // zod 4 bump (PR-E): floor at the first version without GHSA-mrhx-c7xc-m3w5, major cap. The four
   // package.json declarations and every lockfile `zod@` key are held to this range by leg (g).
   { name: "zod", source: "overrides", contract: ">=4.6.6 <5" },
@@ -581,7 +582,7 @@ const LANDED_VERSIONS: Readonly<Record<string, string>> = {
   sharp: "0.35.5",
   // R2-D 1 行: override commit の `pnpm install` 後の実解決版 (H-1)。
   // R2-D row: post-install resolution (H-1).
-  dompurify: "3.4.17",
+  dompurify: "3.5.1",
   // zod 4 bump (PR-E): post-install resolution (H-1).
   zod: "4.6.7",
 };

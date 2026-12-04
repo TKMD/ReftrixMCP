@@ -14,7 +14,7 @@
 
 ### ✅ PASS基準 / PASS Criteria
 
-- ✅ DOMPurify <!-- gen:ver-dompurify -->3.4<!-- /gen:ver-dompurify -->.x でHTMLをサニタイズ / Sanitize HTML with DOMPurify <!-- gen:ver-dompurify -->3.4<!-- /gen:ver-dompurify -->.x
+- ✅ DOMPurify <!-- gen:ver-dompurify -->3.5<!-- /gen:ver-dompurify -->.x でHTMLをサニタイズ / Sanitize HTML with DOMPurify <!-- gen:ver-dompurify -->3.5<!-- /gen:ver-dompurify -->.x
 - ✅ 危険なスクリプト参照（`<script>`タグ、`javascript:` URL、イベントハンドラ）が除去されている / Dangerous script references (`<script>` tags, `javascript:` URLs, event handlers) are removed
 - ✅ XSS攻撃テストケースが通過（`<script>alert('xss')</script>` 等が無害化） / XSS attack test cases pass (e.g., `<script>alert('xss')</script>` is neutralized)
 - ✅ layout.ingest/page.analyzeで取得したHTMLがサニタイズ済み / HTML from layout.ingest/page.analyze is sanitized

@@ -95,7 +95,7 @@ export type LiveMotionUnobservableReason = (typeof LIVE_MOTION_UNOBSERVABLE_REAS
 export type WebGLObservability = "hardware" | "software" | "unavailable";
 
 /** ソフトウェア描画の renderer 名 / Software renderer names */
-const SOFTWARE_RENDERER_RE =
+export const SOFTWARE_RENDERER_RE =
   /swiftshader|llvmpipe|softpipe|software|basic render|mesa offscreen|lavapipe/i;
 
 /** 版として受け付ける形 / Accepted version token */
