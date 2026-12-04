@@ -297,7 +297,7 @@ function hasDirectAuditEmit(text: string): boolean {
 
 function callsAnyHelper(text: string, helperNames: ReadonlySet<string>): boolean {
   for (const name of helperNames) {
-    const escaped = name.replace(/[$]/g, "\\$&");
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`\\b${escaped}\\s*\\(`).test(text)) return true;
   }
   return false;
