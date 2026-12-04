@@ -220,9 +220,11 @@ const CONTRACT_TABLE: readonly ContractRow[] = [
   // GHSA-wq5f-xc86-pv6w (sharp < 0.35.5, bundled librsvg).
   { name: "sharp", source: "overrides", contract: ">=0.35.5 <0.36" },
   // R2-D (E-47): floor at the first patched version and a major cap.
-  // GHSA-6688-9rhm-gjv2 / GHSA-p98j-92pf-mc4p (dompurify <= 3.4.15 range); raised to 3.5.1 for
-  // GHSA-hrxw-jjj6-2g2j (< 3.5.0) / GHSA-qm7q-q8h9-jg8q (< 3.4.18), both SAFE_FOR_TEMPLATES bypasses.
-  { name: "dompurify", source: "overrides", contract: ">=3.5.1 <4" },
+  // GHSA-6688-9rhm-gjv2 / GHSA-p98j-92pf-mc4p (dompurify <= 3.4.15 range); raised to 3.5.0, the first version
+  // fixing GHSA-hrxw-jjj6-2g2j (< 3.5.0) and GHSA-qm7q-q8h9-jg8q (< 3.4.18), both SAFE_FOR_TEMPLATES bypasses.
+  // The floor is 3.5.0, not 3.5.1, so the packed-launch check's 14-day `npm install --before` window can resolve it
+  // from 2026-12-06T14:33Z (3.5.0 was published 2026-11-22T14:32Z; 3.5.1 only reaches 14 days on 2026-12-16).
+  { name: "dompurify", source: "overrides", contract: ">=3.5.0 <4" },
   // zod 4 bump (PR-E): floor at the first version without GHSA-mrhx-c7xc-m3w5, major cap. The four
   // package.json declarations and every lockfile `zod@` key are held to this range by leg (g).
   { name: "zod", source: "overrides", contract: ">=4.6.6 <5" },
