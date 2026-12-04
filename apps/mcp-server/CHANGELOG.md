@@ -18,6 +18,13 @@ This package-level CHANGELOG was added in v0.4.0 PR-D-9 per Phase 3 docs-sync OB
 
 ## [Unreleased] / [Unreleased]
 
+### Fixed / 修正
+
+- **EN — Erratum to the 0.9.0 Security note (GPU process sandbox)**: the 0.9.0 note says the release sandboxes the shared ingest browser's GPU process "when enough VRAM is free (`SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB`, default 2048) or `REFTRIX_REQUIRE_GPU_SANDBOX=true`". Corrected: the GPU process is sandboxed when it runs on hardware GL (an NVIDIA GPU with at least `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB` free) or with `REFTRIX_REQUIRE_GPU_SANDBOX=true`. On a host without a usable GPU, the browsers that need WebGL fall back to SwiftShader and their GPU process is not sandboxed. The renderer is sandboxed on every host. Nothing regressed from 0.8.x, where no process was sandboxed.
+- **JP — 0.9.0 のセキュリティの記載の訂正（GPU process の sandbox）**: 0.9.0 の記載は、共有の取り込みブラウザの GPU process を「空き VRAM が足りるとき（`SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB`、既定 2048）か `REFTRIX_REQUIRE_GPU_SANDBOX=true` のとき」sandbox するとしている。正しくは、GPU process が sandbox されるのは hardware GL で動くとき（空きが `SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB` 以上の NVIDIA の GPU）か `REFTRIX_REQUIRE_GPU_SANDBOX=true` のとき。使える GPU が無い host では、WebGL が要るブラウザは SwiftShader に落ち、その GPU process は sandbox されない。renderer はどの host でも sandbox される。どの process も sandbox されていなかった 0.8.x からの後退は無い。
+- **EN — OSS CI fixes for GPU-less runners**: the `INV-SEC-CHROMIUM-SANDBOX-003` expectations for the GPU process are now host-conditional (2 with an NVIDIA device, 0 with no GPU device, not pinned on a `/dev/dri`-only host), the REQUIRE + hard-cap case injects an `enabled` WebGL status so its degrade path runs on every host, and a GPU-less case pins the default shared ingest browser (renderer 2, GPU process 0, NetworkService 2, software WebGL). The CI Redis service moved from 27379 to the standard 6379 (the test environment refuses the developer port). The motion frame-analysis error tests name their frame directory instead of relying on a real capture.
+- **JP — GPU の無い runner での OSS CI の修正**: `INV-SEC-CHROMIUM-SANDBOX-003` の GPU process の期待値を host によって変えた（NVIDIA の device があれば 2、GPU の device が無ければ 0、`/dev/dri` だけの host では固定しない）。REQUIRE + hard cap のテストは WebGL の状態に `enabled` を注入して、どの host でも縮退の経路を走らせる。GPU の無い host のテストを足し、既定の共有の取り込みブラウザ（renderer 2、GPU process 0、NetworkService 2、WebGL は software）を固定した。CI の Redis を 27379 から標準の 6379 に移した（テストの環境は開発用のポートを拒否する）。motion のフレーム解析のエラーのテストは、実際の撮影に頼らずフレームの場所を明示する。
+
 ## [0.9.0] — 2026-12-04 / [0.9.0] — 2026-12-04
 
 ### Upgrade notes / アップグレード時の注意

@@ -618,6 +618,9 @@ describe("motion.detect Frame Image Analysis (Phase5)", () => {
         url: sampleUrl,
         detection_mode: "video",
         analyze_frames: true,
+        // Name the frame directory so the analysis runs without a real frame capture
+        // (CI runners may not capture). / 実際の撮影に頼らず解析を走らせるため、フレームの場所を明示する。
+        frame_analysis_options: { frame_dir: "custom-frames/" },
       };
 
       const result = await motionDetectHandler(input);
@@ -653,6 +656,9 @@ describe("motion.detect Frame Image Analysis (Phase5)", () => {
         url: sampleUrl,
         detection_mode: "video",
         analyze_frames: true,
+        // Name the frame directory so the analysis runs without a real frame capture
+        // (CI runners may not capture). / 実際の撮影に頼らず解析を走らせるため、フレームの場所を明示する。
+        frame_analysis_options: { frame_dir: "custom-frames/" },
       };
 
       const result = await motionDetectHandler(input);

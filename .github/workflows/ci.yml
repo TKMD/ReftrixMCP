@@ -3,7 +3,7 @@
 #
 # Database Configuration:
 # - PostgreSQL 18 + pgvector 0.8.x for vector search
-# - Uses standard port 5432 for CI (local dev uses 26432 with offset 21000)
+# - Uses standard ports 5432 / 6379 for CI (local dev uses 26432 / 27379, which the test env refuses)
 #
 # Test Strategy:
 # - test-smoke: Quick startup verification (no DB)
@@ -300,7 +300,7 @@ jobs:
       redis:
         image: redis:7-alpine
         ports:
-          - 27379:6379
+          - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -309,7 +309,7 @@ jobs:
 
     env:
       DATABASE_URL: postgresql://reftrix:test_password@localhost:5432/reftrix_test
-      REDIS_URL: redis://localhost:27379
+      REDIS_URL: redis://localhost:6379
 
     steps:
       - name: Checkout
@@ -477,7 +477,7 @@ jobs:
       redis:
         image: redis:7-alpine
         ports:
-          - 27379:6379
+          - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -486,7 +486,7 @@ jobs:
 
     env:
       DATABASE_URL: postgresql://reftrix:test_password@localhost:5432/reftrix_test
-      REDIS_URL: redis://localhost:27379
+      REDIS_URL: redis://localhost:6379
 
     steps:
       - name: Checkout

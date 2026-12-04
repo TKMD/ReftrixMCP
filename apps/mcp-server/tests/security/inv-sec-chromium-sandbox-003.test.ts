@@ -281,24 +281,54 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
   const last = (): Recorded => recorded.list[recorded.list.length - 1] as Recorded;
 
   /**
+   * GPU を使う引数（`--use-angle=gl`）のブラウザの GPU process の期待値。`--use-angle=gl` は GPU があるときだけ
+   * hardware GL になる。NVIDIA の device（/dev/nvidiactl）がある host は hardware GL で 2（RTX 3060 で実測）。GPU の
+   * device が無い host（/dev/nvidiactl も /dev/dri も無い: GitHub ubuntu-latest、GPU を渡さない container）は
+   * SwiftShader に落ちて 0（2026-12-04 に GPU なしの container と CI で実測。SwiftShader は JIT のため sandbox の外の
+   * GPU process が要る）。/dev/dri だけの host（AMD / Intel、未測定）は値を固定しない（warn を出す）。
+   * Expected GPU-process seccomp of a browser started with the GPU args (`--use-angle=gl`), which is hardware GL
+   * only when a GPU is there: 2 with an NVIDIA device (measured, RTX 3060); 0 with no GPU device at all (no
+   * /dev/nvidiactl and no /dev/dri: GitHub ubuntu-latest, a container without GPU devices), where it falls back to
+   * SwiftShader (measured 2026-12-04 in a GPU-less container and on CI; SwiftShader needs an unsandboxed GPU process
+   * for its JIT); not pinned (with a warning) on a /dev/dri-only host (AMD / Intel, unmeasured).
+   */
+  const NVIDIA_DEVICE = fs.existsSync("/dev/nvidiactl");
+  const ANY_GPU_DEVICE = NVIDIA_DEVICE || fs.existsSync("/dev/dri");
+  function glBrowserGpuSeccomp(): 0 | 2 | null {
+    if (NVIDIA_DEVICE) return 2;
+    if (!ANY_GPU_DEVICE) return 0;
+    console.warn(
+      "[INV-SEC-CHROMIUM-SANDBOX-003] GPU-process seccomp of the GL browsers is NOT pinned: /dev/dri without an NVIDIA device is unmeasured"
+    );
+    return null;
+  }
+
+  /**
    * GPU process と NetworkService（utility）の seccomp（SEC M-2、ADR-0058 Measurements）。GPU process は
-   * hardware GL（`--use-angle=gl`）と WebGL 無効のブラウザで 2、software GL（引数なし・`--disable-gpu`）で 0。
-   * 全ブラウザの utility（NetworkService）は 0（sandbox されていない）。この host の実測を固定して、Chromium の
-   * 更新などで変わったら気づけるようにする。変わったら ADR-0058 の Measurements と docs を更新すること。
+   * hardware GL（`--use-angle=gl` を GPU のある host で）・WebGL 無効のブラウザ・REQUIRE の起動で 2、software GL
+   * （引数なし・`--disable-gpu`・GPU の無い host の `--use-angle=gl`）で 0。
+   * utility（NetworkService）は full の共有の取り込みブラウザで 2、headless shell の全ブラウザで 0。実測を固定して
+   * （GPU process は host の GPU の有無ごと）、Chromium の更新などで変わったら気づけるようにする。変わったら ADR-0058 の Measurements と docs を更新すること。
    * GPU-process and NetworkService (utility) seccomp (SEC M-2, ADR-0058 Measurements): the GPU process is 2
-   * under hardware GL (`--use-angle=gl`) and in the WebGL-disabled browser, 0 under software GL (no args,
-   * `--disable-gpu`); the utility processes (NetworkService) of every browser are 0 (not sandboxed). Pinned
-   * to what is measured on this host so a change (a Chromium update, ...) is noticed; when it changes,
+   * under hardware GL (`--use-angle=gl` on a host with a GPU), in the WebGL-disabled browser and under REQUIRE,
+   * 0 under software GL (`--use-angle=gl` on a GPU-less host, no args,
+   * `--disable-gpu`); the utility process (NetworkService) is 2 in the full-build shared ingest browser and 0 in
+   * every headless-shell browser. Pinned to what is measured (the GPU process per host GPU presence) so a change
+   * (a Chromium update, ...) is noticed; when it changes,
    * update ADR-0058 Measurements and the docs.
    */
   function expectNonRendererSeccomp(
     rec: Recorded,
-    expectedGpu: 0 | 2,
+    expectedGpu: 0 | 2 | null,
     build: "full" | "headless-shell"
   ): void {
     expect(rec.build).toBe(build);
     expect(rec.gpuSeccomp.length).toBeGreaterThanOrEqual(1);
-    for (const v of rec.gpuSeccomp) expect(v).toBe(expectedGpu);
+    // null は「未測定の GPU なので固定しない」。値は 0 か 2 のどちらか / null = unmeasured GPU, not pinned (0 or 2)
+    for (const v of rec.gpuSeccomp) {
+      if (expectedGpu === null) expect([0, 2]).toContain(v);
+      else expect(v).toBe(expectedGpu);
+    }
     expect(rec.utilitySeccomp.length).toBeGreaterThanOrEqual(1);
     // ADR-0058 Amendment 4: the shared ingest browser runs full Chromium with NetworkServiceSandbox, so its
     // NetworkService (utility) is Seccomp 2; every other browser (headless shell) stays at 0.
@@ -384,6 +414,42 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
   }, 60_000);
 
   /**
+   * GPU の無い host の既定（ADR-0058 Amendment 2 の残るリスク「GPU のない host は sandbox されないまま」）: nvidia-smi が
+   * 無いので hardware GL の引数で起動するが、SwiftShader に落ちて GPU process は 0、WebGL は software。renderer と
+   * NetworkService（full）は 2。値を固定して、変わったら気づけるようにする。
+   * The default on a GPU-less host (ADR-0058 Amendment 2 remaining risk "a GPU-less host stays unsandboxed"): without
+   * nvidia-smi it launches the hardware-GL args, falls back to SwiftShader, GPU process 0, software WebGL; renderer
+   * and NetworkService (full) are 2. Pinned so a change is noticed.
+   */
+  it.runIf(!ANY_GPU_DEVICE)(
+    "on a GPU-less host the default shared ingest browser falls back to SwiftShader: renderer and NetworkService sandboxed, GPU process not (documented)",
+    async () => {
+      vi.stubEnv("SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB", "");
+      vi.stubEnv("REFTRIX_REQUIRE_GPU_SANDBOX", "");
+      const { pageIngestAdapter } = await import("../../src/services/page-ingest-adapter");
+      const { readWebglStatus } = await import("../../src/services/shared-browser-manager");
+      const result = await pageIngestAdapter.ingest({
+        url: `${ORIGIN}/shared-gpuless`,
+        respectRobotsTxt: false,
+        timeout: 30_000,
+      });
+      expect(result.success).toBe(true);
+      const rec = last();
+      // The plan still picks hardware GL (no nvidia-smi), so a regression to `--disable-gpu` is caught here.
+      expect(rec.args).toContain("--use-angle=gl");
+      expect(rec.args).not.toContain("--disable-gpu");
+      expect(rec.rendererSeccomp.length).toBeGreaterThanOrEqual(1);
+      for (const v of rec.rendererSeccomp) expect(v).toBe(2);
+      expect(result.html).toContain("gl-ok");
+      expectNonRendererSeccomp(rec, 0, "full");
+      const status = await readWebglStatus(await pageIngestAdapter.getSharedBrowser());
+      expect(status).toBe("unavailable_software");
+      await pageIngestAdapter.close();
+    },
+    60_000
+  );
+
+  /**
    * fail-closed（REFTRIX_REQUIRE_GPU_SANDBOX=true）は GPU のある host でも無い host（CI）でも走らせる。GPU process は
    * どちらでも Seccomp 2（sandbox の内）。WebGL は GPU のある host で hardware（featureStatus.webgl === "enabled"）、
    * NVIDIA の device も /dev/dri も無い host では hardware にならない（WebGL が消える）。それ以外（AMD / Intel など
@@ -409,8 +475,8 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
     for (const v of rec.rendererSeccomp) expect(v).toBe(2);
     expectNonRendererSeccomp(rec, 2, "full");
     const status = await readWebglStatus(await pageIngestAdapter.getSharedBrowser());
-    const nvidia = fs.existsSync("/dev/nvidiactl");
-    const anyGpu = nvidia || fs.existsSync("/dev/dri");
+    const nvidia = NVIDIA_DEVICE;
+    const anyGpu = ANY_GPU_DEVICE;
     if (nvidia) {
       // GPU があっても VRAM が尽きていれば GPU process は起動できず、fatal で WebGL が消える（disabled_off）。
       // どちらでも sandbox は保たれる（上の Seccomp 2）。WebGL の有無は host の VRAM の状態で決まる。
@@ -431,6 +497,13 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
     let sample = { usedMb: 100, totalMb: 16_000, freeMb: 8_000, gpuUtilizationPercent: 0 };
     const manager = new SharedBrowserManager({
       queryVram: async () => ({ status: "ok", info: sample }),
+      // VRAM の guard は WebGL が hardware の（`enabled` の）ブラウザだけに掛かる。GPU の無い host では REQUIRE の
+      // ブラウザの WebGL は `disabled_off` で guard の外になり、縮退が起きない（製品の挙動として正しい: GPU を使って
+      // いない）。縮退後の作り直しの sandbox をどの host でも実プロセスで確かめるため、判定だけを `enabled` に固定する
+      // The VRAM guard only covers a browser whose WebGL is hardware (`enabled`). On a GPU-less host the REQUIRE
+      // browser's WebGL is `disabled_off`, so it is outside the guard and never degrades (correct: it uses no GPU).
+      // Pin only that status so the recreated browser's sandbox is checked on real processes on any host
+      readWebglStatus: async () => "enabled",
     });
     try {
       const first = await manager.acquireContext();
@@ -474,7 +547,7 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
     for (const v of rec.rendererSeccomp) expect(v).toBe(2);
     expect(result.html).toContain("gl-ok");
     expect(rec.gl).toContain("GL:ok");
-    expectNonRendererSeccomp(rec, 2, "headless-shell");
+    expectNonRendererSeccomp(rec, glBrowserGpuSeccomp(), "headless-shell");
   }, 60_000);
 
   it("the WebGL-disabled dedicated browser is sandboxed and ingests", async () => {
@@ -503,12 +576,14 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
     } as never);
     const rec = last();
     expect(rec.args).toContain("--enable-webgl");
+    // Host-independent: a regression that drops the GPU args is caught even where the GPU process is 0.
+    expect(rec.args).toContain("--use-angle=gl");
     expect(rec.args).not.toContain("--ignore-gpu-blocklist");
     expect(rec.args).not.toContain("--gpu-sandbox-start-early");
     expect(rec.rendererSeccomp.length).toBeGreaterThanOrEqual(1);
     for (const v of rec.rendererSeccomp) expect(v).toBe(2);
     expect(rec.gl).toContain("GL:ok");
-    expectNonRendererSeccomp(rec, 2, "headless-shell");
+    expectNonRendererSeccomp(rec, glBrowserGpuSeccomp(), "headless-shell");
   }, 60_000);
 
   /**
