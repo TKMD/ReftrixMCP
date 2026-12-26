@@ -82,7 +82,7 @@ layout=hoisted
   : > .npmrc
 
   cenv "$NPM" install --ignore-scripts "--before=$BEFORE" "$TARBALLS"/*.tgz > "$T/install-$layout.log" 2>&1 \
-    || fail "layout=$layout npm install failed (--before window: $BEFORE_DAYS days)"
+    || { tail -n 40 "$T/install-$layout.log" | sed 's/::/: :/g; s/##\[/## [/g'; fail "layout=$layout npm install failed (--before window: $BEFORE_DAYS days)"; }
   cenv node "$MJS" lock "$P" "$TARBALLS" || fail "layout=$layout lockfile check"
 
   # the single Prisma path: preconditions

@@ -23,6 +23,7 @@ import type { ScrollVisionStoppedEarly } from "../services/vision/scroll-vision.
 import type { LiveMotionSummary } from "../services/motion/live-motion-capture";
 import type { LiveMotionFrameDiff } from "../services/motion/live-motion-frame-diff";
 import type { LiveMotionGpuObservation } from "../services/motion/live-motion-gpu-probe";
+import type { MotionEvidence } from "../services/motion/live-motion-evidence";
 import type { WEBGL_VISIT_SKIP_REASONS } from "../services/motion/live-motion-handoff";
 import { getAuditLogService } from "../services/audit-log.service";
 import { logger } from "../utils/logger";
@@ -363,6 +364,11 @@ export interface PageAnalyzeJobResult {
        * absent when off, not applicable or failed.
        */
       liveGpu?: LiveMotionGpuObservation | undefined;
+      /**
+       * hook の記録と画素の差分を合わせた判定（ADR-0057 Amendment 5）。どちらも無いときは無い。
+       * The verdict combining the hook record and the pixel diff (ADR-0057 Amendment 5); absent without either.
+       */
+      motionEvidence?: MotionEvidence | undefined;
       /**
        * WebGL 検出用の専用ブラウザでのアクセスを省いたときの理由（ADR-0057 Amendment 1）。省かなかった
        * ときは無い。「省いた」と「アクセスして 0 件」を区別する。

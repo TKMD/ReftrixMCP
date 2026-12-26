@@ -61,6 +61,8 @@ export const WEBGL_BROWSER_ARGS: readonly string[] = [
  * `design.verify_reproduction` の PNG・axe の違反は既定の起動と同一。**`--disable-webgl` 単独では GPU process は
  * 0 のまま**（sandbox の効果はこの 2 つの組から来る）。
  * **WebGL が要るブラウザには付けない**: GPU のない host で WebGL が消える（実測、SwiftShader に落ちられない）。
+ * 例外: 運用者が `REFTRIX_SOFTWARE_WEBGL=off` を選んだときは `launchChromium()` が全ブラウザに意図して付ける
+ * （ADR-0058 Amendment 7）。
  * 付けてよいのは、JS を実行しない・WebGL を使わないと決まっている呼び出しだけ。
  *
  * Arguments that start a WebGL-free browser with the GPU process sandboxed too (SEC M-2, ADR-0058
@@ -69,7 +71,9 @@ export const WEBGL_BROWSER_ARGS: readonly string[] = [
  * that cannot start the GPU sandbox instead of falling back to software. Measured (headless shell): renderer 2,
  * GPU process 2, no WebGL; the `design.verify_reproduction` PNG and axe violations are identical to a
  * default launch. `--disable-webgl` alone leaves the GPU process at 0 (the effect comes from the pair).
- * Never pass them to a browser that needs WebGL: on a GPU-less host WebGL disappears (measured).
+ * Never pass them to a browser that needs WebGL: on a GPU-less host WebGL disappears (measured). Exception: when
+ * the operator chooses `REFTRIX_SOFTWARE_WEBGL=off`, `launchChromium()` adds them to every browser on purpose
+ * (ADR-0058 Amendment 7).
  */
 export const NO_WEBGL_SANDBOXED_ARGS: readonly string[] = [
   "--disable-software-rasterizer",

@@ -28,6 +28,10 @@ import {
   type LiveMotionInventory,
 } from "../../services/motion/live-motion-capture";
 import type { LiveMotionFrameDiff } from "../../services/motion/live-motion-frame-diff";
+import {
+  buildMotionEvidence,
+  type MotionEvidence,
+} from "../../services/motion/live-motion-evidence";
 import type { LiveMotionGpuObservation } from "../../services/motion/live-motion-gpu-probe";
 import {
   saveLiveMotionInventory,
@@ -191,12 +195,15 @@ export function buildMotionPhaseResults(
   liveExtras: LiveMotionExtras = {}
 ): NonNullable<NonNullable<PipelineState["results"]>["motion"]> {
   const webglCount = motionResult.webgl_animation_summary?.totalPatterns ?? 0;
+  const liveFields = liveMotionResultFields(liveMotion, webglVisitContext);
+  const extraFields = liveExtrasResultFields(liveExtras);
   return {
     patternsDetected: motionResult.patterns?.length ?? 0,
     jsAnimationsDetected: motionResult.js_animations?.totalDetected ?? 0,
     webglAnimationsDetected: webglCount > 0 ? webglCount : undefined,
-    ...liveMotionResultFields(liveMotion, webglVisitContext),
-    ...liveExtrasResultFields(liveExtras),
+    ...liveFields,
+    ...extraFields,
+    ...motionEvidenceField(liveFields.live, extraFields.frameDiff),
   };
 }
 
@@ -248,6 +255,18 @@ function liveMotionResultFields(
       ? { webglVisitSkipped: { reason: WEBGL_VISIT_SKIP_REASON } }
       : {}),
   };
+}
+
+/**
+ * hook の記録と画素の差分を合わせた判定（ADR-0057 Amendment 5）。どちらも無ければ項目を作らない。
+ * The verdict combining the hook record and the pixel diff (ADR-0057 Amendment 5); no field without either.
+ */
+function motionEvidenceField(
+  live: ReturnType<typeof summarizeLiveMotion> | undefined,
+  frameDiff: LiveMotionFrameDiff | undefined
+): { motionEvidence?: MotionEvidence } {
+  const evidence = buildMotionEvidence(live, frameDiff);
+  return evidence ? { motionEvidence: evidence } : {};
 }
 
 /**

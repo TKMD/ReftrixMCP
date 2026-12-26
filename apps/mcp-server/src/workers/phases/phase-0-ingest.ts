@@ -260,8 +260,8 @@ export async function processIngestPhase(
     // ADR-0057: 実ブラウザでの動きを集める（Motion を無効にしたときは集めない）
     // ADR-0057: collect live motion (not when motion is disabled)
     captureLiveMotion: isMotionEnabled(options),
-    // ADR-0057 Amendment 3: 時間をおいた画面の差分（最後に撮る、1.5 秒以内）
-    // ADR-0057 Amendment 3: timed frame-diff (taken last, within 1.5 s)
+    // ADR-0057 Amendment 3 / 5: 時間をおいた画面の差分（最後に撮る、2.8 秒以内。動いていればおよそ 0.7 秒）
+    // ADR-0057 Amendment 3 / 5: timed frame-diff (taken last, within 2.8 s; about 0.7 s when moving)
     captureFrameDiff: isMotionEnabled(options),
     ...(options.layoutOptions?.viewport
       ? {

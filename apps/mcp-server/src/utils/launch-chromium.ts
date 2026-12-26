@@ -46,7 +46,9 @@ import {
   SANDBOX_DISABLING_ARG,
   isBrowserSandboxUnavailableError,
   isChromiumSandboxOptedOut,
+  parseSoftwareWebgl,
 } from "./browser-sandbox";
+import { NO_WEBGL_SANDBOXED_ARGS } from "./gpu-browser-args";
 import { getEgressGuardProxyServer } from "./egress-guard-proxy";
 import { logger } from "./logger";
 
@@ -291,6 +293,25 @@ function buildArgs(callerArgs: readonly string[], build: ChromiumBuild): string[
 }
 
 /**
+ * `REFTRIX_SOFTWARE_WEBGL=off` のとき、全ブラウザに SwiftShader を禁じ GPU sandbox の失敗を fatal にする引数を足す
+ * （ADR-0058 Amendment 7）。GPU のある host で hardware の WebGL を使うブラウザはそのまま WebGL を使え、それ以外
+ * （GPU 引数なしの起動、使える GPU の無い host）は WebGL なしで GPU process も sandbox の中になる。sandbox を
+ * 切っている間は足さない。呼び出し元が既に付けていれば重ねない。
+ * Under `REFTRIX_SOFTWARE_WEBGL=off`, add to every browser the args that forbid SwiftShader and make a GPU-sandbox
+ * failure fatal (ADR-0058 Amendment 7): browsers using hardware WebGL on a GPU host keep it; others (launches
+ * without GPU args, hosts without a usable GPU) get no WebGL with a sandboxed GPU process. Not added while the
+ * sandbox is off; not repeated when the caller already passed them.
+ */
+export function softwareWebglPolicyArgs(
+  callerArgs: readonly string[],
+  sandbox: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  if (!sandbox || parseSoftwareWebgl(env) !== "off") return [];
+  return NO_WEBGL_SANDBOXED_ARGS.filter((a) => !callerArgs.includes(a));
+}
+
+/**
  * 検査プロキシを強制した起動オプションを作る / Build launch options that force the guard proxy.
  * `bypass: "<-loopback>"` で loopback も必ずプロキシを通す (Playwright の env による無効化も効かない)。
  * `bypass: "<-loopback>"` sends loopback through the proxy too, regardless of Playwright's env opt-out.
@@ -305,7 +326,11 @@ export async function buildGuardedLaunchOptions(
   return {
     ...options,
     ...buildChannelOption(build),
-    args: [...buildArgs(options?.args ?? [], build), ...EGRESS_GUARD_ARGS],
+    args: [
+      ...buildArgs(options?.args ?? [], build),
+      ...softwareWebglPolicyArgs(options?.args ?? [], sandbox),
+      ...EGRESS_GUARD_ARGS,
+    ],
     chromiumSandbox: sandbox,
     proxy: { server, bypass: "<-loopback>" },
   };

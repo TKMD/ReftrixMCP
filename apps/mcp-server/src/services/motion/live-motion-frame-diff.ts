@@ -11,8 +11,10 @@
  * - 撮るのはビューポートだけ（fullPage ではない）。スクロールしない。撮影・アニメーションの停止/再開・
  *   セクションの実測が終わった後で呼ぶ（止めたアニメーションのままでは差が出ない）。
  * - 1 枚撮るごとに縮めた RGBA に変換し、撮った画像のバッファはその場で手放す（保持するのは幅 480px 以下の
- *   3 枚だけ）。
- * - 上限時間（1.5 秒）は Node 側で掛ける。どの失敗・時間切れ・取り込みの締め切り不足も null（fail-open）で、
+ *   3 枚、4 枚目の比較の間だけ 4 枚）。
+ * - 3 枚で変化が見えなければ、1.2 秒待って 4 枚目を撮り 1 枚目と比べる（ADR-0057 Amendment 5、遅い動きを拾う）。
+ *   4 枚目が失敗・時間切れでも 3 枚の結果を返す。
+ * - 上限時間（2.8 秒、4 枚目を撮らなければおよそ 0.7 秒で終わる）は Node 側で掛ける。どの失敗・時間切れ・取り込みの締め切り不足も null（fail-open）で、
  *   取り込みは止めない。
  * - 「変化なし」は「動きが無い」ではない: スクロールで始まる動き、操作で始まる動き、止まっている video、
  *   撮った時間より遅い動きは差として見えない。
@@ -22,8 +24,10 @@
  * over time as a changed-pixel ratio and the bbox of the changed region (viewport CSS px). It carries no
  * URL, pixel data or image. Only the viewport is shot (no fullPage, no scrolling), after the other
  * captures have finished and animations resumed. Each shot is converted to a small RGBA frame at once
- * and the full-size buffer is dropped (only three frames of at most 480 px width are kept). The 1.5 s
- * budget is enforced on the Node side; any failure, timeout or lack of ingest-deadline time yields
+ * and the full-size buffer is dropped (only three frames of at most 480 px width are kept, four during the
+ * fourth comparison). When three shots see no change, a fourth is taken after 1.2 s and compared with the first
+ * (ADR-0057 Amendment 5, catches slow motion); a failed or late fourth shot keeps the three-shot result. The
+ * 2.8 s budget (about 0.7 s without the fourth shot) is enforced on the Node side; any failure, timeout or lack of ingest-deadline time yields
  * null (fail-open) and never stops the ingest. "No change" does not mean "no motion": scroll-driven or
  * interaction-driven motion, a paused video, or motion slower than the sampled time is not visible as a
  * difference.
@@ -58,6 +62,23 @@ export const FRAME_DIFF_DEADLINE_MARGIN_MS = 5_000;
 
 /** 比較する画像の幅の上限（px）/ Max width of the compared image (px) */
 export const FRAME_DIFF_COMPARE_MAX_WIDTH = 480;
+
+/**
+ * 3 枚で変化が見えなかったときだけ、3 枚目からさらに待って 4 枚目を撮る時間（ADR-0057 Amendment 5）。1 枚目と比べ、
+ * 約 1.8 秒にわたる遅い動き（ゆっくりした crossfade など）を拾う。
+ * Wait after the third shot before a fourth, taken only when three shots saw no change (ADR-0057 Amendment 5);
+ * compared with the first, it catches slow motion over about 1.8 s (a slow crossfade, ...).
+ */
+export const FRAME_DIFF_ESCALATION_WAIT_MS = 1_200;
+
+/** 4 枚目まで撮るときの上限時間（ms）/ Time budget when the fourth shot is taken (ms) */
+export const FRAME_DIFF_ESCALATED_TIMEOUT_MS = 2_800;
+
+/**
+ * 4 枚目の撮影を全体の上限より前に打ち切る余裕（ms）。4 枚目が間に合わなくても、3 枚の結果を返す時間を残す
+ * Margin (ms) by which the fourth shot is cut off before the overall budget, leaving time to return the three-shot result
+ */
+export const FRAME_DIFF_ESCALATION_MARGIN_MS = 300;
 
 /** 変化したと言う画素の割合の下限 / Ratio of changed pixels from which the screen counts as changed */
 export const FRAME_DIFF_CHANGED_RATIO_THRESHOLD = 0.0005;
@@ -109,16 +130,26 @@ export interface LiveMotionFrameDiff {
   changed: boolean;
   /** 変化した領域の和（ビューポートの CSS px）。変化なしは null / Union of changed regions; null if unchanged */
   bbox: PixelBox | null;
+  /** 3 枚で変化が見えず 4 枚目を撮ったか（Amendment 5。それより前の保存済みの結果には無い）/ Whether the fourth shot was taken (Amendment 5; absent from results stored before it) */
+  escalated?: boolean;
+  /**
+   * 最初と最後の撮影の間の時間（ms、各撮影の画像が返った時刻の差）。Amendment 5 より前の保存済みの結果には無い
+   * Time between the first and the last shot (ms, between the times each shot returned). Absent from results
+   * stored before Amendment 5
+   */
+  spanMs?: number;
 }
 
 /** 集めるオプション / Options */
 export interface FrameDiffOptions {
   /** 取り込みの締め切り（epoch ms）/ Ingest deadline (epoch ms) */
   deadlineAt?: number;
-  /** 上限時間（既定 1.5 秒）/ Time budget (default 1.5 s) */
+  /** 上限時間（既定 2.8 秒。4 枚目を撮らないときは 1.5 秒で終わる）/ Time budget (default 2.8 s; 1.5 s without the fourth shot) */
   timeoutMs?: number;
   /** 撮影の間（既定 300ms）/ Wait between shots (default 300 ms) */
   intervalMs?: number;
+  /** 3 枚目から 4 枚目までの待ち（既定 1,200ms。テスト用に短くできる）/ Wait before the fourth shot (default 1,200 ms; tests may shorten it) */
+  escalationWaitMs?: number;
 }
 
 // =============================================
@@ -174,6 +205,12 @@ export interface FrameDiffContext {
   viewportHeight: number;
   elapsedMs: number;
   intervalMs: number;
+  /** 撮った枚数（省略時は 3）/ Shots taken (3 when omitted) */
+  frames?: number;
+  /** 4 枚目を撮ったか / Whether the fourth shot was taken */
+  escalated?: boolean;
+  /** 最初と最後の撮影の間（ms）/ Time between the first and the last shot (ms) */
+  spanMs?: number;
 }
 
 /**
@@ -192,13 +229,15 @@ export function summarizeFrameDiffPairs(
   const viewportWidth = finiteOrZero(ctx.viewportWidth);
   const viewportHeight = finiteOrZero(ctx.viewportHeight);
   return {
-    frames: FRAME_DIFF_FRAME_COUNT,
+    frames: ctx.frames ?? FRAME_DIFF_FRAME_COUNT,
     intervalMs: Math.round(finiteOrZero(ctx.intervalMs)),
     elapsedMs: Math.round(finiteOrZero(ctx.elapsedMs)),
     viewport: { width: Math.round(viewportWidth), height: Math.round(viewportHeight) },
     changedRatio,
     changed,
     bbox: changed ? scaleToViewport(unionBox(pairs), ctx) : null,
+    escalated: ctx.escalated ?? false,
+    spanMs: Math.round(finiteOrZero(ctx.spanMs ?? 0)),
   };
 }
 
@@ -268,6 +307,65 @@ function sleep(ms: number): Promise<void> {
 /** 時間切れの後に撮影を続けないための印 / Flag so a timed-out run stops shooting */
 interface RunState {
   aborted: boolean;
+  /** 3 枚の結果（4 枚目が駄目でもこれを返す、TDA M-1 on #374）/ The three-shot result (returned when the fourth fails) */
+  partial: LiveMotionFrameDiff | null;
+  /** 3 枚目から 4 枚目までの待ち / Wait before the fourth shot */
+  escalationWaitMs: number;
+}
+
+/** ビューポートを 1 枚撮って縮める。時間が無ければ null / Shoots and shrinks one viewport frame; null without time */
+async function shootFrame(
+  page: Page,
+  endAt: number
+): Promise<{
+  frame: RawFrame;
+  originalWidth: number;
+  originalHeight: number;
+  shotAt: number;
+} | null> {
+  const remaining = endAt - Date.now();
+  if (remaining <= 0) return null;
+  // ビューポートだけ（fullPage ではない）。Playwright の timeout も残りに合わせる
+  // Viewport only (never fullPage); Playwright's own timeout follows the remaining budget
+  let shot: Buffer | null = await page.screenshot({
+    type: "jpeg",
+    quality: SHOT_JPEG_QUALITY,
+    fullPage: false,
+    timeout: remaining,
+  });
+  const shotAt = Date.now();
+  const decoded = await toRawFrame(shot);
+  shot = null; // 撮った画像はここで手放す / drop the full-size shot at once
+  return { ...decoded, shotAt };
+}
+
+/**
+ * 3 枚で変化が見えず、4 枚目の待ちと撮影の時間が残っていれば、待って 4 枚目を撮り 1 枚目と比べる
+ * （ADR-0057 Amendment 5）。撮れなければ null（3 枚の結果のまま）。
+ * When three shots saw no change and there is time for the wait and a shot, wait, take a fourth and compare it
+ * with the first (ADR-0057 Amendment 5); null when it cannot be taken (the three-shot result stands).
+ */
+async function escalationPair(
+  page: Page,
+  first: RawFrame,
+  endAt: number,
+  run: RunState
+): Promise<{ pair: FrameDiffPair; shotAt: number } | null> {
+  // 4 枚目の締め切りは全体より FRAME_DIFF_ESCALATION_MARGIN_MS 早い（3 枚の結果を返す時間を残す）
+  // The fourth shot's deadline is FRAME_DIFF_ESCALATION_MARGIN_MS before the overall one
+  const shotEndAt = endAt - FRAME_DIFF_ESCALATION_MARGIN_MS;
+  if (shotEndAt - Date.now() <= run.escalationWaitMs + FRAME_DIFF_INTERVAL_MS) return null;
+  await sleep(run.escalationWaitMs);
+  if (run.aborted) return null;
+  try {
+    const fourth = await shootFrame(page, shotEndAt);
+    return fourth === null
+      ? null
+      : { pair: diffRawFrames(first, fourth.frame), shotAt: fourth.shotAt };
+  } catch {
+    // 4 枚目の失敗は 3 枚の結果を捨てない / a failed fourth shot keeps the three-shot result
+    return null;
+  }
 }
 
 async function runFrameDiff(
@@ -280,20 +378,14 @@ async function runFrameDiff(
   const frames: RawFrame[] = [];
   let viewportWidth = 0;
   let viewportHeight = 0;
+  let firstShotAt = 0;
+  let lastShotAt = 0;
   for (let i = 0; i < FRAME_DIFF_FRAME_COUNT; i += 1) {
     if (run.aborted) return null;
-    const remaining = endAt - Date.now();
-    if (remaining <= 0) return null;
-    // ビューポートだけ（fullPage ではない）。Playwright の timeout も残りに合わせる
-    // Viewport only (never fullPage); Playwright's own timeout follows the remaining budget
-    let shot: Buffer | null = await page.screenshot({
-      type: "jpeg",
-      quality: SHOT_JPEG_QUALITY,
-      fullPage: false,
-      timeout: remaining,
-    });
-    const decoded = await toRawFrame(shot);
-    shot = null; // 撮った画像はここで手放す / drop the full-size shot at once
+    const decoded = await shootFrame(page, endAt);
+    if (decoded === null) return null;
+    if (i === 0) firstShotAt = decoded.shotAt;
+    lastShotAt = decoded.shotAt;
     frames.push(decoded.frame);
     viewportWidth = decoded.originalWidth;
     viewportHeight = decoded.originalHeight;
@@ -304,29 +396,47 @@ async function runFrameDiff(
     pairs.push(diffRawFrames(frames[i - 1] as RawFrame, frames[i] as RawFrame));
   }
   const first = frames[0] as RawFrame;
-  const summary = summarizeFrameDiffPairs(pairs, {
+  const ctx = {
     comparedWidth: first.width,
     comparedHeight: first.height,
     viewportWidth,
     viewportHeight,
-    elapsedMs: Date.now() - startedAt,
     intervalMs,
+  };
+  let summary = summarizeFrameDiffPairs(pairs, {
+    ...ctx,
+    elapsedMs: Date.now() - startedAt,
+    spanMs: lastShotAt - firstShotAt,
   });
+  run.partial = summary;
+  if (!summary.changed) {
+    const extra = await escalationPair(page, first, endAt, run);
+    if (extra !== null) {
+      summary = summarizeFrameDiffPairs([...pairs, extra.pair], {
+        ...ctx,
+        elapsedMs: Date.now() - startedAt,
+        frames: FRAME_DIFF_FRAME_COUNT + 1,
+        escalated: true,
+        spanMs: extra.shotAt - firstShotAt,
+      });
+    }
+  }
   frames.length = 0; // 縮めた画像も手放す / drop the shrunken frames too
   return summary;
 }
 
 /**
- * ビューポートを時間をおいて 3 枚撮り、変化を要約する。時間が足りない・失敗・時間切れ・検証に落ちた
- * ときは null と logger.warn（fail-open）。
- * Shoots the viewport three times over time and summarizes the change. Null with a logger.warn on
- * too little time, failure or timeout (fail-open).
+ * ビューポートを時間をおいて 3 枚（変化が見えなければ 4 枚）撮り、変化を要約する。時間が足りない・失敗・
+ * 時間切れ・検証に落ちたときは null と logger.warn（fail-open）。4 枚目だけが駄目なら 3 枚の結果を返す。
+ * Shoots the viewport three times over time (four when three see no change) and summarizes the change. Null
+ * with a logger.warn on too little time, failure or timeout (fail-open); when only the fourth shot fails, the
+ * three-shot result is returned.
  */
 export async function captureFrameDiff(
   page: Page,
   options: FrameDiffOptions = {}
 ): Promise<LiveMotionFrameDiff | null> {
-  const timeoutMs = options.timeoutMs ?? FRAME_DIFF_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? FRAME_DIFF_ESCALATED_TIMEOUT_MS;
   const intervalMs = options.intervalMs ?? FRAME_DIFF_INTERVAL_MS;
   const budgetMs =
     options.deadlineAt === undefined
@@ -336,26 +446,46 @@ export async function captureFrameDiff(
     logger.warn("[FrameDiff] No time left before the ingest deadline; frame-diff not captured");
     return null;
   }
-  const run: RunState = { aborted: false };
+  const run: RunState = {
+    aborted: false,
+    partial: null,
+    escalationWaitMs: options.escalationWaitMs ?? FRAME_DIFF_ESCALATION_WAIT_MS,
+  };
   const outcome = await settleWithin(
     runFrameDiff(page, Date.now() + budgetMs, intervalMs, run),
     budgetMs
   );
+  return resolveOutcome(outcome, run);
+}
+
+/** 決着した結果を返す値にする（ログを含む）/ Turns the settled outcome into the returned value (with logs) */
+function resolveOutcome(
+  outcome: { value: LiveMotionFrameDiff | null } | { error: string },
+  run: RunState
+): LiveMotionFrameDiff | null {
+  const value = "error" in outcome ? null : outcome.value;
+  if (value === null) run.aborted = true;
+  if (value === null && run.partial !== null) {
+    // 4 枚目の途中で失敗・時間切れ: 3 枚の結果を返す（TDA M-1 on #374）
+    // Failed or timed out during the fourth shot: return the three-shot result (TDA M-1 on #374)
+    logger.warn("[FrameDiff] The fourth shot did not complete; returning the three-shot result");
+    return run.partial;
+  }
   if ("error" in outcome) {
-    run.aborted = true;
     logger.warn("[FrameDiff] Capture failed; continuing without frame-diff", {
       error: outcome.error.slice(0, 300),
     });
     return null;
   }
-  if (outcome.value === null) {
+  if (value === null) {
     logger.warn("[FrameDiff] Capture ran out of time; continuing without frame-diff");
     return null;
   }
   logger.info("[FrameDiff] Captured", {
-    changed: outcome.value.changed,
-    changedRatio: outcome.value.changedRatio,
-    elapsedMs: outcome.value.elapsedMs,
+    changed: value.changed,
+    changedRatio: value.changedRatio,
+    elapsedMs: value.elapsedMs,
+    escalated: value.escalated,
   });
-  return outcome.value;
+  return value;
 }

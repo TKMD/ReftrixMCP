@@ -183,6 +183,8 @@ const FRAME_DIFF = {
   changedRatio: 0.12,
   changed: true,
   bbox: { x: 0, y: 300, width: 1200, height: 200 },
+  escalated: false,
+  spanMs: 600,
 };
 
 describe("Phase 0 frame-diff", () => {

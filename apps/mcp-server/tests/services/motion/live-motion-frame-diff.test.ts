@@ -16,6 +16,7 @@ import {
   FRAME_DIFF_DEADLINE_MARGIN_MS,
   FRAME_DIFF_FRAME_COUNT,
   FRAME_DIFF_TIMEOUT_MS,
+  FRAME_DIFF_ESCALATED_TIMEOUT_MS,
   captureFrameDiff,
   diffRawFrames,
   summarizeFrameDiffPairs,
@@ -208,7 +209,85 @@ describe("captureFrameDiff (stubbed page)", () => {
     expect(result?.bbox).toBeNull();
   });
 
-  it("keeps the default budget at or under 1.5 s", () => {
+  it("keeps the three-shot budget at or under 1.5 s and the escalated budget at or under 2.8 s", () => {
     expect(FRAME_DIFF_TIMEOUT_MS).toBeLessThanOrEqual(1_500);
+    expect(FRAME_DIFF_ESCALATED_TIMEOUT_MS).toBeLessThanOrEqual(2_800);
+  });
+
+  /** 白地に黒い点を置いた 64x48 の PNG / A 64x48 white PNG with black dots */
+  async function dots(points: Array<[number, number]>): Promise<Buffer> {
+    const w = 64;
+    const h = 48;
+    const data = Buffer.alloc(w * h * 3, 255);
+    for (const [x, y] of points) data.fill(0, (y * w + x) * 3, (y * w + x) * 3 + 3);
+    return sharp(data, { raw: { width: w, height: h, channels: 3 } })
+      .png()
+      .toBuffer();
+  }
+
+  it("returns the three-shot result when the fourth shot rejects (TDA M-1 on #374)", async () => {
+    const same = await png([255, 255, 255]);
+    let calls = 0;
+    const screenshot = vi.fn(async () => {
+      calls += 1;
+      if (calls === 4) throw new Error("page crashed during the fourth shot (injected)");
+      return Buffer.from(same);
+    });
+    const page = { screenshot, viewportSize: () => ({ width: 64, height: 48 }) } as unknown as Page;
+    const result = await captureFrameDiff(page, { intervalMs: 5, escalationWaitMs: 20 });
+    expect(screenshot).toHaveBeenCalledTimes(4);
+    expect(result).not.toBeNull();
+    expect(result?.frames).toBe(3);
+    expect(result?.escalated).toBe(false);
+    expect(result?.changed).toBe(false);
+  });
+
+  it("returns the three-shot result when the fourth shot never settles", async () => {
+    const same = await png([255, 255, 255]);
+    let calls = 0;
+    const screenshot = vi.fn(() => {
+      calls += 1;
+      return calls === 4
+        ? new Promise<Buffer>(() => undefined)
+        : Promise.resolve(Buffer.from(same));
+    });
+    const page = { screenshot, viewportSize: () => ({ width: 64, height: 48 }) } as unknown as Page;
+    const started = Date.now();
+    const result = await captureFrameDiff(page, {
+      intervalMs: 5,
+      escalationWaitMs: 20,
+      timeoutMs: 800,
+    });
+    expect(result?.frames).toBe(3);
+    expect(result?.escalated).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("compares the fourth shot with the first, not the third (slow change below the per-pair threshold)", async () => {
+    // 隣り合う組は 1 点ずつ（閾値未満）、1 枚目と 4 枚目は 3 点（閾値以上）
+    // Adjacent pairs differ by one dot each (below the threshold); the first and the fourth by three (above)
+    const one = 1 / (64 * 48);
+    expect(one).toBeLessThan(FRAME_DIFF_CHANGED_RATIO_THRESHOLD);
+    expect(3 * one).toBeGreaterThanOrEqual(FRAME_DIFF_CHANGED_RATIO_THRESHOLD);
+    const shots = [
+      await dots([]),
+      await dots([[10, 10]]),
+      await dots([
+        [10, 10],
+        [30, 20],
+      ]),
+      await dots([
+        [10, 10],
+        [30, 20],
+        [50, 40],
+      ]),
+    ];
+    const screenshot = vi.fn(async () => shots.shift() as Buffer);
+    const page = { screenshot, viewportSize: () => ({ width: 64, height: 48 }) } as unknown as Page;
+    const result = await captureFrameDiff(page, { intervalMs: 5, escalationWaitMs: 20 });
+    expect(screenshot).toHaveBeenCalledTimes(4);
+    expect(result?.escalated).toBe(true);
+    expect(result?.frames).toBe(4);
+    expect(result?.changed).toBe(true);
   });
 });

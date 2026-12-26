@@ -4,9 +4,9 @@
 
 ---
 
-## [0.1.3] - 2026-12-04 (0.9.0: Chrome for Testing, ReftrixBot page, screenshot retention)
+## [0.1.3] - 2026-12-26 (0.9.0: Chrome for Testing, ReftrixBot page, screenshot retention)
 
-> 0.9.0（2026-12-04）で公開したソフトウェア変更に対応。各文書は 0.8.0 以降の PR で更新済みで、この項はその記録 / Corresponds to the software changes released in 0.9.0 (2026-12-04). Each document was updated in the PRs merged after 0.8.0; this entry records them
+> 0.9.0（2026-12-26）で公開したソフトウェア変更に対応。各文書は 0.8.0 以降の PR で更新済みで、この項はその記録 / Corresponds to the software changes released in 0.9.0 (2026-12-26). Each document was updated in the PRs merged after 0.8.0; this entry records them. 文書の本文の最終更新は 2026-12-04 / The documents themselves were last updated on 2026-12-04
 
 ### 法務ドキュメントの更新 / Legal Document Updates
 

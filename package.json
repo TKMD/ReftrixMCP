@@ -45,7 +45,7 @@
       "uuid": ">=11.1.1",
       "brace-expansion": ">=5.0.12 <6",
       "jsdom": "27.2.0",
-      "hono": ">=4.13.16 <5",
+      "hono": "4.13.26",
       "@hono/node-server": ">=2.1.6 <3",
       "dompurify": ">=3.5.0 <4",
       "tar": "8.0.4",
@@ -61,9 +61,9 @@
       "yaml": ">=2.8.3",
       "lodash": ">=4.18.0",
       "defu": ">=6.1.5",
-      "protobufjs": ">=8.4.1",
+      "protobufjs": ">=8.8.0",
       "@grpc/grpc-js": ">=1.14.5 <2",
-      "vite": "8.1.6",
+      "vite": "8.1.7",
       "postcss": ">=8.5.18",
       "ip-address": ">=10.7.4 <11",
       "@cyclonedx/cdxgen>uuid": ">=13.0.1",
@@ -73,6 +73,17 @@
       "fast-uri": ">=3.1.9 <4",
       "sharp": ">=0.35.5 <0.36",
       "deepmerge-ts": ">=8.0.2",
+      "css-what": ">=8.1.0 <9",
+      "parse5": ">=8.1.1 <9",
+      "parse5-htmlparser2-tree-adapter": ">=8.0.2 <9",
+      "parse5-parser-stream": ">=8.1.1 <9",
+      "domutils": "4.1.2",
+      "domhandler": ">=6.0.1 <7",
+      "dom-serializer": ">=3.2.0 <4",
+      "domelementtype": ">=3.0.0 <4",
+      "bullmq>cron-parser": ">=5.10.7 <5.11",
+      "semver@6": ">=6.3.2 <7",
+      "semver@7": ">=7.8.6 <8",
       "browserslist": ">=4.28.7 <5",
       "baseline-browser-mapping": ">=2.11.0 <3",
       "@humanfs/node": ">=0.16.8 <0.17",
@@ -86,6 +97,9 @@
       "source-map-js": ">=1.2.2 <2",
       "@modelcontextprotocol/sdk": ">=1.32.1 <1.33",
       "cross-spawn": ">=7.1.2 <8"
+    },
+    "patchedDependencies": {
+      "domutils@4.1.2": "patches/domutils@4.1.2.patch"
     }
   },
   "engines": {
@@ -136,6 +150,6 @@
     "playwright": "1.64.1",
     "ts-morph": "^27.0.2",
     "turbo": "^2.9.14",
-    "vite": "8.1.6"
+    "vite": "8.1.7"
   }
 }

@@ -421,6 +421,22 @@ describe("SharedBrowserManager: 厳密な lease", () => {
     expect(h.manager.leaseSnapshot().active).toBe(2);
   });
 
+  it("REFTRIX_SOFTWARE_WEBGL=off で作り直したブラウザは hardware 扱いにしない（上限で待たない、TDA M-1 on #372）", async () => {
+    const h = harness({
+      status: "unavailable_software",
+      env: {
+        [SHARED_BROWSER_GPU_MAX_CONTEXTS_ENV]: "1",
+        SHARED_BROWSER_LEASE_WAIT_MS: "1000",
+        REFTRIX_SOFTWARE_WEBGL: "off",
+      },
+    });
+    await h.manager.acquireContext();
+    await h.manager.acquireContext();
+    expect(h.launch).toHaveBeenCalledTimes(2);
+    expect(launchArgs(h.launch, 1)).toContain("--disable-webgl");
+    expect(h.manager.leaseSnapshot().active).toBe(2);
+  });
+
   it("ブラウザが切断されたら、そのブラウザの貸し出しは全て戻る（leak しない）", async () => {
     const h = harness();
     await h.manager.acquireContext();

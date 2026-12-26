@@ -107,6 +107,63 @@ describe("captureFrameDiff on real Chromium", () => {
     }
   });
 
+  it("takes the fourth shot only when three shots saw nothing (ADR-0057 Amendment 5)", async () => {
+    const moving = await open(ANIMATED_PAGE);
+    try {
+      const diff = await captureFrameDiff(moving.page, {
+        deadlineAt: Date.now() + 60_000,
+        timeoutMs: 6_000,
+      });
+      expect(diff?.changed).toBe(true);
+      expect(diff?.escalated).toBe(false);
+      expect(diff?.frames).toBe(3);
+    } finally {
+      await moving.context.close();
+    }
+    const still = await open(STATIC_PAGE);
+    try {
+      const diff = await captureFrameDiff(still.page, {
+        deadlineAt: Date.now() + 60_000,
+        timeoutMs: 6_000,
+      });
+      expect(diff?.changed).toBe(false);
+      expect(diff?.escalated).toBe(true);
+      expect(diff?.frames).toBe(4);
+      expect(diff!.spanMs).toBeGreaterThanOrEqual(1_700);
+    } finally {
+      await still.context.close();
+    }
+  });
+
+  it("catches a slow change after the three shots through the fourth shot", async () => {
+    const o = await open(STATIC_PAGE);
+    try {
+      // 3 枚目を撮った直後に色を変える（時間に依存しない、TDA M-2 on #374）
+      // Change the colour right after the third shot (no timing dependence, TDA M-2 on #374)
+      const original = o.page.screenshot.bind(o.page);
+      let shots = 0;
+      o.page.screenshot = (async (...a: Parameters<Page["screenshot"]>) => {
+        const buf = await original(...a);
+        shots += 1;
+        if (shots === 3) {
+          await o.page.evaluate(() => {
+            document.documentElement.style.background = "#000";
+          });
+        }
+        return buf;
+      }) as Page["screenshot"];
+      const diff = await captureFrameDiff(o.page, {
+        deadlineAt: Date.now() + 60_000,
+        timeoutMs: 6_000,
+      });
+      expect(diff?.escalated).toBe(true);
+      expect(diff?.changed).toBe(true);
+      expect(diff?.bbox).not.toBeNull();
+    } finally {
+      await o.context.close();
+    }
+  });
+
   it("does not scroll the page", async () => {
     const o = await open(doc(`<div style="height:5000px"></div>`));
     try {

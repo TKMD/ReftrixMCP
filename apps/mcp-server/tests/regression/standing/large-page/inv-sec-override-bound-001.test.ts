@@ -182,9 +182,9 @@ const CONTRACT_TABLE: readonly ContractRow[] = [
   { name: "@vitest/mocker", source: "overrides", contract: ">=4.1.12 <5" },
   { name: "@vitest/coverage-v8", source: "overrides", contract: ">=4.1.12 <5" },
   { name: "@cyclonedx/cdxgen", source: "devDependencies", contract: ">=12.4.3 <12.8.3" },
-  // hono floor 4.13.11: GHSA-5r4p-p66f-jhc7 < 4.13.11 (earlier floor 4.13.7: GHSA-hxh3-vqpv-xpqv, E-46).
+  // hono floor 4.13.26: GHSA-fchq-xxfc-3c5m < 4.13.26 (earlier floors 4.13.11: GHSA-5r4p-p66f-jhc7, 4.13.7: GHSA-hxh3-vqpv-xpqv, E-46).
   // The vitest family floor 4.1.12 closes GHSA-qxg6-89mg-rqv8 / GHSA-xp26-3454-mjgp (@vitest/mocker).
-  { name: "hono", source: "overrides", contract: ">=4.13.11 <5" },
+  { name: "hono", source: "overrides", contract: ">=4.13.26 <5" },
   { name: "@hono/node-server", source: "overrides", contract: ">=2.0.10 <3" },
   { name: "qs", source: "overrides", contract: ">=6.16.1 <7" },
   { name: "body-parser", source: "overrides", contract: ">=2.4.0 <3" },
@@ -225,6 +225,9 @@ const CONTRACT_TABLE: readonly ContractRow[] = [
   // The floor is 3.5.0, not 3.5.1, so the packed-launch check's 14-day `npm install --before` window can resolve it
   // from 2026-12-06T14:33Z (3.5.0 was published 2026-11-22T14:32Z; 3.5.1 only reaches 14 days on 2026-12-16).
   { name: "dompurify", source: "overrides", contract: ">=3.5.0 <4" },
+  // GHSA-wp8c-jm64-5g84 (parse5 < 8.1.1); domutils: 6 advisories fixed in 4.1.0 (GHSA-42h4-gpjh-8xhf, ...).
+  { name: "parse5", source: "overrides", contract: ">=8.1.1 <9" },
+  { name: "domutils", source: "overrides", contract: ">=4.1.0 <5" },
   // zod 4 bump (PR-E): floor at the first version without GHSA-mrhx-c7xc-m3w5, major cap. The four
   // package.json declarations and every lockfile `zod@` key are held to this range by leg (g).
   { name: "zod", source: "overrides", contract: ">=4.6.6 <5" },
@@ -555,7 +558,7 @@ const LANDED_VERSIONS: Readonly<Record<string, string>> = {
   // R2-C 4 行: override commit の `pnpm install` 後の実解決版 (H-1)。hono は registry 追随で動く
   // (c-v0 C-L-02) ため exact 値は本 fixture にのみ置き、実 repo の判定は leg (c) の range で行う。
   // R2-C rows: post-install resolution (H-1); the real-repo check is the leg (c) range.
-  hono: "4.13.13",
+  hono: "4.13.26",
   "@hono/node-server": "2.1.1",
   qs: "6.16.1",
   "body-parser": "2.4.0",
@@ -585,6 +588,8 @@ const LANDED_VERSIONS: Readonly<Record<string, string>> = {
   // R2-D 1 行: override commit の `pnpm install` 後の実解決版 (H-1)。
   // R2-D row: post-install resolution (H-1).
   dompurify: "3.5.1",
+  parse5: "8.1.1",
+  domutils: "4.1.2",
   // zod 4 bump (PR-E): post-install resolution (H-1).
   zod: "4.6.7",
 };
@@ -759,8 +764,8 @@ function checkExpressChain(lockText: string): string[] {
 // ---------------------------------------------------------------------------
 
 describe("INV-SEC-OVERRIDE-BOUND-001 (large-page)", () => {
-  it("契約表 (R2-BE-a 4 + R2-BE-b 4 + R2-C 4 + R2-U 5 + R2-OF 3 + CO-R2-97 1 + R2-SH 1 + R2-D 1 + vite 1 + zod 1 + effect 1) の文字列はすべて上限付きで解釈できる / the contract table itself parses", () => {
-    expect(CONTRACT_TABLE.length).toBe(26);
+  it("契約表 (R2-BE-a 4 + R2-BE-b 4 + R2-C 4 + R2-U 5 + R2-OF 3 + CO-R2-97 1 + R2-SH 1 + R2-D 1 + vite 1 + zod 1 + effect 1 + parse5 1 + domutils 1) の文字列はすべて上限付きで解釈できる / the contract table itself parses", () => {
+    expect(CONTRACT_TABLE.length).toBe(28);
     for (const row of CONTRACT_TABLE) expect(contractSpec(row).ceiling).not.toBeNull();
     // cdxgen のみ devDependencies (UB2-2)。他は pnpm.overrides / only cdxgen is a declaration
     expect(
@@ -942,6 +947,9 @@ describe("INV-SEC-OVERRIDE-BOUND-001 (large-page)", () => {
       { name: "ip-address", mutated: ">=10.7.3 <11", floor: "10.7.3" },
       // hono / @vitest/mocker: last version inside each advisory range below the current floor.
       { name: "hono", mutated: ">=4.13.10 <5", floor: "4.13.10" },
+      { name: "hono", mutated: ">=4.13.25 <5", floor: "4.13.25" },
+      { name: "parse5", mutated: ">=8.1.0 <9", floor: "8.1.0" },
+      { name: "domutils", mutated: ">=4.0.2 <5", floor: "4.0.2" },
       { name: "@vitest/mocker", mutated: ">=4.1.11 <5", floor: "4.1.11" },
       // effect: the version just below the override floor 3.22.1.
       { name: "effect", mutated: ">=3.22.0 <4", floor: "3.22.0" },

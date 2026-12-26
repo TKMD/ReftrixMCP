@@ -107,6 +107,15 @@ export const LEGACY_REMOVAL_ALLOWLIST = Object.freeze([
   removal("0.1.0", 15, "f7b74d15b50c97f938daf6fa8dabd101e894b1cc36d04a966682e43bfb48da1d"),
 ]);
 
+/**
+ * Heading lines of a version that was committed to main but never reached npm and is released again under a new
+ * date. For such a heading the exact line, not the version, identifies the section: the section is frozen from the
+ * commit that introduced this line. Add an entry only after checking on npm that the version was never published.
+ * 0.9.0: the 2026-12-04 publish run stopped at verify-launch; npm had 0.8.0 as the latest version on 2026-12-26.
+ * @type {readonly string[]}
+ */
+export const REISSUED_HEADINGS = Object.freeze(["## [0.9.0] — 2026-12-26 / [0.9.0] — 2026-12-26"]);
+
 const OPTIONS = new Set(["--base", "--file", "--repo"]);
 const MAX_BUFFER = 64 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 120_000;
@@ -181,6 +190,21 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** @param {string} version */
 const headingRe = (version) => new RegExp(`^## \\[${escapeRe(version)}\\]( |$)`, "m");
 
+/** The text that identifies a section: its exact heading line when it is reissued, else `## [version]`. @param {string[]} lines @param {Section} section @param {readonly string[]} reissued */
+function headingKey(lines, section, reissued) {
+  const line = lines[section.start - 1] ?? "";
+  return reissued.includes(line)
+    ? { version: section.version, reissuedLine: line, re: new RegExp(`^${escapeRe(line)}$`, "m") }
+    : { version: section.version, reissuedLine: null, re: headingRe(section.version) };
+}
+/** @typedef {ReturnType<typeof headingKey>} HeadingKey */
+
+/** Commits (newest first) that changed the number of occurrences of a reissued heading line. @param {Git} git @param {string} file @param {string} line */
+const lineCommits = (git, file, line) =>
+  git(["log", "--topo-order", "--no-textconv", "--format=%H", `-S${line}`, "--", file])
+    .stdout.split("\n")
+    .filter((l) => SHA.test(l));
+
 /**
  * One sweep of `git log -p` over the file: for each version, the commits (newest first, topological) that
  * changed the number of occurrences of `## [version]` in the file. This is what `git log -S"## [version]"`
@@ -224,13 +248,12 @@ function needleDelta(diff) {
 }
 
 /**
- * The commit that introduced `## [version]`: the oldest candidate whose tree has the heading line and whose
+ * The commit that introduced a heading: the oldest candidate whose tree has the heading line and whose
  * first parent has not. `text` is the file at that commit.
- * @param {Git} git @param {string} file @param {string} version @param {string[]} candidates newest first
+ * @param {Git} git @param {string} file @param {RegExp} re @param {string[]} candidates newest first
  * @returns {{ commit: string, text: string } | null}
  */
-function findHeadingCommit(git, file, version, candidates) {
-  const re = headingRe(version);
+function findHeadingCommit(git, file, re, candidates) {
   for (const c of [...candidates].reverse().filter((x) => SHA.test(x))) {
     const cur = fileAt(git, c, file);
     if (cur === null || !re.test(cur)) continue;
@@ -442,25 +465,25 @@ function checkRuleC(file, lines, sections) {
 /**
  * The one section a change under test may add: new against `baseText`, topmost, the root version, and not
  * already reachable from main (a heading main has published is never exempt).
- * @param {Section | undefined} top @param {string} root @param {string | null} baseText @param {boolean} hasBase @param {boolean} inMain
+ * @param {Section | undefined} top @param {string} root @param {string | null} baseText @param {boolean} hasBase @param {boolean} inMain @param {RegExp | undefined} re
  */
-function isExempt(top, root, baseText, hasBase, inMain) {
-  if (!hasBase || !top || top.version !== root || inMain) return false;
-  return !(baseText !== null && headingRe(top.version).test(baseText));
+function isExempt(top, root, baseText, hasBase, inMain, re) {
+  if (!hasBase || !top || !re || top.version !== root || inMain) return false;
+  return !(baseText !== null && re.test(baseText));
 }
 
 const MAIN_REFS = ["refs/heads/main", "refs/remotes/origin/main"];
 
 /**
- * Does the tip of a main ref that exists already carry the `## [version]` heading of `file`? Judged by content,
+ * Does the tip of a main ref that exists already carry the heading in `file`? Judged by content,
  * so a squash merge (a different commit with the same text) is recognised too.
- * @param {Git} git @param {string} file @param {string} version
+ * @param {Git} git @param {string} file @param {RegExp} re
  */
-function mainTipHasHeading(git, file, version) {
+function mainTipHasHeading(git, file, re) {
   return MAIN_REFS.some((ref) => {
     const r = git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], [0, 1]);
     const text = r.rc === 0 ? fileAt(git, r.stdout.trim(), file) : null;
-    return text !== null && headingRe(version).test(text);
+    return text !== null && re.test(text);
   });
 }
 
@@ -645,25 +668,30 @@ function headingFinder(git, file) {
   const candidates = needleCommits(git, file);
   /** @type {Map<string, { commit: string, text: string } | null>} */
   const found = new Map();
-  return (/** @type {string} */ v) => {
-    if (!found.has(v)) found.set(v, findHeadingCommit(git, file, v, candidates.get(v) ?? []));
-    return found.get(v) ?? null;
+  return (/** @type {HeadingKey} */ { version, reissuedLine, re }) => {
+    if (!found.has(version)) {
+      const commits = reissuedLine
+        ? lineCommits(git, file, reissuedLine)
+        : (candidates.get(version) ?? []);
+      found.set(version, findHeadingCommit(git, file, re, commits));
+    }
+    return found.get(version) ?? null;
   };
 }
 
 /**
  * Is the topmost section already in main: by commit (reachable) or by content (a main tip carries the heading)?
- * @param {Git} git @param {string} file @param {Section | undefined} section @param {{ commit: string } | null} heading
+ * @param {Git} git @param {string} file @param {HeadingKey | null} key @param {{ commit: string } | null} heading
  */
-function mainHoldsTop(git, file, section, heading) {
-  if (!section) return false;
+function mainHoldsTop(git, file, key, heading) {
+  if (!key) return false;
   return (
     (heading !== null && reachableFromMain(git, heading.commit)) ||
-    mainTipHasHeading(git, file, section.version)
+    mainTipHasHeading(git, file, key.re)
   );
 }
 
-/** @typedef {{ git: Git, file: string, lines: string[], sections: Section[], root: string, base: string | null, allow: readonly LegacyEntry[], introAllow?: readonly IntroEntry[], removalAllow?: readonly RemovalEntry[] }} FileCtx */
+/** @typedef {{ git: Git, file: string, lines: string[], sections: Section[], root: string, base: string | null, allow: readonly LegacyEntry[], introAllow?: readonly IntroEntry[], removalAllow?: readonly RemovalEntry[], reissued?: readonly string[] }} FileCtx */
 
 /**
  * Everything (b) says about one non-exempt section whose heading commit is known.
@@ -701,14 +729,17 @@ function checkRuleB(c) {
   }
   const blame = parseBlamePorcelain(git([...BLAME_ARGS, "--", file]).stdout, lines.length);
   const headingOf = headingFinder(git, file);
-  const top = sections[0] ? headingOf(sections[0].version) : null;
-  const inMain = mainHoldsTop(git, file, sections[0], top);
+  const keyOf = (/** @type {Section} */ s) => headingKey(lines, s, c.reissued ?? REISSUED_HEADINGS);
+  const topKey = sections[0] ? keyOf(sections[0]) : null;
+  const top = topKey ? headingOf(topKey) : null;
+  const inMain = mainHoldsTop(git, file, topKey, top);
   const exemptTop = isExempt(
     sections[0],
     root,
     base ? fileAt(git, base, file) : null,
     base !== null,
-    inMain
+    inMain,
+    topKey?.re
   );
   /** @type {Violation[]} */
   const violations = [];
@@ -717,7 +748,7 @@ function checkRuleB(c) {
   const headTexts = new Map();
   let checked = 0;
   for (const section of sections.filter((s) => !(exemptTop && s === sections[0]))) {
-    const heading = headingOf(section.version);
+    const heading = headingOf(keyOf(section));
     if (heading) checked += 1;
     if (heading) headTexts.set(heading.commit, heading.text);
     violations.push(
@@ -829,7 +860,7 @@ function checkFile(c) {
 
 /**
  * Run every rule over the target files.
- * @param {{ repo: string, files?: readonly string[], base?: string | null, legacyAllowlist?: readonly LegacyEntry[], introAllowlist?: readonly IntroEntry[], removalAllowlist?: readonly RemovalEntry[] }} o
+ * @param {{ repo: string, files?: readonly string[], base?: string | null, legacyAllowlist?: readonly LegacyEntry[], introAllowlist?: readonly IntroEntry[], removalAllowlist?: readonly RemovalEntry[], reissuedHeadings?: readonly string[] }} o
  * @returns {{ exit: 0 | 1, lines: string[] }} throws EnvError when the environment cannot be trusted
  */
 export function runCoherence(o) {
@@ -861,6 +892,7 @@ export function runCoherence(o) {
       allow,
       introAllow: o.introAllowlist,
       removalAllow: o.removalAllowlist,
+      reissued: o.reissuedHeadings,
     });
     summary.push(r.summary);
     violations.push(...r.violations);

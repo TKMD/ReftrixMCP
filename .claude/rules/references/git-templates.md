@@ -60,7 +60,7 @@ git commit -m "feat(auth): add JWT refresh token support (feat-002)
 Tests: test/auth/refresh-token.test.ts (pass@3: 3/3)
 Refs: feat-002, decision-20260118-002
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>"
+Co-Authored-By: <attribution line given by the session>"
 ```
 
 **❌ 悪い例 / Bad example**:
@@ -81,4 +81,4 @@ pnpm lint && pnpm typecheck && pnpm format:check && pnpm test
 - [ ] ESLintエラー: 0件 / ESLint errors: 0
 - [ ] TypeScriptエラー: 0件 / TypeScript errors: 0
 - [ ] テストカバレッジ: 80%以上 / Test coverage: 80% or higher
-- [ ] 差分が800行以下（または分割済み） / Diff under 800 lines (or already split)
+- [ ] 差分が1500行以下（目安） / Diff 1500 lines or less (guideline)

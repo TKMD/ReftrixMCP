@@ -174,6 +174,39 @@ describe("observeLiveMotionWithGpu (stubbed launch)", () => {
     }
   });
 
+  it("REFTRIX_SOFTWARE_WEBGL=off: skips the second browser once hardware WebGL is known to be unavailable, launches otherwise (TPA M-1 on #373)", async () => {
+    const { markHardwareWebglUnavailableForTests } =
+      await import("../../../src/services/shared-browser-manager");
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    try {
+      const queryVram = vi.fn(async (): Promise<VramQueryResult> => ({ status: "no_nvidia_smi" }));
+      const skipped = vi.fn(async (): Promise<Browser> => {
+        throw new Error("must not launch");
+      });
+      markHardwareWebglUnavailableForTests(true);
+      expect(
+        await observeLiveMotionWithGpu(URL_UNDER_TEST, {}, { launch: skipped, queryVram })
+      ).toBeNull();
+      expect(skipped).not.toHaveBeenCalled();
+      expect(queryVram).not.toHaveBeenCalled();
+      // 未確定なら起動する（共有ブラウザの判定を待たない）/ not established yet: it launches
+      markHardwareWebglUnavailableForTests(false);
+      const launched = vi.fn(async (): Promise<Browser> => {
+        throw new Error("no GPU (injected)");
+      });
+      await observeLiveMotionWithGpu(URL_UNDER_TEST, {}, { launch: launched, queryVram });
+      expect(launched).toHaveBeenCalledTimes(1);
+      // allow では確定していても起動する / under allow it launches even when established
+      vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "allow");
+      markHardwareWebglUnavailableForTests(true);
+      await observeLiveMotionWithGpu(URL_UNDER_TEST, {}, { launch: launched, queryVram });
+      expect(launched).toHaveBeenCalledTimes(2);
+    } finally {
+      markHardwareWebglUnavailableForTests(false);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("never falls back to an unsandboxed launch when the sandbox cannot start", async () => {
     const launch = vi.fn(async (options?: LaunchOptions): Promise<Browser> => {
       if (options?.chromiumSandbox === true) throw new Error("sandbox cannot start (injected)");

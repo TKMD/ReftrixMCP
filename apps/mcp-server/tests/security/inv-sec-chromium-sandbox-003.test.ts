@@ -562,6 +562,81 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
     }
   }, 90_000);
 
+  /**
+   * ADR-0058 Amendment 7: `REFTRIX_SOFTWARE_WEBGL=off` の共有の取り込みブラウザは、どの host でも GPU process が
+   * sandbox の中（Seccomp 2）。hardware の WebGL が得られる host では hardware のまま（`enabled`）、得られない host
+   * （GPU なし・SwiftShader）では WebGL を切って作り直す（`disabled_off`）。GPU の無い CI でも作り直しの経路が走る。
+   * ADR-0058 Amendment 7: under `REFTRIX_SOFTWARE_WEBGL=off` the shared ingest browser's GPU process is sandboxed
+   * (Seccomp 2) on every host: hardware WebGL stays (`enabled`) where available; elsewhere (no GPU, SwiftShader) the
+   * browser is relaunched with WebGL off (`disabled_off`). The relaunch path runs on GPU-less CI.
+   */
+  it("REFTRIX_SOFTWARE_WEBGL=off: the shared ingest browser's GPU process is sandboxed on any host", async () => {
+    vi.stubEnv("SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB", "");
+    vi.stubEnv("REFTRIX_REQUIRE_GPU_SANDBOX", "");
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    const { pageIngestAdapter } = await import("../../src/services/page-ingest-adapter");
+    const { readWebglStatus } = await import("../../src/services/shared-browser-manager");
+    const result = await pageIngestAdapter.ingest({
+      url: `${ORIGIN}/software-webgl-off`,
+      respectRobotsTxt: false,
+      timeout: 30_000,
+    });
+    expect(result.success).toBe(true);
+    const rec = last();
+    for (const v of rec.rendererSeccomp) expect(v).toBe(2);
+    expectNonRendererSeccomp(rec, 2, "full");
+    const status = await readWebglStatus(await pageIngestAdapter.getSharedBrowser());
+    expect(["enabled", "disabled_off"]).toContain(status);
+    // SwiftShader への途中の切り替えを禁じる引数は、hardware の計画にも fallback にも付く（SEC M-1 on #372）
+    // The arg that forbids a later switch to SwiftShader is on both the hardware plan and the fallback
+    expect(rec.args).toContain("--disable-software-rasterizer");
+    // 使える NVIDIA の GPU がある host では、その引数があっても hardware の WebGL のまま
+    // On a host with a usable NVIDIA GPU, hardware WebGL stays with that arg
+    if (await gpuAvailable()) expect(status).toBe("enabled");
+    if (status === "disabled_off") {
+      expect(rec.args).toContain("--disable-software-rasterizer");
+      expect(rec.args).toContain("--gpu-sandbox-failures-fatal");
+      expect(result.html).toContain("gl-none");
+    } else {
+      expect(rec.args).toContain("--use-angle=gl");
+      expect(result.html).toContain("gl-ok");
+    }
+    await pageIngestAdapter.close();
+  }, 90_000);
+
+  it("REFTRIX_SOFTWARE_WEBGL=off: a launch reported as software WebGL is closed and relaunched with WebGL off and a sandboxed GPU process (any host)", async () => {
+    vi.stubEnv("SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB", "");
+    vi.stubEnv("REFTRIX_REQUIRE_GPU_SANDBOX", "");
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    const { SharedBrowserManager } = await import("../../src/services/shared-browser-manager");
+    // GPU のある host でも作り直しの経路を実プロセスで走らせるため、最初の判定だけ software と報告させる
+    // Report software for the first read only, so the relaunch path runs on real processes on a GPU host too
+    let reads = 0;
+    const manager = new SharedBrowserManager({
+      queryVram: async () => ({ status: "no_nvidia_smi" }),
+      readWebglStatus: async () => (reads++ === 0 ? "unavailable_software" : "disabled_off"),
+    });
+    try {
+      const before = recorded.list.length;
+      const lease = await manager.acquireContext();
+      const page = await lease.context.newPage();
+      await page.goto(`${ORIGIN}/software-webgl-relaunch`);
+      const rec = last();
+      // 2 回起動する: hardware GL の引数（捨てる）と、WebGL を切った作り直し / two launches: the hardware-GL one (thrown away) and the WebGL-off relaunch
+      expect(recorded.list.length - before).toBe(2);
+      expect((recorded.list[before] as Recorded).args).toContain("--use-angle=gl");
+      expect(rec.args).toContain("--disable-webgl");
+      expect(rec.args).toContain("--disable-software-rasterizer");
+      expect(rec.args).toContain("--gpu-sandbox-failures-fatal");
+      expect(rec.args).not.toContain("--use-angle=gl");
+      for (const v of rec.rendererSeccomp) expect(v).toBe(2);
+      expectNonRendererSeccomp(rec, 2, "full");
+      await lease.release();
+    } finally {
+      await manager.close();
+    }
+  }, 90_000);
+
   it("the enableGPU dedicated browser is sandboxed and gets a WebGL context", async () => {
     const { pageIngestAdapter } = await import("../../src/services/page-ingest-adapter");
     const result = await pageIngestAdapter.ingest({
@@ -654,6 +729,61 @@ describe.runIf(linux)("INV-SEC-CHROMIUM-SANDBOX-003 (real Chromium, every browse
       await browser.close();
     }
   }
+
+  /**
+   * ADR-0058 Amendment 7: `REFTRIX_SOFTWARE_WEBGL=off` の下では `launchChromium()` が全ブラウザに
+   * `--disable-software-rasterizer --gpu-sandbox-failures-fatal` を足す（呼び出し元の引数には現れないので、結果の
+   * Seccomp と WebGL で確かめる。引数そのものは tests/utils/software-webgl-policy.test.ts）。GPU process はどの
+   * host でも sandbox の中。使える GPU がある host の GL ブラウザは WebGL のまま、それ以外は WebGL なし。
+   * ADR-0058 Amendment 7: under `REFTRIX_SOFTWARE_WEBGL=off`, `launchChromium()` adds the pair to every browser
+   * (not visible in the caller args, so the outcome is checked by Seccomp and WebGL; the args themselves in
+   * tests/utils/software-webgl-policy.test.ts). The GPU process is sandboxed on every host; GL browsers keep WebGL
+   * where a usable GPU exists, others have none.
+   */
+  async function expectDedicatedOffBrowser(rec: Recorded): Promise<void> {
+    expect(rec.args).toContain("--use-angle=gl");
+    for (const v of rec.rendererSeccomp) expect(v).toBe(2);
+    expectNonRendererSeccomp(rec, 2, "headless-shell");
+    if (await gpuAvailable()) expect(rec.gl).toContain("GL:ok");
+    else if (!ANY_GPU_DEVICE) expect(rec.gl).toContain("GL:none");
+  }
+
+  it("REFTRIX_SOFTWARE_WEBGL=off: the enableGPU dedicated browser's GPU process is sandboxed on any host", async () => {
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    const { pageIngestAdapter } = await import("../../src/services/page-ingest-adapter");
+    const result = await pageIngestAdapter.ingest({
+      url: `${ORIGIN}/gpu-off`,
+      respectRobotsTxt: false,
+      enableGPU: true,
+      timeout: 30_000,
+    });
+    expect(result.success).toBe(true);
+    await expectDedicatedOffBrowser(last());
+  }, 60_000);
+
+  it("REFTRIX_SOFTWARE_WEBGL=off: the WebGL animation detection browser's GPU process is sandboxed on any host", async () => {
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    const { executeWebGLAnimationDetection } =
+      await import("../../src/tools/page/handlers/webgl-animation-handler");
+    await executeWebGLAnimationDetection(`${ORIGIN}/webgl-off`, true, { timeout_ms: 30_000 }, {
+      saveToDb: false,
+    } as never);
+    const rec = last();
+    expect(rec.args).toContain("--enable-webgl");
+    await expectDedicatedOffBrowser(rec);
+  }, 60_000);
+
+  it("REFTRIX_SOFTWARE_WEBGL=off: a plain launch (no GPU args) and the live-motion GPU-mode args get a sandboxed GPU process on any host", async () => {
+    vi.stubEnv("REFTRIX_SOFTWARE_WEBGL", "off");
+    const { LIVE_MOTION_GPU_LAUNCH_ARGS } =
+      await import("../../src/services/motion/live-motion-gpu-probe");
+    for (const args of [[], [...LIVE_MOTION_GPU_LAUNCH_ARGS]]) {
+      const rec = await gpuOf(args);
+      expect(rec.gpuSeccomp.length, args.join(" ")).toBeGreaterThanOrEqual(1);
+      for (const v of rec.gpuSeccomp) expect(v).toBe(2);
+      for (const v of rec.rendererSeccomp) expect(v).toBe(2);
+    }
+  }, 90_000);
 
   it("NO_WEBGL_SANDBOXED_ARGS: renderer 2, GPU process 2, no WebGL, screenshot works", async () => {
     const { NO_WEBGL_SANDBOXED_ARGS } = await import("../../src/utils/gpu-browser-args");

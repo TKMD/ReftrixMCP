@@ -19,11 +19,11 @@ Reftrixプロジェクトのセキュリティを真剣に受け止めていま�
 | バージョン | サポート状況                           |
 | ---------- | -------------------------------------- |
 | 0.9.x      | ✅ サポート中                          |
-| 0.8.x      | ❌ サポート対象外（2026-12-04 で終了） |
+| 0.8.x      | ❌ サポート対象外（2026-12-26 で終了） |
 | 0.7.x      | ❌ サポート対象外（2026-11-05 で終了） |
 | < 0.7.0    | ❌ サポート対象外                      |
 
-0.7.0 未満の版には起動時の検査が無く、2026-10-21 のセキュリティリリースより古い Node.js でも動作します。0.9.x に更新し（Node.js `^22.23.4 || ^24.22.1 || ^26.12.1`）、Node.js 自体も最新に保ってください。0.9.0 には DB migration・ブラウザの sandbox・ブラウザのインストールなど運用者の作業が要る変更があるため、CHANGELOG 0.9.0 の Upgrade notes を参照してください（0.7.x からは 0.8.0 の Upgrade notes も参照）。0.8.x のサポートは 0.9.0 を公開した 2026-12-04 で終了しました。以後 0.8.x への修正版（0.8.1 以降）は出しません。0.7.x のサポートは 2026-11-05 で終了しました。以後 0.7.x への修正版（0.7.2 以降）は出しません。
+0.7.0 未満の版には起動時の検査が無く、2026-10-21 のセキュリティリリースより古い Node.js でも動作します。0.9.x に更新し（Node.js `^22.23.4 || ^24.22.1 || ^26.12.1`）、Node.js 自体も最新に保ってください。0.9.0 には DB migration・ブラウザの sandbox・ブラウザのインストールなど運用者の作業が要る変更があるため、CHANGELOG 0.9.0 の Upgrade notes を参照してください（0.7.x からは 0.8.0 の Upgrade notes も参照）。0.8.x のサポートは 0.9.0 を公開した 2026-12-26 で終了しました。以後 0.8.x への修正版（0.8.1 以降）は出しません。0.7.x のサポートは 2026-11-05 で終了しました。以後 0.7.x への修正版（0.7.2 以降）は出しません。
 
 **注意**: Reftrixは現在初期リリースフェーズです。本番環境での使用は十分なテストの上で行ってください。
 
@@ -122,7 +122,7 @@ Reftrixプロジェクトでは、以下のセキュリティ対策を実施し�
 - **静的解析**: ESLint、TypeScriptによるコード品質チェック
 - **SSRF対策**: プライベートIP・メタデータサービスへのアクセスをブロック
 - **入力検証**: Zodによる厳格な入力検証
-- **HTMLサニタイズ**: DOMPurify v3.4によるXSS対策
+- **HTMLサニタイズ**: DOMPurify v3.5によるXSS対策
 - **認証**: APIキー認証（実装済み、`MCP_AUTH_ENABLED=true` で有効化）
 - **CSP**: Content Security Policyの適用（将来的な実装目標、現在未実装）
 - **レート制限**: Token BucketアルゴリズムによるAPI Rate Limiting（v0.2.0実装済み。3ティア: analysis 10RPM / search 120RPM / default 60RPM。Redis Luaアトミック制御 + インメモリフォールバック。`RATE_LIMIT_ENABLED=false` で無効化可能）
@@ -148,7 +148,7 @@ Reftrixプロジェクトでは、以下のセキュリティ対策を実施し�
 
 ## DOMPurify設定
 
-Reftrixでは、Webページクロール時に取得したHTMLをDOMPurify v3.4.xでサニタイズしています。
+Reftrixでは、Webページクロール時に取得したHTMLをDOMPurify v3.5.xでサニタイズしています。
 
 ### 設定概要
 
@@ -199,7 +199,9 @@ Reftrixでは、Webページクロール時に取得したHTMLをDOMPurify v3.4.
 | ---------- | ------ | --------------------------------------------------------------------------------------- | ---------------------------------- | ------- |
 | 2026-11-03 | High   | `page.analyze` における HTTP リダイレクト経由の SSRF フィルタ回避（遷移後の再検証なし） | `@reftrixmcp/mcp-server` `< 0.7.1` | `0.7.1` |
 
-詳細: [公開済みのセキュリティアドバイザリ](https://github.com/TKMD/ReftrixMCP/security/advisories?state=published)。0.7.1 より前の版は npm で deprecated です。0.7.x は 2026-11-05、0.8.x は 2026-12-04 でサポートを終了したため、0.9.x を使ってください。
+詳細: [公開済みのセキュリティアドバイザリ](https://github.com/TKMD/ReftrixMCP/security/advisories?state=published)。0.7.1 より前の版は npm で deprecated です。0.7.x は 2026-11-05、0.8.x は 2026-12-26 でサポートを終了したため、0.9.x を使ってください。
+
+**npm で入れた環境に残る依存の脆弱性**: cheerio 1.2.0（最新版）が修正前の parse5 7.3.0 と domutils 3.2.2 を指定しているため、`npm audit` に high が出ます。細工したページは、そのページの解析を失敗させるか、CPU を使い続けさせることがあります。情報の漏えいや改ざんにつながるものは確認していません。上流の修正版が出るまでは、信頼できない URL の解析を避けるか、worker の CPU と時間を制限してください。詳細は CHANGELOG 0.9.0 の Security にあります。
 
 ---
 
@@ -269,11 +271,11 @@ The following versions are currently receiving security updates:
 | Version | Support Status                      |
 | ------- | ----------------------------------- |
 | 0.9.x   | ✅ Supported                        |
-| 0.8.x   | ❌ Not Supported (ended 2026-12-04) |
+| 0.8.x   | ❌ Not Supported (ended 2026-12-26) |
 | 0.7.x   | ❌ Not Supported (ended 2026-11-05) |
 | < 0.7.0 | ❌ Not Supported                    |
 
-Releases before 0.7.0 have no start-up check and run on Node.js releases older than the 2026-10-21 security releases; update to 0.9.x (Node.js `^22.23.4 || ^24.22.1 || ^26.12.1`) and keep Node.js itself up to date. 0.9.0 includes changes that need operator action (database migrations, the browser sandbox, the browser install); see the 0.9.0 Upgrade notes in the CHANGELOG (from 0.7.x, also the 0.8.0 Upgrade notes). Support for 0.8.x ended on 2026-12-04, when 0.9.0 was released; no further 0.8.x fix releases (0.8.1 or later) will be made. Support for 0.7.x ended on 2026-11-05; no further 0.7.x fix releases (0.7.2 or later) will be made.
+Releases before 0.7.0 have no start-up check and run on Node.js releases older than the 2026-10-21 security releases; update to 0.9.x (Node.js `^22.23.4 || ^24.22.1 || ^26.12.1`) and keep Node.js itself up to date. 0.9.0 includes changes that need operator action (database migrations, the browser sandbox, the browser install); see the 0.9.0 Upgrade notes in the CHANGELOG (from 0.7.x, also the 0.8.0 Upgrade notes). Support for 0.8.x ended on 2026-12-26, when 0.9.0 was released; no further 0.8.x fix releases (0.8.1 or later) will be made. Support for 0.7.x ended on 2026-11-05; no further 0.7.x fix releases (0.7.2 or later) will be made.
 
 **Note**: ReftrixMCP is in its initial release phase. Please test thoroughly before production use.
 
@@ -373,7 +375,7 @@ ReftrixMCP implements the following security measures:
 - **Static analysis**: ESLint, TypeScript code quality checks
 - **SSRF protection**: Block access to private IPs and metadata services
 - **Input validation**: Strict validation with Zod
-- **HTML sanitization**: XSS protection with DOMPurify v3.4
+- **HTML sanitization**: XSS protection with DOMPurify v3.5
 - **Authentication**: API key authentication (Implemented, enable with `MCP_AUTH_ENABLED=true`)
 - **CSP**: Content Security Policy (planned, not yet implemented)
 - **Rate limiting**: Token Bucket API rate limiting (implemented in v0.2.0. 3 tiers: analysis 10RPM / search 120RPM / default 60RPM. Atomic Redis Lua scripts + in-memory fallback. Disable with `RATE_LIMIT_ENABLED=false`)
@@ -399,7 +401,7 @@ ReftrixMCP implements the following security measures:
 
 ## DOMPurify Configuration
 
-Reftrix sanitizes HTML content from web page crawling using DOMPurify v3.4.x.
+Reftrix sanitizes HTML content from web page crawling using DOMPurify v3.5.x.
 
 ### Configuration Overview
 
@@ -450,7 +452,9 @@ The `page.analyze` quality evaluation pipeline (aXe accessibility testing) uses 
 | ---------- | -------- | ---------------------------------------------------------------------------------------- | ---------------------------------- | -------- |
 | 2026-11-03 | High     | SSRF filter bypass in `page.analyze` via HTTP redirect (no post-navigation revalidation) | `@reftrixmcp/mcp-server` `< 0.7.1` | `0.7.1`  |
 
-Details: [published security advisories](https://github.com/TKMD/ReftrixMCP/security/advisories?state=published). Versions before 0.7.1 are deprecated on npm. 0.7.x reached end of support on 2026-11-05 and 0.8.x on 2026-12-04; use 0.9.x.
+Details: [published security advisories](https://github.com/TKMD/ReftrixMCP/security/advisories?state=published). Versions before 0.7.1 are deprecated on npm. 0.7.x reached end of support on 2026-11-05 and 0.8.x on 2026-12-26; use 0.9.x.
+
+**Dependency advisories that remain in npm installs**: cheerio 1.2.0 (the latest release) declares the unfixed parse5 7.3.0 and domutils 3.2.2, so `npm audit` reports high advisories. A crafted page can make its own analysis fail or keep the CPU busy; no data disclosure or modification is known. Until fixed upstream releases exist, avoid analysing untrusted URLs, or run the worker with CPU and time limits. See Security in CHANGELOG 0.9.0.
 
 ---
 

@@ -63,6 +63,7 @@ interface Mod {
   }[];
   LEGACY_INTRO_ALLOWLIST: readonly Record<string, unknown>[];
   LEGACY_REMOVAL_ALLOWLIST: readonly Record<string, unknown>[];
+  REISSUED_HEADINGS: readonly string[];
   missingLines(before: string[], after: string[]): string[];
   compareSemver(a: string, b: string): number;
   parseHeading(line: string): Record<string, unknown>;
@@ -686,6 +687,76 @@ describe("INV-REL-CHANGELOG-COHERENCE-001 (b-intro)(b-removed)(b-exempt iv)(env)
     const r = fx.run();
     expect(r.code, r.out).toBe(1);
     expect(r.out).toContain(`${MCP_MD}:${fx.lineOf(MCP_MD, "- late in 0.9.0")} b-late-line`);
+  });
+});
+
+describe("INV-REL-CHANGELOG-COHERENCE-001 (b-reissue): a version that never reached npm", () => {
+  const NEW_DATE = "2026-03-01";
+  const reissuedHeadings = [hd("1.0.0", NEW_DATE)];
+  const run = (fx: Fx, base: string, headings: string[] = reissuedHeadings) =>
+    mod.runCoherence({ repo: fx.dir, base, reissuedHeadings: headings });
+  /** release [1.0.0] again: new date, one line dropped, one added */
+  const reissue = (fx: Fx): void => {
+    for (const f of [ROOT_MD, MCP_MD])
+      fx.write(
+        f,
+        doc(sec("1.0.0", ["- new a", "- added"], NEW_DATE), sec("0.9.0", OLD, "2025-12-01"))
+      );
+  };
+
+  it("a listed heading may replace the section on a branch, and an unlisted one may not", () => {
+    const { fx, c2 } = mk();
+    git(fx.dir, "checkout", "-q", "-b", "work");
+    reissue(fx);
+    expect(run(fx, c2).exit, "uncommitted").toBe(0);
+    fx.commit("reissue");
+    expect(run(fx, c2).exit, "committed").toBe(0);
+    expect(run(fx, c2, []).exit, "not listed").toBe(1);
+    expect(run(fx, c2, [hd("1.0.0", "2026-03-02")]).exit, "another date listed").toBe(1);
+  });
+
+  it("the reissued section is frozen again once main holds it", () => {
+    const { fx } = mk();
+    reissue(fx);
+    const c3 = fx.commit("reissue");
+    expect(run(fx, c3).exit).toBe(0);
+    late(fx, MCP_MD, "1.0.0", "- late");
+    const added = run(fx, c3);
+    expect(added.exit).toBe(1);
+    expect(added.lines.join("\n")).toContain("b-late-line");
+    fx.write(MCP_MD, fx.read(MCP_MD).replace("- added\n", "").replace("- late\n", ""));
+    fx.commit("drop a line");
+    expect(run(fx, c3).lines.join("\n")).toContain("b-published-line-removed");
+  });
+
+  it("after a squash merge the section passes on main and is frozen", () => {
+    const { fx } = mk();
+    git(fx.dir, "checkout", "-q", "-b", "work");
+    reissue(fx);
+    fx.commit("reissue");
+    late(fx, MCP_MD, "1.0.0", "- audit fix");
+    git(fx.dir, "checkout", "-q", "main");
+    git(fx.dir, "merge", "-q", "--squash", "work");
+    const squash = fx.commit("squashed");
+    expect(run(fx, squash).exit).toBe(0);
+    late(fx, MCP_MD, "1.0.0", "- late");
+    expect(run(fx, squash).lines.join("\n")).toContain("b-late-line");
+  });
+
+  it("older sections stay frozen while a heading is reissued", () => {
+    const { fx, c2 } = mk();
+    git(fx.dir, "checkout", "-q", "-b", "work");
+    reissue(fx);
+    fx.addLine(ROOT_MD, "0.9.0", "- sneaked");
+    fx.commit("reissue and edit an old section");
+    const r = run(fx, c2);
+    expect(r.exit).toBe(1);
+    expect(r.lines.join("\n")).toContain("- sneaked");
+  });
+
+  it("only 0.9.0 of 2026-12-26 is listed", () => {
+    expect(mod.REISSUED_HEADINGS).toEqual([hd("0.9.0", "2026-12-26")]);
+    expect(Object.isFrozen(mod.REISSUED_HEADINGS)).toBe(true);
   });
 });
 

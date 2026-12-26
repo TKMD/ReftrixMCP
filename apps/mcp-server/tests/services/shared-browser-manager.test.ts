@@ -27,6 +27,10 @@ import {
   SHARED_BROWSER_GPU_MAX_CONTEXTS_ENV,
   SHARED_BROWSER_GPU_MAX_CONTEXTS_DEFAULT,
   REQUIRE_GPU_SANDBOX_ENV,
+  SOFTWARE_WEBGL_ENV,
+  isSoftwareWebglOff,
+  SHARED_BROWSER_REQUIRE_FALLBACK_ARGS,
+  SOFTWARE_RASTERIZER_OFF_ARG,
   SHARED_BROWSER_SOFTWARE_ARGS,
   RETIRE_POLL_MS,
   RETIRE_MAX_WAIT_MS,
@@ -335,6 +339,157 @@ describe("SharedBrowserManager", () => {
       await h.manager.get();
       expect(args(h.launch)).toEqual([...SHARED_BROWSER_SOFTWARE_ARGS]);
       expect(warnMock).toHaveBeenCalled();
+    });
+  });
+
+  describe("REFTRIX_SOFTWARE_WEBGL=off（ADR-0058 Amendment 7）", () => {
+    const OFF = { [SOFTWARE_WEBGL_ENV]: "off" };
+
+    it("software の計画（VRAM 不足・判定不能・閾値上限）は WebGL を切り GPU process を sandbox する引数に写す", async () => {
+      for (const [vram, env] of [
+        [vramOk(100), OFF],
+        [{ status: "error", reason: "parse" } as unknown as VramQueryResult, OFF],
+        [vramOk(9000), { ...OFF, SHARED_BROWSER_GPU_MIN_FREE_VRAM_MB: "65536" }],
+      ] as const) {
+        const plan = await planSharedBrowserLaunch(env, async () => vram);
+        expect(plan.reason).toBe("software_webgl_off");
+        expect(plan.hardware).toBe(false);
+        expect(plan.args).toEqual([...SHARED_BROWSER_REQUIRE_FALLBACK_ARGS]);
+      }
+    });
+
+    it("hardware の計画（VRAM 十分・nvidia-smi 無し）はそのまま", async () => {
+      expect((await planSharedBrowserLaunch(OFF, async () => vramOk(9000))).reason).toBe(
+        "vram_headroom"
+      );
+      expect(
+        (
+          await planSharedBrowserLaunch(
+            OFF,
+            async () => ({ status: "no_nvidia_smi" }) as VramQueryResult
+          )
+        ).reason
+      ).toBe("no_nvidia_smi");
+    });
+
+    it("REQUIRE が優先し、sandbox を切っていると無視して warn、allow / 未知の値は既定（未知は warn）", async () => {
+      const req = await planSharedBrowserLaunch(
+        { ...OFF, [REQUIRE_GPU_SANDBOX_ENV]: "true" },
+        async () => vramOk(100)
+      );
+      expect(req.reason).toBe("require_gpu_sandbox");
+      const optOut = await planSharedBrowserLaunch(
+        { ...OFF, REFTRIX_CHROMIUM_SANDBOX: "false" },
+        async () => vramOk(100)
+      );
+      expect(optOut.args).toEqual([...SHARED_BROWSER_SOFTWARE_ARGS]);
+      expect(
+        warnMock.mock.calls.some((c) =>
+          String(c[0]).includes(`${SOFTWARE_WEBGL_ENV}=off is ignored`)
+        )
+      ).toBe(true);
+      expect(isSoftwareWebglOff({ [SOFTWARE_WEBGL_ENV]: " OFF " })).toBe(true);
+      expect(isSoftwareWebglOff({ [SOFTWARE_WEBGL_ENV]: "allow" })).toBe(false);
+      warnMock.mockClear();
+      expect(isSoftwareWebglOff({ [SOFTWARE_WEBGL_ENV]: "of" })).toBe(false);
+      expect(warnMock).toHaveBeenCalled();
+    });
+
+    it("起動後に WebGL が hardware でなければ閉じて fallback 引数で作り直し、以後は hardware を試さない（sticky）", async () => {
+      const h = harness({
+        vram: { status: "no_nvidia_smi" } as VramQueryResult,
+        env: OFF,
+        statuses: ["unavailable_software"],
+      });
+      const b = await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(2);
+      expect(args(h.launch, 0)).toContain("--use-angle=gl");
+      expect(h.browsers[0]!.close).toHaveBeenCalled();
+      expect(args(h.launch, 1)).toEqual([...SHARED_BROWSER_REQUIRE_FALLBACK_ARGS]);
+      expect(b).toBe(h.browsers[1]!.browser);
+      // 切断されて作り直すときは hardware を試さない / a recreation after disconnect skips the hardware attempt
+      h.browsers[1]!.setConnected(false);
+      await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(3);
+      expect(args(h.launch, 2)).toEqual([...SHARED_BROWSER_REQUIRE_FALLBACK_ARGS]);
+    });
+
+    it("WebGL が enabled ならそのまま保持する", async () => {
+      const h = harness({ vram: vramOk(9000), env: OFF, statuses: ["enabled"] });
+      const b = await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(1);
+      expect(b).toBe(h.browsers[0]!.browser);
+    });
+
+    it("状態が読めない（null を 2 回）なら fallback で作り直すが固定しない", async () => {
+      const h = harness({ vram: vramOk(9000), env: OFF, statuses: [null, null, "enabled"] });
+      await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(2);
+      expect(args(h.launch, 1)).toEqual([...SHARED_BROWSER_REQUIRE_FALLBACK_ARGS]);
+      h.browsers[1]!.setConnected(false);
+      await h.manager.get();
+      // 固定していないので、次は hardware を試して enabled になる / not sticky: the next launch tries hardware
+      expect(args(h.launch, 2)).toContain("--use-angle=gl");
+      expect(h.launch).toHaveBeenCalledTimes(3);
+    });
+
+    it("縮退中・作り直しの上限（degraded / forceSoftware）も fallback 引数、hardware の計画には SwiftShader を禁じる引数を足す", async () => {
+      for (const o of [{ degraded: true }, { forceSoftware: true }]) {
+        const plan = await planSharedBrowserLaunch(OFF, async () => vramOk(9000), o);
+        expect(plan.reason).toBe("software_webgl_off");
+        expect(plan.args).toEqual([...SHARED_BROWSER_REQUIRE_FALLBACK_ARGS]);
+      }
+      const hw = await planSharedBrowserLaunch(OFF, async () => vramOk(9000));
+      expect(hw.args).toContain("--use-angle=gl");
+      expect(hw.args).toContain(SOFTWARE_RASTERIZER_OFF_ARG);
+      expect(hw.refuseSoftware).toBe(true);
+      // 既定（allow）では足さない / not added by default
+      expect((await planSharedBrowserLaunch({}, async () => vramOk(9000))).args).not.toContain(
+        SOFTWARE_RASTERIZER_OFF_ARG
+      );
+    });
+
+    it("REQUIRE と併用すると REQUIRE の挙動（WebGL が hardware でなくても作り直さない）", async () => {
+      const h = harness({
+        vram: vramOk(100),
+        env: { ...OFF, [REQUIRE_GPU_SANDBOX_ENV]: "true" },
+        statuses: ["disabled_off"],
+      });
+      await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(1);
+      expect(args(h.launch)).toContain("--gpu-sandbox-failures-fatal");
+      expect(args(h.launch)).not.toContain(SOFTWARE_RASTERIZER_OFF_ARG);
+    });
+
+    it("未知の値の warn は 1 プロセスに 1 回", async () => {
+      warnMock.mockClear();
+      for (let i = 0; i < 3; i++) isSoftwareWebglOff({ [SOFTWARE_WEBGL_ENV]: "nope" });
+      expect(
+        warnMock.mock.calls.filter((c) => String(c[0]).includes(`Ignoring ${SOFTWARE_WEBGL_ENV}`))
+      ).toHaveLength(1);
+    });
+
+    it("WebGL の状態を読んでいる間に close() されたら、そのブラウザを閉じて失敗にする", async () => {
+      const gate = deferred<string | null>();
+      const h = harness({ vram: vramOk(9000), env: OFF, readWebglStatus: () => gate.promise });
+      const pending = h.manager.get();
+      await vi.waitFor(() => expect(h.launch).toHaveBeenCalledTimes(1));
+      // close() は起動中のブラウザの片付けを待つので、判定を返してから await する / close() awaits the in-flight launch
+      const closing = h.manager.close();
+      gate.resolve("unavailable_software");
+      await expect(pending).rejects.toThrow("closed while the browser was launching");
+      await closing;
+      expect(h.browsers[0]!.close).toHaveBeenCalled();
+      expect(h.launch).toHaveBeenCalledTimes(1);
+    });
+
+    it("既定（未設定）では今までどおり software WebGL のブラウザを保持する", async () => {
+      const h = harness({
+        vram: { status: "no_nvidia_smi" } as VramQueryResult,
+        statuses: ["unavailable_software"],
+      });
+      await h.manager.get();
+      expect(h.launch).toHaveBeenCalledTimes(1);
     });
   });
 

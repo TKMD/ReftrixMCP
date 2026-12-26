@@ -42,6 +42,26 @@ export const CHROMIUM_SANDBOX_ENV = "REFTRIX_CHROMIUM_SANDBOX";
 export const SANDBOX_DISABLING_ARG =
   /^-{1,2}(no-sandbox|disable-gpu-sandbox|disable-seccomp-filter-sandbox|disable-namespace-sandbox|single-process|in-process-gpu)(=|$)/;
 
+/**
+ * software の WebGL を拒む opt-in の環境変数（ADR-0058 Amendment 7）。`off` で全ブラウザが SwiftShader を使わない
+ * Opt-in env var that refuses software WebGL (ADR-0058 Amendment 7): with `off` no browser uses SwiftShader
+ */
+export const SOFTWARE_WEBGL_ENV = "REFTRIX_SOFTWARE_WEBGL";
+
+/**
+ * `REFTRIX_SOFTWARE_WEBGL` の値（前後の空白・大文字小文字は無視）。`off` / `allow`（空・未設定を含む）/ それ以外
+ * The value of `REFTRIX_SOFTWARE_WEBGL` (case and surrounding spaces ignored): `off`, `allow` (incl. empty / unset)
+ * or anything else
+ */
+export function parseSoftwareWebgl(
+  env: NodeJS.ProcessEnv = process.env
+): "off" | "allow" | "unknown" {
+  const raw = env[SOFTWARE_WEBGL_ENV]?.trim().toLowerCase();
+  if (raw === "off") return "off";
+  if (raw === undefined || raw === "" || raw === "allow") return "allow";
+  return "unknown";
+}
+
 /** operator が sandbox を切っているか / Whether the operator turned the sandbox off */
 export function isChromiumSandboxOptedOut(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[CHROMIUM_SANDBOX_ENV]?.trim().toLowerCase() === "false";

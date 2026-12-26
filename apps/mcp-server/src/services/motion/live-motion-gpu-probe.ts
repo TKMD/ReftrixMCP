@@ -42,7 +42,11 @@
  * @module services/motion/live-motion-gpu-probe
  */
 
-import { newLeasedContext } from "../shared-browser-manager";
+import {
+  isHardwareWebglKnownUnavailable,
+  isSoftwareWebglOff,
+  newLeasedContext,
+} from "../shared-browser-manager";
 import type { Browser, LaunchOptions } from "playwright";
 import { browserUserAgent } from "../../utils/browser-user-agent";
 import { isChromiumSandboxOptedOut, CHROMIUM_SANDBOX_ENV } from "../../utils/browser-sandbox";
@@ -272,6 +276,17 @@ interface VisitState {
   browser: Browser | null;
 }
 
+/**
+ * 2 つ目のブラウザを起動してよいか。ADR-0058 Amendment 7: `off` で hardware の WebGL が無いと確定していれば、
+ * WebGL を得られないので起動しない（ページごとの無駄な起動を避ける）。次に空き VRAM を見る。
+ * Whether the second browser may launch. ADR-0058 Amendment 7: under `off`, once hardware WebGL is known to be
+ * unavailable it cannot get WebGL, so it does not launch (avoids a wasted launch per page). Then free VRAM is checked.
+ */
+async function mayLaunchGpuBrowser(query: () => Promise<VramQueryResult>): Promise<boolean> {
+  if (isSoftwareWebglOff() && isHardwareWebglKnownUnavailable()) return false;
+  return hasVramHeadroom(query);
+}
+
 async function visit(
   url: string,
   options: GpuObservationOptions,
@@ -282,7 +297,7 @@ async function visit(
 ): Promise<LiveMotionGpuObservation | null> {
   const launch = deps.launch ?? launchChromium;
   const viewport = options.viewport ?? DEFAULT_VIEWPORT;
-  if (!(await hasVramHeadroom(deps.queryVram ?? queryVramDetailed))) return null;
+  if (!(await mayLaunchGpuBrowser(deps.queryVram ?? queryVramDetailed))) return null;
   // 時間切れの後（VRAM の問い合わせが遅れたとき）は起動しない / never launch after a timeout (a slow VRAM query)
   if (state.aborted) return null;
   // sandbox 有効の専用ブラウザ（共有しない）。起動にも残りの時間の上限を掛ける

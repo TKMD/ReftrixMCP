@@ -7,6 +7,7 @@
  *
  * @module @reftrixmcp/mcp-server/tools/page/output.schemas
  */
+import { MOTION_EVIDENCE_VERDICTS } from "../../services/motion/live-motion-evidence";
 import { z } from "zod";
 import { JobFailureCodeSchema } from "../../utils/job-failure";
 import { gradeSchema, sourceTypeSchema, usageScopeSchema } from "./shared.schemas";
@@ -1590,6 +1591,27 @@ export const liveMotionFrameDiffSchema = z.object({
       height: z.number().int().nonnegative(),
     })
     .nullable(),
+  /** 3 枚で変化が見えず 4 枚目を撮ったか（Amendment 5）/ Whether the fourth shot was taken (Amendment 5) */
+  escalated: z.boolean().optional(),
+  /** 最初と最後の撮影の間（ms）/ Time between the first and the last shot (ms) */
+  spanMs: z.number().int().nonnegative().optional(),
+});
+
+/**
+ * hook の記録と画素の差分を合わせた判定（ADR-0057 Amendment 5、`results.motion.motionEvidence`）。分析の手がかりで
+ * 安全の判断には使わない。/ The verdict combining the hook record and the pixel diff (ADR-0057 Amendment 5,
+ * `results.motion.motionEvidence`); a hint for analysis, never a safety decision.
+ */
+export const motionEvidenceSchema = z.object({
+  pixels: z.enum(["changed", "unchanged", "not_captured"]),
+  hook: z.object({
+    css: z.boolean(),
+    raf: z.boolean(),
+    video: z.boolean(),
+    canvas: z.boolean(),
+    libraries: z.array(z.string()),
+  }),
+  verdict: z.enum(MOTION_EVIDENCE_VERDICTS),
 });
 
 /**
@@ -1806,6 +1828,11 @@ export const jobResultSummarySchema = z.object({
            * does not mean "no motion".
            */
           frameDiff: liveMotionFrameDiffSchema.optional(),
+          /**
+           * hook の記録と画素の差分を合わせた判定（ADR-0057 Amendment 5）。どちらも無いときは無い。
+           * The verdict combining the hook record and the pixel diff (ADR-0057 Amendment 5); absent without either.
+           */
+          motionEvidence: motionEvidenceSchema.optional(),
           /**
            * GPU mode（opt-in、`LIVE_MOTION_GPU_MODE=true`）で専用の GPU ブラウザから観測した WebGL
            * （ADR-0057 Amendment 3）。無効・対象外・失敗のときは無い。

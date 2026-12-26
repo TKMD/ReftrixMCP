@@ -165,6 +165,8 @@ describe("INV-SEC-DOMPURIFY-DECLARED-RANGE-001 public half (large-page)", () => 
       ["(i) ^3.4.13", "^3.4.13"],
       ["(ii) ^3.4.0", "^3.4.0"],
       ["(iv) ^3.4.15", "^3.4.15"],
+      ["(iv-b) ^3.4.17 (GHSA-qm7q-q8h9-jg8q)", "^3.4.17"],
+      ["(iv-c) ^3.4.18 (GHSA-hrxw-jjj6-2g2j)", "^3.4.18"],
     ])("%s は (b)(c) で RED", (_label, declared) => {
       const v = checkDeclared(writeFixtureRoot({ declared }));
       expect(v.some((s) => s.startsWith("(b)"))).toBe(true);

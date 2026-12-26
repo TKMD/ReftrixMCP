@@ -75,6 +75,7 @@ import {
 import {
   FRAME_DIFF_DEADLINE_MARGIN_MS,
   FRAME_DIFF_TIMEOUT_MS,
+  FRAME_DIFF_ESCALATED_TIMEOUT_MS,
   captureFrameDiff,
 } from "../../../../src/services/motion/live-motion-frame-diff";
 import { observeLiveMotionWithGpu } from "../../../../src/services/motion/live-motion-gpu-probe";
@@ -440,6 +441,25 @@ describe(`${INV}: the timed frame-diff never blocks the ingest`, () => {
       frameDiff: state.liveMotionFrameDiff,
     });
     expect(motion.frameDiff?.changed).toBe(true);
+    expect(motion.frameDiff?.escalated).toBe(false);
+  });
+
+  it(`${INV} (j) a still page stays within the escalated budget and Phase 2 reports the verdict (Amendment 5)`, async () => {
+    assertInvName(expect.getState().currentTestName ?? "", INV);
+    const { state, run } = await runPhase0({ html: doc(`<p>still</p>`), frameDiff: true });
+    expect(state.completedPhases).toContain("ingest");
+    const diff = state.liveMotionFrameDiff;
+    expect(diff?.changed).toBe(false);
+    // 4 枚目は CPU の負荷で撮られないことがある（そのときは 3 枚の結果）。撮ったときは 4 枚（TDA M-2 on #374）
+    // The fourth shot may be skipped under CPU load (then the three-shot result); when taken, 4 frames
+    expect(diff?.frames).toBe(diff?.escalated ? 4 : 3);
+    expect(run.frameDiffMs).toBeLessThanOrEqual(FRAME_DIFF_ESCALATED_TIMEOUT_MS + 500);
+    const motion = buildMotionPhaseResults({ patterns: [] } as never, null, undefined, {
+      frameDiff: state.liveMotionFrameDiff,
+    });
+    expect(motion.motionEvidence?.pixels).toBe("unchanged");
+    // 記録（live）が無いので「動きなし」とは言わない（TDA M-3 on #374）/ no record, so not "no motion"
+    expect(motion.motionEvidence?.verdict).toBe("not_observable");
   });
 
   it(`${INV} (j) a page blocking its main thread is cut off at the budget and Phase 0 finishes without a diff`, async () => {
@@ -451,7 +471,7 @@ describe(`${INV}: the timed frame-diff never blocks the ingest`, () => {
     });
     expect(state.completedPhases).toContain("ingest");
     expect(state.liveMotionFrameDiff ?? null).toBeNull();
-    expect(run.frameDiffMs).toBeLessThan(FRAME_DIFF_TIMEOUT_MS + 1_500);
+    expect(run.frameDiffMs).toBeLessThan(FRAME_DIFF_ESCALATED_TIMEOUT_MS + 1_500);
   });
 
   it(`${INV} (j) a failing screenshot ends Phase 0 without a diff`, async () => {

@@ -52,10 +52,10 @@ AGPL-3.0 as they impose no copyleft obligations that conflict with the AGPL.
 
 | License                 |   Count | Percentage |
 | ----------------------- | ------: | ---------: |
-| MIT                     |     202 |      73.7% |
-| Apache-2.0              |      25 |       9.1% |
-| ISC                     |      14 |       5.1% |
-| BSD-2-Clause            |      13 |       4.7% |
+| MIT                     |     201 |      74.2% |
+| Apache-2.0              |      25 |       9.2% |
+| ISC                     |      13 |       4.8% |
+| BSD-2-Clause            |      12 |       4.4% |
 | BSD-3-Clause            |       7 |       2.6% |
 | BlueOak-1.0.0           |       3 |       1.1% |
 | LGPL-3.0-or-later       |       2 |       0.7% |
@@ -65,7 +65,7 @@ AGPL-3.0 as they impose no copyleft obligations that conflict with the AGPL.
 | (MPL-2.0 OR Apache-2.0) |       1 |       0.4% |
 | 0BSD                    |       1 |       0.4% |
 | CC0-1.0                 |       1 |       0.4% |
-| **Total**               | **274** |   **100%** |
+| **Total**               | **271** |   **100%** |
 
 ## Apache-2.0 Attribution Notices / Apache-2.0帰属通知
 
@@ -83,6 +83,32 @@ Copyright (c) Microsoft Corporation
 This software contains code derived from the Puppeteer project
 (https://github.com/puppeteer/puppeteer), available under the Apache 2.0 license
 (https://github.com/puppeteer/puppeteer/blob/master/LICENSE).
+```
+
+---
+
+## Patched Dependency / 変更を加えた依存
+
+`patches/domutils@4.1.2.patch` in this repository modifies domutils 4.1.2 (it adds a re-export to two files). It
+applies to this repository's own installs only and is not part of the npm packages. The versions listed in this file
+are the ones this repository resolves; an npm install can resolve others (for example parse5 7.3.0 and domutils 3.2.2).
+
+このリポジトリの `patches/domutils@4.1.2.patch` は domutils 4.1.2 を変更します（2 ファイルに再エクスポートを追加）。適用されるのは
+このリポジトリでのインストールだけで、npm パッケージには含まれません。この一覧の版はこのリポジトリが解決する版で、npm で入れた
+環境では異なることがあります（例: parse5 7.3.0、domutils 3.2.2）。
+
+```text
+Copyright (c) Felix Böhm
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ---
@@ -115,7 +141,7 @@ Packages are grouped by license type and sorted alphabetically.
 
 パッケージはライセンス種別ごとにグループ化され、アルファベット順にソートされています。
 
-### MIT (202 packages)
+### MIT (201 packages)
 
 - **@acemir/cssom** v0.9.31 - Nikita Vasilyev
   - https://github.com/acemir/CSSOM
@@ -217,7 +243,7 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/visionmedia/node-cookie-signature
 - **cors** v2.8.5 - Troy Goode
   - https://github.com/expressjs/cors
-- **cron-parser** v4.9.0 - Harri Siirak
+- **cron-parser** v5.10.7 - Harri Siirak
   - https://github.com/harrisiirak/cron-parser
 - **cross-spawn** v7.1.2 - André Cruz
   - https://github.com/moxystudio/node-cross-spawn
@@ -242,7 +268,7 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/dougwilson/nodejs-depd
 - **destr** v2.0.5
   - https://github.com/unjs/destr
-- **dom-serializer** v2.0.0 - Felix Boehm
+- **dom-serializer** v3.2.0 - Felix Boehm
   - https://github.com/cheeriojs/dom-serializer
 - **dunder-proto** v1.0.1 - Jordan Harband
   - https://github.com/es-shims/dunder-proto#readme
@@ -306,7 +332,7 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/ljharb/has-symbols#readme
 - **hasown** v2.0.2 - Jordan Harband
   - https://github.com/inspect-js/hasOwn#readme
-- **hono** v4.13.23 - Yusuke Wada
+- **hono** v4.13.26 - Yusuke Wada
   - https://hono.dev
 - **html-encoding-sniffer** v4.0.0 - Domenic Denicola
   - https://github.com/jsdom/html-encoding-sniffer
@@ -400,14 +426,12 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/Microsoft/onnxruntime
 - **p-limit** v3.1.0 - Sindre Sorhus
   - https://github.com/sindresorhus/p-limit
-- **parse5** v7.3.0 - Ivan Nikulin
+- **parse5** v8.1.1 - Ivan Nikulin
   - https://parse5.js.org
-- **parse5** v8.0.0 - Ivan Nikulin
+- **parse5-htmlparser2-tree-adapter** v8.0.2 - Ivan Nikulin
   - https://parse5.js.org
-- **parse5-htmlparser2-tree-adapter** v7.1.0 - Ivan Nikulin
+- **parse5-parser-stream** v8.1.1 - Ivan Nikulin
   - https://parse5.js.org
-- **parse5-parser-stream** v7.1.2 - Ivan Nikulin
-  - https://github.com/inikulin/parse5
 - **parseurl** v1.3.3
   - https://github.com/pillarjs/parseurl
 - **path-key** v3.1.1 - Sindre Sorhus
@@ -574,7 +598,7 @@ Packages are grouped by license type and sorted alphabetically.
 - **xml-name-validator** v5.0.0 - Domenic Denicola
   - https://github.com/jsdom/xml-name-validator
 
-### ISC (14 packages)
+### ISC (13 packages)
 
 - **boolbase** v1.0.0 - Felix Boehm
   - https://github.com/fb55/boolbase
@@ -592,9 +616,7 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/mapbox/pixelmatch#readme
 - **saxes** v6.0.0 - Louis-Dominique Dubeau
   - https://github.com/lddubeau/saxes
-- **semver** v7.7.3 - GitHub Inc.
-  - https://github.com/npm/node-semver
-- **semver** v7.8.5 - GitHub Inc.
+- **semver** v7.8.6 - GitHub Inc.
   - https://github.com/npm/node-semver
 - **setprototypeof** v1.2.0 - Wes Todd
   - https://github.com/wesleytodd/setprototypeof
@@ -605,27 +627,25 @@ Packages are grouped by license type and sorted alphabetically.
 - **zod-to-json-schema** v3.25.1 - Stefan Terdell
   - https://github.com/StefanTerdell/zod-to-json-schema
 
-### BSD-2-Clause (13 packages)
+### BSD-2-Clause (12 packages)
 
 - **cheerio-select** v2.1.0 - Felix Boehm
   - https://github.com/cheeriojs/cheerio-select
 - **css-select** v5.2.2 - Felix Boehm
   - https://github.com/fb55/css-select
-- **css-what** v6.2.2 - Felix Böhm
+- **css-what** v8.1.0 - Felix Böhm
   - https://github.com/fb55/css-what
-- **domelementtype** v2.3.0 - Felix Boehm
+- **domelementtype** v3.0.0 - Felix Boehm
   - https://github.com/fb55/domelementtype
-- **domhandler** v5.0.3 - Felix Boehm
+- **domhandler** v6.0.1 - Felix Boehm
   - https://github.com/fb55/domhandler
-- **domutils** v3.2.2 - Felix Boehm
+- **domutils** v4.1.2 - Felix Boehm
   - https://github.com/fb55/domutils
 - **dotenv** v16.6.1
   - https://github.com/motdotla/dotenv#readme
-- **entities** v4.5.0 - Felix Boehm
-  - https://github.com/fb55/entities
-- **entities** v6.0.1 - Felix Boehm
-  - https://github.com/fb55/entities
 - **entities** v7.0.1 - Felix Boehm
+  - https://github.com/fb55/entities
+- **entities** v9.0.0 - Felix Boehm
   - https://github.com/fb55/entities
 - **json-schema-typed** v8.0.2 - Remy Rylan
   - https://github.com/RemyRylan/json-schema-typed/tree/main/dist/node
@@ -642,7 +662,7 @@ Packages are grouped by license type and sorted alphabetically.
   - https://github.com/fastify/fast-uri
 - **global-agent** v4.1.6 - Gajus Kuizinas
   - https://github.com/gajus/global-agent
-- **protobufjs** v8.6.6 - Daniel Wirtz
+- **protobufjs** v8.8.1 - Daniel Wirtz
   - https://github.com/protobufjs/protobuf.js
 - **qs** v6.16.1
   - https://github.com/ljharb/qs
@@ -707,7 +727,7 @@ Packages are grouped by license type and sorted alphabetically.
 - **Tool / ツール**: `pnpm licenses list --prod --json`
 - **Scope / 対象範囲**: Production closure of the 5 packages published to npm, as resolved in the installed tree; development tools are not included / npm に公開する 5 パッケージの production 依存の閉包（インストール済みツリーで解決された分）。開発用ツールは含まない
 - **Platform assumption / 前提**: the install tree is linux x64, so only the linux x64 optional native binaries are listed (for example the linux x64 sharp and libvips packages); the binaries for other platforms are not / インストール済みツリーは linux x64 で、optional のネイティブバイナリは linux x64 のものだけを載せる（他のプラットフォームのバイナリは載らない）
-- **Total packages / 総パッケージ数**: 274 (name and version pairs)
+- **Total packages / 総パッケージ数**: 271 (name and version pairs)
 - **Project License / プロジェクトライセンス**: AGPL-3.0-only
 - **SPDX Identifier / SPDX識別子**: AGPL-3.0-only
 

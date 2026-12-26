@@ -7,7 +7,7 @@
 | ブランチ命名規則 / Branch naming convention    | 自動（Code）      | 100%準拠 / 100% compliance                          |
 | コミットメッセージ形式 / Commit message format | 自動（Code）      | Conventional Commits 100%                           |
 | lint/typecheck通過 / lint/typecheck pass       | 自動（Code）      | エラー 0件 / 0 errors                               |
-| テスト通過（推奨） / Test pass (recommended)   | 自動（Code）      | 0 failed（CI検証前提）                              |
+| テスト通過 / Test pass                         | 自動（Code）      | 0 failed（merge 前のローカル gate）                 |
 | PRサイズ / PR size                             | 自動（Code）      | 1500行以下（目安） / 1500 lines or less (guideline) |
 | 自動コミット適用 / Auto-commit applied         | 自動（Code）      | 機能実装・修正完了時 / On feature/fix completion    |
 
@@ -107,12 +107,12 @@ Commits during branch work are flexible:
 
    - ✅ lint/typecheck/format:checkが成功（exit code 0） / lint/typecheck/format:check succeed (exit code 0)
    - ❌ いずれかが失敗した場合、ユーザーに報告してコミット中止 / If either fails, report to user and abort commit
-   - **注**: テストは推奨だが必須ではない（CI環境で検証される前提） / Note: Tests recommended but not required (verified in CI)
+   - **注**: commit 前のテストは必須ではない。merge 前のローカル gate では必須 / Note: tests are not required before a commit; they are required in the local gate before a merge
 
 2. **コミット実行 / Execute Commit**:
    - Conventional Commits形式のメッセージ生成 / Generate Conventional Commits message
    - 変更内容を簡潔に説明（What + Why） / Concisely describe changes (What + Why)
-   - Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com> 追加
+   - セッションが指定する attribution 行（`Co-Authored-By` など）を末尾に付ける / End with the attribution lines the session specifies (`Co-Authored-By`, etc.)
 
 3. **Post-commit確認 / Post-commit Verification**:
 

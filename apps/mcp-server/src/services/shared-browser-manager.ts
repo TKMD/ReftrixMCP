@@ -77,7 +77,12 @@
  */
 
 import type { Browser, BrowserContext, BrowserContextOptions, LaunchOptions } from "playwright";
-import { isChromiumSandboxOptedOut, CHROMIUM_SANDBOX_ENV } from "../utils/browser-sandbox";
+import {
+  isChromiumSandboxOptedOut,
+  CHROMIUM_SANDBOX_ENV,
+  SOFTWARE_WEBGL_ENV,
+  parseSoftwareWebgl,
+} from "../utils/browser-sandbox";
 import { GPU_BROWSER_BASE_ARGS, NO_WEBGL_SANDBOXED_ARGS } from "../utils/gpu-browser-args";
 import { ContextLeaseTimeoutError, markVramCapClosure } from "../utils/browser-lease-error";
 import { launchChromium, type ChromiumBuild } from "../utils/launch-chromium";
@@ -134,6 +139,9 @@ export const UNREADABLE_SAMPLES_DEGRADE_AFTER = 3;
 
 /** fail-closed の opt-in 環境変数（`true` のときだけ有効）/ Fail-closed opt-in env var (only `true`) */
 export const REQUIRE_GPU_SANDBOX_ENV = "REFTRIX_REQUIRE_GPU_SANDBOX";
+
+/** software の WebGL を使わない opt-in の環境変数（ADR-0058 Amendment 7）/ Opt-in env var refusing software WebGL */
+export { SOFTWARE_WEBGL_ENV };
 
 /** 今の共有ブラウザの引数（software GL）/ Today's shared-browser args (software GL) */
 export const SHARED_BROWSER_SOFTWARE_ARGS: readonly string[] = [
@@ -233,6 +241,35 @@ export function isRequireGpuSandbox(env: NodeJS.ProcessEnv = process.env): boole
   return false;
 }
 
+/**
+ * software の WebGL を拒むか（`off` のときだけ、大文字小文字・前後の空白は無視）。`allow` / 空 / 未設定は既定。
+ * それ以外の値は既定のまま警告する（タイプミスで黙って変わらない）。
+ * Whether software WebGL is refused (only `off`, case and surrounding spaces ignored). `allow`, empty or unset is
+ * the default; any other value keeps the default with a warning, so a typo is not silent.
+ */
+let softwareWebglValueWarned = false;
+export function isSoftwareWebglOff(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = parseSoftwareWebgl(env);
+  if (value === "off") return true;
+  if (value === "unknown" && !softwareWebglValueWarned) {
+    softwareWebglValueWarned = true;
+    logger.warn(
+      `[SharedBrowser] Ignoring ${SOFTWARE_WEBGL_ENV}: only "off" or "allow" are recognised (got an unrecognised value); software WebGL stays allowed`
+    );
+  }
+  return false;
+}
+
+let requireOverridesLogged = false;
+/** REQUIRE と `off` の併用は REQUIRE の挙動になる（1 プロセスに 1 回の info）/ REQUIRE + `off` behaves as REQUIRE (info once) */
+function logRequireOverridesSoftwareWebglOnce(): void {
+  if (requireOverridesLogged) return;
+  requireOverridesLogged = true;
+  logger.info(
+    `[SharedBrowser] ${REQUIRE_GPU_SANDBOX_ENV}=true takes precedence; ${SOFTWARE_WEBGL_ENV}=off has no further effect`
+  );
+}
+
 // =============================================
 // 起動の計画 / Launch plan
 // =============================================
@@ -249,7 +286,8 @@ export type LaunchPlanReason =
   | "recreation_cap"
   | "vram_guard_degraded"
   | "recreation_cap_require"
-  | "vram_guard_degraded_require";
+  | "vram_guard_degraded_require"
+  | "software_webgl_off";
 
 /** 起動の計画 / The launch plan */
 export interface SharedBrowserLaunchPlan {
@@ -257,6 +295,11 @@ export interface SharedBrowserLaunchPlan {
   /** hardware GL で起動するか（起動後に webgl を判定する）/ Whether hardware GL is used (webgl is read after launch) */
   hardware: boolean;
   reason: LaunchPlanReason;
+  /**
+   * `REFTRIX_SOFTWARE_WEBGL=off` の hardware 計画: 起動後に WebGL が hardware でなければ作り直す（ADR-0058 Amendment 7）
+   * A hardware plan under `REFTRIX_SOFTWARE_WEBGL=off`: relaunch when WebGL is not hardware after launch
+   */
+  refuseSoftware?: boolean;
 }
 
 /**
@@ -286,10 +329,50 @@ function softwarePlan(reason: LaunchPlanReason): SharedBrowserLaunchPlan {
 /** sandbox を切っているときは GPU に載せない / Never put the page on the GPU while the sandbox is off */
 function blockedBySandboxOptOut(env: NodeJS.ProcessEnv, requireGpuSandbox: boolean): boolean {
   if (!isChromiumSandboxOptedOut(env)) return false;
+  const ignored = [
+    ...(requireGpuSandbox ? [REQUIRE_GPU_SANDBOX_ENV] : []),
+    ...(isSoftwareWebglOff(env) ? [`${SOFTWARE_WEBGL_ENV}=off`] : []),
+  ];
   logger.warn(
-    `[SharedBrowser] ${CHROMIUM_SANDBOX_ENV}=false turns the Chromium sandbox off, so the shared browser is launched without the GPU${requireGpuSandbox ? ` and ${REQUIRE_GPU_SANDBOX_ENV} is ignored` : ""}`
+    `[SharedBrowser] ${CHROMIUM_SANDBOX_ENV}=false turns the Chromium sandbox off, so the shared browser is launched without the GPU${ignored.length > 0 ? ` and ${ignored.join(" / ")} is ignored` : ""}`
   );
   return true;
+}
+
+/**
+ * `REFTRIX_SOFTWARE_WEBGL=off` のとき、software GL（`--disable-gpu` = SwiftShader、sandbox の外の GPU process）の
+ * 計画を、WebGL を切り GPU process を sandbox する引数に写す（ADR-0058 Amendment 7）。hardware の計画はそのまま
+ * （起動後に WebGL が hardware でなければ manager が作り直す）。
+ * Under `REFTRIX_SOFTWARE_WEBGL=off`, map a software-GL plan (`--disable-gpu` = SwiftShader, unsandboxed GPU
+ * process) to the WebGL-off, GPU-sandboxed args (ADR-0058 Amendment 7). Hardware plans are kept (the manager
+ * recreates the browser when WebGL is not hardware after launch).
+ */
+function refuseSoftwareWebgl(plan: SharedBrowserLaunchPlan): SharedBrowserLaunchPlan {
+  if (!plan.hardware) return requireFallbackPlan("software_webgl_off");
+  // hardware の計画にも SwiftShader を禁じる引数を足す: 起動後に GPU process が落ちても、同じブラウザの中で
+  // SwiftShader（sandbox の外）に切り替わらず WebGL を失うだけになる（SEC M-1 on #372）
+  // Forbid SwiftShader in the hardware plan too: if the GPU process later crashes, the same browser loses WebGL
+  // instead of switching to SwiftShader (unsandboxed) (SEC M-1 on #372)
+  return { ...plan, args: [...plan.args, SOFTWARE_RASTERIZER_OFF_ARG], refuseSoftware: true };
+}
+
+/** SwiftShader を使わせない引数 / The arg that forbids SwiftShader */
+export const SOFTWARE_RASTERIZER_OFF_ARG = "--disable-software-rasterizer";
+
+/**
+ * このプロセスで、`REFTRIX_SOFTWARE_WEBGL=off` の共有ブラウザが hardware の WebGL を得られないと確定したか（単調:
+ * 一度 true になれば戻らない）。live motion の GPU mode はこれを見て、何も得られない 2 つ目のブラウザを起動しない。
+ * Whether this process has established, through the shared browser under `REFTRIX_SOFTWARE_WEBGL=off`, that
+ * hardware WebGL is unavailable (monotonic: once true it stays). The live-motion GPU mode reads it to skip a second
+ * browser that would obtain nothing.
+ */
+let processHardwareWebglUnavailable = false;
+export function isHardwareWebglKnownUnavailable(): boolean {
+  return processHardwareWebglUnavailable;
+}
+/** テスト用 / Test hook */
+export function markHardwareWebglUnavailableForTests(value: boolean): void {
+  processHardwareWebglUnavailable = value;
 }
 
 /** VRAM の判定から計画を決める / Decide the plan from the VRAM judgement */
@@ -321,10 +404,29 @@ async function planFromVram(
 export async function planSharedBrowserLaunch(
   env: NodeJS.ProcessEnv,
   queryVram: () => Promise<VramQueryResult>,
-  options: { forceSoftware?: boolean; degraded?: boolean } = {}
+  options: { forceSoftware?: boolean; degraded?: boolean; noSoftwareWebgl?: boolean } = {}
 ): Promise<SharedBrowserLaunchPlan> {
   const requireGpu = isRequireGpuSandbox(env);
   if (blockedBySandboxOptOut(env, requireGpu)) return softwarePlan("sandbox_opt_out");
+  if (requireGpu && isSoftwareWebglOff(env)) logRequireOverridesSoftwareWebglOnce();
+  // REQUIRE が優先（VRAM を見ず hardware + fatal）。それ以外で `off` なら software の計画を写す
+  // REQUIRE wins (hardware + fatal regardless of VRAM); otherwise `off` maps the software plans
+  if (!requireGpu && isSoftwareWebglOff(env)) {
+    // このプロセスで hardware の WebGL が得られないと分かっていれば、hardware を試さない（作り直しのたびの捨て起動を避ける）
+    // Once this process knows hardware WebGL is unavailable, do not try hardware again (no throwaway launch per recreation)
+    if (options.noSoftwareWebgl) return requireFallbackPlan("software_webgl_off");
+    return refuseSoftwareWebgl(await planWithoutOptIn(env, queryVram, options, false));
+  }
+  return planWithoutOptIn(env, queryVram, options, requireGpu);
+}
+
+/** opt-in を除いた計画（今までの決定）/ The plan without the opt-in (the existing decision) */
+async function planWithoutOptIn(
+  env: NodeJS.ProcessEnv,
+  queryVram: () => Promise<VramQueryResult>,
+  options: { forceSoftware?: boolean; degraded?: boolean },
+  requireGpu: boolean
+): Promise<SharedBrowserLaunchPlan> {
   if (options.forceSoftware) {
     return requireGpu
       ? requireFallbackPlan("recreation_cap_require")
@@ -408,6 +510,8 @@ let effectiveModeLogged = false;
 export function resetSharedBrowserGpuWarningsForTests(): void {
   webglNotEnabledWarned = false;
   effectiveModeLogged = false;
+  softwareWebglValueWarned = false;
+  requireOverridesLogged = false;
 }
 
 function warnWebglNotEnabledOnce(status: string | null, requireGpuSandbox: boolean): void {
@@ -432,7 +536,13 @@ function logEffectiveModeOnce(plan: SharedBrowserLaunchPlan): void {
   if (effectiveModeLogged) return;
   effectiveModeLogged = true;
   const mode =
-    plan.reason === "require_gpu_sandbox" ? "require" : plan.hardware ? "hardware" : "software";
+    plan.reason === "require_gpu_sandbox"
+      ? "require"
+      : plan.reason === "software_webgl_off"
+        ? "no-webgl-sandboxed"
+        : plan.hardware
+          ? "hardware"
+          : "software";
   logger.info(`[SharedBrowser] Effective mode at first launch: ${mode}`, { reason: plan.reason });
 }
 
@@ -527,6 +637,12 @@ export class SharedBrowserManager {
   private readonly retired = new Set<Browser>();
   private readonly recreations: number[] = [];
   private forceSoftware = false;
+  /**
+   * `REFTRIX_SOFTWARE_WEBGL=off` で hardware の WebGL が得られなかった（状態を読めた上で `enabled` でなかった）。
+   * プロセス内で固定し、以後の起動は hardware を試さない / Under `REFTRIX_SOFTWARE_WEBGL=off`, hardware WebGL was not
+   * available (status read and not `enabled`); sticky for the process, later launches skip the hardware attempt
+   */
+  private hardwareWebglUnavailable = false;
   /** VRAM の guard が縮退させたときの cooldown の終わり（0 = 縮退していない）/ End of the cooldown after a VRAM-guard degrade (0 = not degraded) */
   private degradedUntil = 0;
   private readonly leases = new Map<Browser, Set<LeaseRecord>>();
@@ -587,6 +703,7 @@ export class SharedBrowserManager {
     this.degradedUntil = 0;
     const plan = await planSharedBrowserLaunch(this.deps.env(), this.deps.queryVram, {
       forceSoftware: this.forceSoftware,
+      noSoftwareWebgl: this.hardwareWebglUnavailable,
     });
     if (this.browser !== current) return "changed";
     if (!plan.hardware) return null;
@@ -637,24 +754,39 @@ export class SharedBrowserManager {
 
   private async launchNew(generation: number): Promise<Browser> {
     const env = this.deps.env();
-    const plan = await planSharedBrowserLaunch(env, this.deps.queryVram, {
+    let plan = await planSharedBrowserLaunch(env, this.deps.queryVram, {
       forceSoftware: this.forceSoftware,
       degraded: this.degradedUntil !== 0 && this.deps.now() < this.degradedUntil,
+      noSoftwareWebgl: this.hardwareWebglUnavailable,
     });
+    const refuseSoftware = plan.refuseSoftware === true;
+    const startedAt = this.deps.now();
+    let browser = await this.launchChecked(generation, plan, env);
+    let webgl = await this.readInitialWebgl(browser, plan, refuseSoftware);
+    await this.closeIfStale(generation, browser);
+    if (refuseSoftware && !webgl.enabled) {
+      // ADR-0058 Amendment 7: hardware の WebGL が無い。WebGL を切り GPU process を sandbox して作り直す
+      // ADR-0058 Amendment 7: no hardware WebGL; relaunch with WebGL off and the GPU process sandboxed
+      if (webgl.status !== null) {
+        this.hardwareWebglUnavailable = true;
+        processHardwareWebglUnavailable = true;
+      }
+      await browser.close().catch(() => undefined);
+      logger.warn(
+        `[SharedBrowser] ${SOFTWARE_WEBGL_ENV}=off and the shared browser did not get hardware WebGL; relaunching it with WebGL off and the GPU process sandboxed`,
+        {
+          webglStatus: webgl.status,
+          sticky: this.hardwareWebglUnavailable,
+          throwawayLaunchMs: this.deps.now() - startedAt,
+        }
+      );
+      plan = requireFallbackPlan("software_webgl_off");
+      browser = await this.launchChecked(generation, plan, env);
+      // 計画が hardware でないので読まずに { enabled: false, guarded: false } を返す（上限と guard の外）
+      // The plan is not hardware, so this returns not-enabled / not-guarded without reading (outside the cap and guard)
+      webgl = await this.readInitialWebgl(browser, plan);
+    }
     logEffectiveModeOnce(plan);
-    const browser = await this.deps.launch(
-      { headless: true, args: plan.args },
-      resolveSharedBrowserBuild(env)
-    );
-    if (generation !== this.generation) {
-      await browser.close().catch(() => undefined);
-      throw new Error("SharedBrowserManager was closed while the browser was launching");
-    }
-    const webgl = await this.readInitialWebgl(browser, plan);
-    if (generation !== this.generation) {
-      await browser.close().catch(() => undefined);
-      throw new Error("SharedBrowserManager was closed while the browser was launching");
-    }
     this.browser = browser;
     this.hardware = plan.hardware;
     this.webglWasEnabled = webgl.enabled;
@@ -664,6 +796,26 @@ export class SharedBrowserManager {
     this.unreadableSamples = 0;
     this.trackBrowser(browser, webgl.guarded);
     return browser;
+  }
+
+  /** 計画どおりに起動し、起動中に close されていたら閉じて失敗にする / Launch per plan; close and fail if closed meanwhile */
+  private async launchChecked(
+    generation: number,
+    plan: SharedBrowserLaunchPlan,
+    env: NodeJS.ProcessEnv
+  ): Promise<Browser> {
+    const browser = await this.deps.launch(
+      { headless: true, args: plan.args },
+      resolveSharedBrowserBuild(env)
+    );
+    await this.closeIfStale(generation, browser);
+    return browser;
+  }
+
+  private async closeIfStale(generation: number, browser: Browser): Promise<void> {
+    if (generation === this.generation) return;
+    await browser.close().catch(() => undefined);
+    throw new Error("SharedBrowserManager was closed while the browser was launching");
   }
 
   /** 共有ブラウザとして登録し、切断で貸し出しを戻す / Register as the shared browser; a disconnect returns its leases */
@@ -690,13 +842,17 @@ export class SharedBrowserManager {
    */
   private async readInitialWebgl(
     browser: Browser,
-    plan: SharedBrowserLaunchPlan
-  ): Promise<{ enabled: boolean; guarded: boolean }> {
-    if (!plan.hardware) return { enabled: false, guarded: false };
-    const status = await this.deps.readWebglStatus(browser);
-    if (status === "enabled") return { enabled: true, guarded: true };
-    warnWebglNotEnabledOnce(status, plan.reason === "require_gpu_sandbox");
-    return { enabled: false, guarded: status === null };
+    plan: SharedBrowserLaunchPlan,
+    refuseSoftware = false
+  ): Promise<{ enabled: boolean; guarded: boolean; status: string | null }> {
+    if (!plan.hardware) return { enabled: false, guarded: false, status: null };
+    let status = await this.deps.readWebglStatus(browser);
+    // opt-in では null（未確定）を 1 回だけ読み直す（読めなければ作り直すが固定しない）
+    // Under the opt-in, null (unknown) is read once more (still null: relaunch, not sticky)
+    if (status === null && refuseSoftware) status = await this.deps.readWebglStatus(browser);
+    if (status === "enabled") return { enabled: true, guarded: true, status };
+    if (!refuseSoftware) warnWebglNotEnabledOnce(status, plan.reason === "require_gpu_sandbox");
+    return { enabled: false, guarded: status === null, status };
   }
 
   /**
